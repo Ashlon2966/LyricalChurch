@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-brand-primary: #7041A5;
+  --color-brand-secondary: #8B5CF6;
+  --color-brand-accent: #C4A5FF;
+  --color-dark-bg: #101014;
+  --color-dark-surface: #191920;
+  --color-dark-elevated: #22222B;
+  --color-light-bg: #F7F6FA;
+  --color-light-surface: #FFFFFF;
+
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+  --font-serif: "Playfair Display", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  :root {
+    --lc-bg: #F7F6FA;
+    --lc-surface: #FFFFFF;
+    --lc-surface-2: #EFEBF8;
+    --lc-border: rgba(112, 65, 165, 0.14);
+    --lc-text: #14131B;
+    --lc-text-muted: #5C586D;
+  }
+
+  .dark {
+    --lc-bg: #101014;
+    --lc-surface: #191920;
+    --lc-surface-2: #22222B;
+    --lc-border: rgba(196, 165, 255, 0.12);
+    --lc-text: #FFFFFF;
+    --lc-text-muted: #A4A0B5;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+  }
+
+  body {
+    background-color: var(--lc-bg);
+    color: var(--lc-text);
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 92, 246, 0.5);
+}
+
+.lc-card {
+  background-color: var(--lc-surface);
+  border: 1px solid var(--lc-border);
+  border-radius: 1rem;
+  box-shadow: 0 10px 30px -12px rgba(16, 16, 20, 0.22);
+}
+
+.lc-gradient-text {
+  background: linear-gradient(135deg, #FFFFFF 0%, #C4A5FF 55%, #8B5CF6 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+html:not(.dark) .lc-gradient-text {
+  background: linear-gradient(135deg, #1E1430 0%, #7041A5 60%, #8B5CF6 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}

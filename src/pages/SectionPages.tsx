@@ -1,0 +1,947 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import {
+  Activity,
+  Church,
+  Compass,
+  Download,
+  Folder,
+  FolderKanban,
+  HardDrive,
+  Heart,
+  LayoutTemplate,
+  Loader2,
+  MailPlus,
+  Plus,
+  Presentation,
+  Search,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react'
+import { SongCard } from '../components/songs/SongCard'
+import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
+import { useAuth } from '../contexts/AuthContext'
+import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
+import { DEFAULT_MINISTRIES, slugify, WORSHIP_OCCASIONS } from '../lib/utils'
+import { estimateCacheUsageMB, listStudioDrafts } from '../services/localCache'
+import { getFavouriteSongIds, listSongsUnified, listTemplatesUnified } from '../services/songStore'
+import { persistDeck } from '../services/studioStore'
+import type { Ministry, MinistryType, Song, Template, Workspace } from '../types/database'
+import { createDefaultSlide, type PresentationDeck } from '../types/studio'
+
+function scoreSongForOccasion(song: Song, occasion: string, lang: string, favIds: Set<string>): { score: number; reason: string } {
+  let score = song.popularity_score * 0.25
+  const reasons: string[] = []
+
+  if (occasion !== 'All' && (song.occasion_tags || []).includes(occasion)) {
+    score += 45
+    reasons.push(`Matches "${occasion}"`)
+  }
+  if (lang !== 'All' && song.language === lang) {
+    score += 20
+    reasons.push(song.language)
+  }
+  if (occasion === 'Adoration' || occasion === 'Prayer Meeting' || occasion === 'Night Prayer') {
+    if ((song.tempo_bpm ?? 75) <= 76) {
+      score += 18
+      reasons.push('Reflective tempo')
+    }
+  } else if (occasion === 'Youth Retreat' || occasion === 'Praise and Worship' || occasion === 'Youth Gathering') {
+    if ((song.tempo_bpm ?? 80) >= 78) {
+      score += 18
+      reasons.push('Energetic praise tempo')
+    }
+  }
+  if (favIds.has(song.id)) {
+    score += 15
+    reasons.push('Saved favourite')
+  }
+
+  return {
+    score,
+    reason: reasons.length > 0 ? reasons.join(' • ') : `${song.category_name} • Key ${song.original_key}`,
+  }
+}
+
+export function DiscoverPage() {
+  const { user } = useAuth()
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [query, setQuery] = useState(searchParams.get('q') || '')
+  const [occasion, setOccasion] = useState(searchParams.get('occasion') || 'Sunday Worship')
+  const [recLang, setRecLang] = useState('All')
+  const [songs, setSongs] = useState<Song[]>([])
+  const [templates, setTemplates] = useState<Template[]>([])
+  const [favIds, setFavIds] = useState<Set<string>>(new Set())
+  const [worshipSet, setWorshipSet] = useState<Song[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    setQuery(searchParams.get('q') || '')
+    const occParam = searchParams.get('occasion')
+    if (occParam) setOccasion(occParam)
+  }, [searchParams])
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [sList, tList, favs] = await Promise.all([
+          listSongsUnified(),
+          listTemplatesUnified(),
+          getFavouriteSongIds(user?.id),
+        ])
+        setSongs(sList)
+        setTemplates(tList)
+        setFavIds(favs)
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }, [user?.id])
+
+  const recommendations = useMemo(() => {
+    return songs
+      .map((song) => ({ song, ...scoreSongForOccasion(song, occasion, recLang, favIds) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+  }, [songs, occasion, recLang, favIds])
+
+  const generatePresentationFromSet = async () => {
+    const selected = worshipSet.length > 0 ? worshipSet : recommendations.slice(0, 4).map((r) => r.song)
+    if (selected.length === 0) return
+    const slides = selected.map((s, idx) =>
+      createDefaultSlide(
+        `${idx + 1}. ${s.title}`,
+        s.title,
+        `${s.artist_name} • Key ${s.original_key}${s.bible_references ? ` • ${s.bible_references}` : ''}`
+      )
+    )
+    const deck: PresentationDeck = {
+      id: crypto.randomUUID(),
+      title: `${occasion} — Worship Set`,
+      contentCategory: 'worship_lyrics',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      unit: 'px',
+      headerFooter: { showFooter: true, eventName: occasion },
+      slides,
+      updatedAt: new Date().toISOString(),
+    }
+    await persistDeck(deck, user?.id)
+    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  const qLower = query.trim().toLowerCase()
+  const matchedSongs = songs.filter((s) => {
+    if (!qLower) return true
+    return (
+      s.title.toLowerCase().includes(qLower) ||
+      s.artist_name.toLowerCase().includes(qLower) ||
+      s.category_name.toLowerCase().includes(qLower) ||
+      s.bible_references.toLowerCase().includes(qLower)
+    )
+  })
+
+  const matchedTemplates = templates.filter((t) => {
+    if (!qLower) return true
+    return t.title.toLowerCase().includes(qLower) || t.description.toLowerCase().includes(qLower)
+  })
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Compass className="h-6 w-6 text-[#8B5CF6]" />
+          Discover & Smart Worship Sets
+        </h1>
+        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+          Rule-based worship set recommendations tailored by occasion, mood, tempo, key, and favourites, plus global search.
+        </p>
+      </div>
+
+      {/* Global Search */}
+      <div className="lc-card p-4 flex flex-col sm:flex-row gap-3">
+        <div className="relative flex-1">
+          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setSearchParams((prev) => {
+                if (e.target.value) prev.set('q', e.target.value)
+                else prev.delete('q')
+                return prev
+              })
+            }}
+            placeholder="Global search: songs, artists, templates, scripture..."
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-10 pr-4 py-2.5 text-sm"
+          />
+        </div>
+        <select
+          aria-label="Select occasion"
+          value={occasion}
+          onChange={(e) => setOccasion(e.target.value)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2.5 text-xs font-semibold"
+        >
+          {WORSHIP_OCCASIONS.map((occ) => (
+            <option key={occ} value={occ}>
+              Occasion: {occ}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Language preference"
+          value={recLang}
+          onChange={(e) => setRecLang(e.target.value)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2.5 text-xs"
+        >
+          <option value="All">All Languages</option>
+          <option value="English">English</option>
+          <option value="Hindi">Hindi</option>
+        </select>
+      </div>
+
+      {/* Smart Worship Sets Recommendation Engine */}
+      <section className="lc-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <Sparkles className="h-4.5 w-4.5 text-[#C4A5FF]" />
+              Recommended Worship Set for “{occasion}”
+            </h2>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Transparent metadata scoring (occasion tags, tempo range, language, and saved favourites).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={generatePresentationFromSet}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            Generate Set Slides ({worshipSet.length || Math.min(4, recommendations.length)})
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {recommendations.map(({ song, reason }) => {
+            const inSet = worshipSet.some((w) => w.id === song.id)
+            return (
+              <div key={song.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 flex flex-col justify-between gap-2 text-xs">
+                <div>
+                  <Link to={`/songs/${song.slug || song.id}`} className="font-bold text-sm hover:text-[#C4A5FF]">
+                    {song.title}
+                  </Link>
+                  <p className="text-[var(--lc-text-muted)]">{song.artist_name} • Key {song.original_key}</p>
+                  <p className="text-[11px] text-emerald-400 mt-1">{reason}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWorshipSet((prev) =>
+                      inSet ? prev.filter((x) => x.id !== song.id) : [...prev, song]
+                    )
+                  }
+                  className={`rounded-lg py-1.5 font-semibold border ${
+                    inSet
+                      ? 'bg-[#7041A5] border-[#7041A5] text-white'
+                      : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
+                  }`}
+                >
+                  {inSet ? 'Added to Set ✓' : '+ Add to Worship Set'}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      </section>
+
+      {loading ? (
+        <LoadingState label="Searching worship resources..." />
+      ) : (
+        <>
+          <section className="space-y-3">
+            <h2 className="font-bold text-lg">All Matching Songs ({matchedSongs.length})</h2>
+            {matchedSongs.length === 0 ? (
+              <EmptyState title="No matching songs" description="Try another keyword." />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {matchedSongs.slice(0, 12).map((s, i) => (
+                  <SongCard key={s.id} song={s} index={i} />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-3">
+            <h2 className="font-bold text-lg">Templates ({matchedTemplates.length})</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {matchedTemplates.map((t) => (
+                <Link key={t.id} to="/templates" className="lc-card p-4 space-y-2 hover:border-[#8B5CF6]">
+                  <p className="font-semibold text-sm">{t.title}</p>
+                  <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{t.description}</p>
+                  <span className="inline-block text-[11px] text-[#C4A5FF]">{t.category}</span>
+                </Link>
+              ))}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  )
+}
+
+export function WorkspacesPage() {
+  const { user } = useAuth()
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const [selectedWs, setSelectedWs] = useState<Workspace | null>(null)
+  const [folders, setFolders] = useState<Array<{ id: string; name: string }>>([])
+  const [ministries, setMinistries] = useState<Ministry[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+
+  const [name, setName] = useState('')
+  const [churchName, setChurchName] = useState('')
+  const [folderName, setFolderName] = useState('')
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteRole, setInviteRole] = useState<'view' | 'edit' | 'manage'>('edit')
+  const [inviteLink, setInviteLink] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [cacheInfo, setCacheInfo] = useState<{ usedMB: number; quotaMB: number } | null>(null)
+  const [localDraftCount, setLocalDraftCount] = useState(0)
+
+  const loadWorkspaces = useCallback(async () => {
+    const est = await estimateCacheUsageMB()
+    setCacheInfo(est)
+    setLocalDraftCount((await listStudioDrafts()).length)
+
+    if (!supabase || !user) {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    setError(null)
+    try {
+      const { data, error: wsErr } = await supabase
+        .from('workspaces')
+        .select('*')
+        .eq('is_archived', false)
+        .order('updated_at', { ascending: false })
+      if (wsErr) throw wsErr
+      const list = (data ?? []) as Workspace[]
+      setWorkspaces(list)
+      if (list.length > 0 && !selectedWs) setSelectedWs(list[0])
+    } catch (err) {
+      setError(getSupabaseErrorMessage(err, 'Failed to load workspaces.'))
+    } finally {
+      setLoading(false)
+    }
+  }, [user, selectedWs])
+
+  useEffect(() => {
+    void loadWorkspaces()
+  }, [loadWorkspaces])
+
+  useEffect(() => {
+    if (!supabase || !selectedWs) return
+    void (async () => {
+      const [fRes, mRes] = await Promise.all([
+        supabase.from('workspace_folders').select('id, name').eq('workspace_id', selectedWs.id).order('sort_order'),
+        supabase.from('ministries').select('*').eq('workspace_id', selectedWs.id).order('name'),
+      ])
+      if (fRes.data) setFolders(fRes.data as Array<{ id: string; name: string }>)
+      if (mRes.data) setMinistries(mRes.data as Ministry[])
+    })()
+  }, [selectedWs])
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!supabase || !user || !name.trim()) return
+    setCreating(true)
+    setError(null)
+    try {
+      const slug = `${slugify(name)}-${Date.now().toString(36)}`
+      const { data, error: insErr } = await supabase
+        .from('workspaces')
+        .insert({
+          name: name.trim(),
+          slug,
+          church_name: churchName.trim(),
+          owner_id: user.id,
+        })
+        .select()
+        .single()
+      if (insErr) throw insErr
+      const created = data as Workspace
+      // Seed default 8 ministries for the workspace
+      await supabase.from('ministries').insert(
+        DEFAULT_MINISTRIES.map((m) => ({
+          workspace_id: created.id,
+          slug: m.type,
+          name: m.name,
+          ministry_type: m.type as MinistryType,
+          description: m.description,
+          color: m.color,
+          is_default: true,
+          created_by: user.id,
+        }))
+      )
+      setWorkspaces((prev) => [created, ...prev])
+      setSelectedWs(created)
+      setName('')
+      setChurchName('')
+    } catch (err) {
+      setError(getSupabaseErrorMessage(err, 'Could not create workspace.'))
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const handleAddFolder = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!supabase || !user || !selectedWs || !folderName.trim()) return
+    const { data } = await supabase
+      .from('workspace_folders')
+      .insert({ workspace_id: selectedWs.id, name: folderName.trim(), created_by: user.id })
+      .select('id, name')
+      .single()
+    if (data) setFolders((prev) => [...prev, data as { id: string; name: string }])
+    setFolderName('')
+  }
+
+  const handleInvite = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!supabase || !user || !selectedWs) return
+    const { data, error: invErr } = await supabase
+      .from('invitations')
+      .insert({
+        workspace_id: selectedWs.id,
+        invited_email: inviteEmail.trim(),
+        role: inviteRole,
+        invited_by: user.id,
+      })
+      .select('token')
+      .single()
+    if (invErr) {
+      setError(getSupabaseErrorMessage(invErr))
+      return
+    }
+    if (data?.token) {
+      setInviteLink(`${window.location.origin}/collaboration?invite=${data.token}`)
+      setInviteEmail('')
+    }
+  }
+
+  const handleExportBackup = async () => {
+    const drafts = await listStudioDrafts()
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      workspaces,
+      presentations: drafts.map((d) => d.payload),
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `lyricalchurch-backup-${new Date().toISOString().slice(0, 10)}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  if (!user) {
+    return (
+      <EmptyState
+        icon={<FolderKanban className="h-6 w-6" />}
+        title="Sign in to access Church Workspaces"
+        description="Workspaces organize your church's songs, ministries, folders, presentations, and real-time team permissions."
+        action={
+          <Link to="/auth" className="rounded-xl bg-[#7041A5] text-white px-5 py-2.5 text-xs font-semibold">
+            Sign In / Create Account
+          </Link>
+        }
+      />
+    )
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold">Workspaces & Team Hub</h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Manage church workspaces, folders, ministries, team invitations, and zero-budget backups.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleExportBackup}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold"
+        >
+          <Download className="h-3.5 w-3.5 text-[#C4A5FF]" />
+          Download Backup (.json)
+        </button>
+      </div>
+
+      {/* Zero-Budget Storage Monitor */}
+      <div className="lc-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5">
+          <HardDrive className="h-4 w-4 text-[#C4A5FF]" />
+          <span>
+            Local Offline Cache: <strong>{localDraftCount} presentation draft(s)</strong>
+            {cacheInfo ? ` • ${cacheInfo.usedMB} MB used` : ''}
+          </span>
+        </div>
+        <span className="text-[11px] text-[var(--lc-text-muted)]">
+          Zero-budget optimized • Images auto-compressed before upload
+        </span>
+      </div>
+
+      {error ? <ErrorState message={error} onRetry={loadWorkspaces} /> : null}
+
+      <form onSubmit={handleCreate} className="lc-card p-5 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+        <div className="space-y-1">
+          <label className="text-xs font-medium">Workspace Name *</label>
+          <input
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. Grace Sunday Worship Team"
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <label className="text-xs font-medium">Church / Parish Name</label>
+          <input
+            value={churchName}
+            onChange={(e) => setChurchName(e.target.value)}
+            placeholder="e.g. St. Mary's Parish"
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={creating}
+          className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2.5 text-xs font-semibold"
+        >
+          {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+          Create Workspace
+        </button>
+      </form>
+
+      {loading ? (
+        <LoadingState label="Loading workspaces..." />
+      ) : workspaces.length === 0 ? (
+        <EmptyState
+          icon={<FolderKanban className="h-6 w-6" />}
+          title="No workspaces yet"
+          description="Create your first church workspace above to automatically provision all 8 default ministries."
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-4 space-y-2.5">
+            {workspaces.map((ws) => (
+              <div
+                key={ws.id}
+                onClick={() => setSelectedWs(ws)}
+                className={`lc-card p-4 cursor-pointer transition space-y-1 ${
+                  selectedWs?.id === ws.id ? 'border-[#8B5CF6] bg-[#7041A5]/15' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="font-bold text-sm">{ws.name}</h2>
+                  <button
+                    type="button"
+                    onClick={async (e) => {
+                      e.stopPropagation()
+                      if (!supabase) return
+                      await supabase.from('workspaces').update({ is_archived: true }).eq('id', ws.id)
+                      setWorkspaces((prev) => prev.filter((x) => x.id !== ws.id))
+                    }}
+                    title="Archive workspace"
+                    className="p-1 text-red-400 hover:bg-red-500/15 rounded"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {ws.church_name ? <p className="text-xs text-[var(--lc-text-muted)]">{ws.church_name}</p> : null}
+              </div>
+            ))}
+          </div>
+
+          {selectedWs ? (
+            <div className="lg:col-span-8 space-y-4">
+              {/* Folders & Quick Actions */}
+              <div className="lc-card p-5 space-y-4 text-xs">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-base">{selectedWs.name} — Folders & Resources</h3>
+                  <Link
+                    to={`/studio?workspace=${selectedWs.id}`}
+                    className="rounded-xl bg-[#7041A5] text-white px-3.5 py-1.5 font-semibold"
+                  >
+                    New Presentation
+                  </Link>
+                </div>
+
+                <form onSubmit={handleAddFolder} className="flex gap-2">
+                  <input
+                    required
+                    value={folderName}
+                    onChange={(e) => setFolderName(e.target.value)}
+                    placeholder="Create folder (e.g. Easter 2026, Choir Sheets)..."
+                    className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                  <button type="submit" className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold">
+                    + Folder
+                  </button>
+                </form>
+
+                <div className="flex flex-wrap gap-2">
+                  {folders.map((f) => (
+                    <span
+                      key={f.id}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 font-medium"
+                    >
+                      <Folder className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      {f.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Invite Collaborators */}
+              <form onSubmit={handleInvite} className="lc-card p-5 space-y-3 text-xs">
+                <h3 className="font-bold text-sm flex items-center gap-1.5">
+                  <MailPlus className="h-4 w-4 text-[#C4A5FF]" />
+                  Invite Team Member to {selectedWs.name}
+                </h3>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="email"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="teammate@church.org (or leave blank for link invite)"
+                    className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as 'view' | 'edit' | 'manage')}
+                    className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  >
+                    <option value="view">Invite to View</option>
+                    <option value="edit">Invite to Edit</option>
+                    <option value="manage">Invite to Manage</option>
+                  </select>
+                  <button type="submit" className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold">
+                    Create Invite
+                  </button>
+                </div>
+                {inviteLink ? (
+                  <p className="rounded-xl bg-emerald-500/15 border border-emerald-500/35 p-2.5 text-emerald-300 break-all">
+                    Invitation link created: <code className="font-mono">{inviteLink}</code>
+                  </p>
+                ) : null}
+              </form>
+
+              {/* Ministries inside workspace */}
+              <div className="lc-card p-5 space-y-3 text-xs">
+                <h3 className="font-bold text-sm flex items-center gap-1.5">
+                  <Activity className="h-4 w-4 text-[#C4A5FF]" />
+                  Ministries in Workspace ({ministries.length})
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {ministries.map((m) => (
+                    <div key={m.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3">
+                      <p className="font-bold text-[#C4A5FF]">{m.name}</p>
+                      <p className="text-[11px] text-[var(--lc-text-muted)]">{m.description}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function TemplatesPage() {
+  const { user } = useAuth()
+  const [templates, setTemplates] = useState<Template[]>([])
+  const [favIds, setFavIds] = useState<Set<string>>(new Set())
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const list = await listTemplatesUnified()
+        setTemplates(list)
+        if (supabase && user) {
+          try {
+            const { data: favs } = await supabase.from('template_favourites').select('template_id').eq('user_id', user.id)
+            if (favs) setFavIds(new Set(favs.map((f) => f.template_id as string)))
+          } catch {
+            // ignore
+          }
+        }
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }, [user])
+
+  const toggleFav = async (tplId: string) => {
+    if (!supabase || !user) return
+    const exists = favIds.has(tplId)
+    if (exists) {
+      await supabase.from('template_favourites').delete().eq('user_id', user.id).eq('template_id', tplId)
+      setFavIds((prev) => {
+        const next = new Set(prev)
+        next.delete(tplId)
+        return next
+      })
+    } else {
+      await supabase.from('template_favourites').insert({ user_id: user.id, template_id: tplId })
+      setFavIds((prev) => new Set(prev).add(tplId))
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <LayoutTemplate className="h-6 w-6 text-[#8B5CF6]" />
+          Presentation & Worship Templates
+        </h1>
+        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+          Selecting “Use Template” creates a completely independent editable copy in your account — never altering the original.
+        </p>
+      </div>
+
+      {loading ? (
+        <LoadingState label="Loading templates..." />
+      ) : templates.length === 0 ? (
+        <EmptyState
+          icon={<LayoutTemplate className="h-6 w-6" />}
+          title="No templates available yet"
+          description="Apply supabase/ALL_MIGRATIONS.sql to load starter templates."
+        />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {templates.map((tpl) => {
+            const isFav = favIds.has(tpl.id)
+            return (
+              <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="relative h-32 rounded-xl bg-gradient-to-br from-[#7041A5]/65 via-[#281845] to-[#101014] flex items-center justify-center p-3 text-center">
+                    <span className="font-bold text-white text-sm">{tpl.title}</span>
+                    {user ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleFav(tpl.id)}
+                        className={`absolute top-2 right-2 p-1.5 rounded-lg bg-black/40 ${
+                          isFav ? 'text-pink-400' : 'text-white/70'
+                        }`}
+                      >
+                        <Heart className={`h-3.5 w-3.5 ${isFav ? 'fill-current' : ''}`} />
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="flex justify-between text-[11px] text-[#C4A5FF]">
+                    <span>{tpl.category}</span>
+                    <span>{tpl.slide_count} slides</span>
+                  </div>
+                  <p className="text-xs text-[var(--lc-text-muted)]">{tpl.description}</p>
+                </div>
+                <Link
+                  to={`/studio?template=${tpl.id}`}
+                  className="w-full text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 text-xs font-semibold transition"
+                >
+                  Use Template (Independent Copy)
+                </Link>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function MinistriesPage() {
+  const [customMinistries, setCustomMinistries] = useState<Array<{ name: string; description: string; color: string }>>([])
+  const [newName, setNewName] = useState('')
+  const [newDesc, setNewDesc] = useState('')
+
+  const handleAddCustom = (e: FormEvent) => {
+    e.preventDefault()
+    if (!newName.trim()) return
+    setCustomMinistries((prev) => [
+      { name: newName.trim(), description: newDesc.trim() || 'Custom church ministry section.', color: '#8B5CF6' },
+      ...prev,
+    ])
+    setNewName('')
+    setNewDesc('')
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Church className="h-6 w-6 text-[#8B5CF6]" />
+          Church Ministries
+        </h1>
+        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+          Dedicated ministry workspaces for Song, Dance, Media, Music, Youth, Prayer & Adoration, Liturgy, Events, plus your own custom ministries.
+        </p>
+      </div>
+
+      <form onSubmit={handleAddCustom} className="lc-card p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end text-xs">
+        <input
+          required
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+          placeholder="Custom Ministry Name (e.g. Choir / Outreach)"
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+        />
+        <input
+          value={newDesc}
+          onChange={(e) => setNewDesc(e.target.value)}
+          placeholder="Description & ministry focus..."
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+        />
+        <button type="submit" className="rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold">
+          + Add Custom Ministry
+        </button>
+      </form>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[...customMinistries, ...DEFAULT_MINISTRIES].map((m, idx) => (
+          <div key={`${m.name}-${idx}`} className="lc-card p-5 space-y-3">
+            <div
+              className="h-10 w-10 rounded-xl flex items-center justify-center text-white font-bold"
+              style={{ backgroundColor: m.color }}
+            >
+              {m.name[0]}
+            </div>
+            <h2 className="font-bold text-base">{m.name}</h2>
+            <p className="text-xs text-[var(--lc-text-muted)] leading-relaxed">{m.description}</p>
+            <Link to="/workspaces" className="inline-block text-xs font-semibold text-[#C4A5FF] hover:underline">
+              Manage in Workspace →
+            </Link>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function CollaborationPage() {
+  const { user } = useAuth()
+  const [searchParams] = useSearchParams()
+  const inviteToken = searchParams.get('invite')
+  const [invitations, setInvitations] = useState<Array<{ id: string; invited_email: string; role: string; status: string; workspace_id: string | null }>>([])
+  const [inviteStatus, setInviteStatus] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    void (async () => {
+      if (inviteToken) {
+        const { data: inv } = await supabase
+          .from('invitations')
+          .select('*')
+          .eq('token', inviteToken)
+          .eq('status', 'pending')
+          .maybeSingle()
+        if (inv) {
+          await supabase
+            .from('invitations')
+            .update({ status: 'accepted', accepted_by: user.id })
+            .eq('id', inv.id)
+          if (inv.workspace_id) {
+            await supabase.from('workspace_members').upsert({
+              workspace_id: inv.workspace_id,
+              user_id: user.id,
+              role: inv.role === 'manage' ? 'admin' : inv.role === 'edit' ? 'editor' : 'viewer',
+            })
+          }
+          setInviteStatus('Invitation accepted! You now have collaborative access.')
+        }
+      }
+      const { data } = await supabase.from('invitations').select('*').order('created_at', { ascending: false }).limit(20)
+      if (data) setInvitations(data as typeof invitations)
+    })()
+  }, [user, inviteToken])
+
+  if (!user) {
+    return (
+      <EmptyState
+        icon={<Users className="h-6 w-6" />}
+        title="Sign in to collaborate in real time"
+        description="Authenticated teammates can co-edit presentations simultaneously with live named cursors, presence indicators, and workspace invitations."
+        action={
+          <Link to="/auth" className="rounded-xl bg-[#7041A5] text-white px-5 py-2.5 text-xs font-semibold">
+            Sign In to Collaborate
+          </Link>
+        }
+      />
+    )
+  }
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Users className="h-6 w-6 text-[#8B5CF6]" />
+          Real-Time Team Collaboration
+        </h1>
+        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+          Manage invitations, join shared workspaces, and launch live multi-user Presentation Studio sessions.
+        </p>
+      </div>
+
+      {inviteStatus ? (
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/15 p-4 text-xs text-emerald-300">
+          {inviteStatus}
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="lc-card p-5 space-y-3">
+          <h2 className="font-bold text-base">Live Presentation Co-Editing</h2>
+          <p className="text-xs text-[var(--lc-text-muted)]">
+            Open any presentation in Presentation Studio with teammates to see live colored named cursors, instant slide
+            synchronization, and online presence indicators via Supabase Realtime.
+          </p>
+          <Link to="/studio" className="inline-block rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold">
+            Open Presentation Studio
+          </Link>
+        </div>
+
+        <div className="lc-card p-5 space-y-3">
+          <h2 className="font-bold text-base">Active & Sent Invitations ({invitations.length})</h2>
+          {invitations.length === 0 ? (
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              No invitations yet. Open any Workspace to invite teammates by email or shareable link.
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-48 overflow-y-auto text-xs">
+              {invitations.map((inv) => (
+                <div key={inv.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 flex justify-between">
+                  <span>{inv.invited_email || 'Shareable Link Invite'}</span>
+                  <span className="text-[#C4A5FF] font-semibold">
+                    {inv.role} • {inv.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

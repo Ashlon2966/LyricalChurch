@@ -1,0 +1,253 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { Plus, Presentation, Quote, Search } from 'lucide-react'
+import { LoadingState } from '../components/ui/StateViews'
+import { useAuth } from '../contexts/AuthContext'
+import { supabase } from '../lib/supabase'
+import { persistDeck } from '../services/studioStore'
+import { createDefaultSlide, createDefaultTextStyle, type PresentationDeck } from '../types/studio'
+
+interface QuoteItem {
+  id: string
+  quote_text: string
+  author: string
+  source: string
+  category: string
+  language: string
+  tags: string[]
+}
+
+const FALLBACK_PD_QUOTES: QuoteItem[] = [
+  {
+    id: 'pd-1',
+    quote_text: 'Thou hast made us for Thyself, O Lord, and our heart is restless until it finds its rest in Thee.',
+    author: 'Augustine of Hippo',
+    source: 'Confessions (c. 397 AD)',
+    category: 'Prayer & Adoration',
+    language: 'English',
+    tags: ['rest', 'adoration'],
+  },
+  {
+    id: 'pd-2',
+    quote_text: 'Next to the Word of God, the noble art of music is the greatest treasure in the world.',
+    author: 'Martin Luther',
+    source: 'Preface to Symphoniae Iucundae (1538)',
+    category: 'Worship & Music',
+    language: 'English',
+    tags: ['music', 'worship'],
+  },
+  {
+    id: 'pd-3',
+    quote_text: "God's work done in God's way will never lack God's supplies.",
+    author: 'J. Hudson Taylor',
+    source: 'China Inland Mission Writings (19th c.)',
+    category: 'Ministry & Service',
+    language: 'English',
+    tags: ['faith', 'service'],
+  },
+  {
+    id: 'pd-4',
+    quote_text: 'Begin your day with God; kneel down in prayer and seek His face before speaking to any other.',
+    author: 'Charles H. Spurgeon',
+    source: 'Morning by Morning (1865)',
+    category: 'Prayer & Adoration',
+    language: 'English',
+    tags: ['prayer', 'devotion'],
+  },
+]
+
+export function QuotesLibraryPage() {
+  const { user } = useAuth()
+  const navigate = useNavigate()
+  const [quotes, setQuotes] = useState<QuoteItem[]>(FALLBACK_PD_QUOTES)
+  const [loading, setLoading] = useState(true)
+  const [search, setSearch] = useState('')
+  const [quoteText, setQuoteText] = useState('')
+  const [author, setAuthor] = useState('')
+  const [source, setSource] = useState('')
+  const [category, setCategory] = useState('Faith & Grace')
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false)
+      return
+    }
+    void (async () => {
+      try {
+        const { data } = await supabase
+          .from('christian_quotes')
+          .select('*')
+          .eq('is_public', true)
+          .order('created_at', { ascending: false })
+        if (data && data.length > 0) setQuotes(data as QuoteItem[])
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }, [])
+
+  const handleAdd = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!quoteText.trim() || !author.trim()) return
+    const item: QuoteItem = {
+      id: crypto.randomUUID(),
+      quote_text: quoteText.trim(),
+      author: author.trim(),
+      source: source.trim(),
+      category,
+      language: 'English',
+      tags: [],
+    }
+    setQuotes((prev) => [item, ...prev])
+    if (supabase && user) {
+      await supabase.from('christian_quotes').insert({
+        quote_text: item.quote_text,
+        author: item.author,
+        source: item.source,
+        category: item.category,
+        language: 'English',
+        is_public: true,
+        created_by: user.id,
+      })
+    }
+    setQuoteText('')
+    setAuthor('')
+    setSource('')
+  }
+
+  const turnIntoSlide = async (q: QuoteItem) => {
+    const slide = createDefaultSlide(
+      q.author,
+      `“${q.quote_text}”`,
+      `${q.author}${q.source ? ` — ${q.source}` : ''}`
+    )
+    slide.layers[0].textStyle = createDefaultTextStyle({
+      fontFamily: 'Cormorant Garamond',
+      fontSize: 66,
+      italic: true,
+    })
+    const deck: PresentationDeck = {
+      id: crypto.randomUUID(),
+      title: `Quote — ${q.author}`,
+      contentCategory: 'christian_quotation',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      unit: 'px',
+      headerFooter: {},
+      slides: [slide],
+      updatedAt: new Date().toISOString(),
+    }
+    await persistDeck(deck, user?.id)
+    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  const filtered = quotes.filter((q) => {
+    const s = search.toLowerCase().trim()
+    if (!s) return true
+    return (
+      q.quote_text.toLowerCase().includes(s) ||
+      q.author.toLowerCase().includes(s) ||
+      q.category.toLowerCase().includes(s)
+    )
+  })
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Quote className="h-6 w-6 text-[#8B5CF6]" />
+          Christian Quotation Library
+        </h1>
+        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+          Verified historical Christian quotes and church-contributed reflections ready to turn into presentation slides.
+        </p>
+      </div>
+
+      <div className="lc-card p-3 relative">
+        <Search className="absolute left-6 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search quotes, authors, or categories..."
+          className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <form onSubmit={handleAdd} className="lg:col-span-4 lc-card p-5 space-y-3 text-xs h-fit">
+          <h2 className="font-bold text-sm">Add Verified Quotation</h2>
+          <textarea
+            rows={4}
+            required
+            value={quoteText}
+            onChange={(e) => setQuoteText(e.target.value)}
+            placeholder="Quote text..."
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 text-sm"
+          />
+          <input
+            required
+            value={author}
+            onChange={(e) => setAuthor(e.target.value)}
+            placeholder="Author (exact attribution)"
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+          />
+          <input
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+            placeholder="Book / Sermon / Year (optional)"
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+          />
+          <select
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+          >
+            <option>Faith & Grace</option>
+            <option>Prayer & Adoration</option>
+            <option>Worship & Music</option>
+            <option>Ministry & Service</option>
+            <option>Love & Discipleship</option>
+          </select>
+          <button
+            type="submit"
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold"
+          >
+            <Plus className="h-4 w-4" /> Add Quote
+          </button>
+        </form>
+
+        <div className="lg:col-span-8 space-y-3">
+          {loading ? (
+            <LoadingState label="Loading quotations..." />
+          ) : (
+            filtered.map((q) => (
+              <div key={q.id} className="lc-card p-5 space-y-3">
+                <span className="inline-block rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 text-[11px] font-semibold">
+                  {q.category}
+                </span>
+                <blockquote className="text-base sm:text-lg font-serif italic leading-relaxed">
+                  “{q.quote_text}”
+                </blockquote>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--lc-border)] text-xs">
+                  <span className="text-[var(--lc-text-muted)]">
+                    <strong>{q.author}</strong>
+                    {q.source ? ` • ${q.source}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => turnIntoSlide(q)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3.5 py-1.5 font-semibold"
+                  >
+                    <Presentation className="h-3.5 w-3.5" />
+                    Turn into Slide
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

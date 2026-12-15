@@ -1,0 +1,495 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import {
+  ArrowDown,
+  ArrowUp,
+  CalendarClock,
+  Copy,
+  GripVertical,
+  Loader2,
+  Plus,
+  Presentation,
+  Save,
+  Trash2,
+} from 'lucide-react'
+import { EmptyState, LoadingState } from '../components/ui/StateViews'
+import { useAuth } from '../contexts/AuthContext'
+import { supabase } from '../lib/supabase'
+import { WORSHIP_OCCASIONS } from '../lib/utils'
+import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache'
+import { persistDeck } from '../services/studioStore'
+import { createDefaultSlide, type PresentationDeck } from '../types/studio'
+
+type ServiceItemType =
+  | 'welcome'
+  | 'opening_prayer'
+  | 'praise_song'
+  | 'worship_song'
+  | 'bible_reading'
+  | 'sermon_slides'
+  | 'announcements'
+  | 'closing_prayer'
+  | 'custom'
+
+interface ServicePlanItemDraft {
+  id: string
+  itemType: ServiceItemType
+  title: string
+  durationMinutes: number
+  bibleReference: string
+  assignedTo: string
+  notes: string
+}
+
+interface ServicePlanDraft {
+  id: string
+  title: string
+  serviceDate: string
+  occasion: string
+  items: ServicePlanItemDraft[]
+  updatedAt: string
+}
+
+const ITEM_TYPE_LABELS: { value: ServiceItemType; label: string }[] = [
+  { value: 'welcome', label: 'Welcome' },
+  { value: 'opening_prayer', label: 'Opening Prayer' },
+  { value: 'praise_song', label: 'Praise & Worship Song' },
+  { value: 'worship_song', label: 'Adoration / Worship Song' },
+  { value: 'bible_reading', label: 'Bible Reading' },
+  { value: 'sermon_slides', label: 'Sermon / Reflection' },
+  { value: 'announcements', label: 'Church Announcements' },
+  { value: 'closing_prayer', label: 'Closing Prayer' },
+  { value: 'custom', label: 'Custom Section' },
+]
+
+function createStarterPlan(): ServicePlanDraft {
+  return {
+    id: crypto.randomUUID(),
+    title: 'Sunday Morning Worship Service',
+    serviceDate: new Date().toISOString().slice(0, 10),
+    occasion: 'Sunday Worship',
+    items: [
+      { id: crypto.randomUUID(), itemType: 'welcome', title: 'Welcome & Call to Worship', durationMinutes: 5, bibleReference: 'Psalm 100:1-5', assignedTo: 'Worship Leader', notes: '' },
+      { id: crypto.randomUUID(), itemType: 'opening_prayer', title: 'Opening Prayer', durationMinutes: 3, bibleReference: '', assignedTo: 'Pastor / Elder', notes: '' },
+      { id: crypto.randomUUID(), itemType: 'praise_song', title: 'Praise Anthem — Come, Thou Fount', durationMinutes: 6, bibleReference: '', assignedTo: 'Worship Team', notes: 'Key of D' },
+      { id: crypto.randomUUID(), itemType: 'worship_song', title: 'Adoration — Holy, Holy, Holy', durationMinutes: 6, bibleReference: 'Revelation 4:8', assignedTo: 'Choir & Band', notes: 'Key of D' },
+      { id: crypto.randomUUID(), itemType: 'bible_reading', title: 'Scripture Reading', durationMinutes: 5, bibleReference: 'John 3:16-21', assignedTo: 'Reader', notes: '' },
+      { id: crypto.randomUUID(), itemType: 'sermon_slides', title: 'Sermon & Reflection', durationMinutes: 30, bibleReference: '', assignedTo: 'Preacher', notes: '' },
+      { id: crypto.randomUUID(), itemType: 'announcements', title: 'Church Announcements', durationMinutes: 5, bibleReference: '', assignedTo: 'Media Team', notes: '' },
+      { id: crypto.randomUUID(), itemType: 'closing_prayer', title: 'Closing Prayer & Benediction', durationMinutes: 4, bibleReference: 'Numbers 6:24-26', assignedTo: 'Pastor', notes: '' },
+    ],
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export function ServicePlannerPage() {
+  const { user } = useAuth()
+  const navigate = useNavigate()
+  const [plans, setPlans] = useState<ServicePlanDraft[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [dragIdx, setDragIdx] = useState<number | null>(null)
+
+  const loadPlans = useCallback(async () => {
+    setLoading(true)
+    const scope = user?.id || 'guest'
+    const cached = await getBibleLocalKV<ServicePlanDraft[]>(`service_plans:${scope}`)
+    if (cached && cached.length > 0) {
+      setPlans(cached)
+      setActiveId(cached[0].id)
+      setLoading(false)
+      return
+    }
+    const starter = createStarterPlan()
+    setPlans([starter])
+    setActiveId(starter.id)
+    setLoading(false)
+  }, [user?.id])
+
+  useEffect(() => {
+    void loadPlans()
+  }, [loadPlans])
+
+  const activePlan = useMemo(
+    () => plans.find((p) => p.id === activeId) ?? plans[0],
+    [plans, activeId]
+  )
+
+  const totalMinutes = useMemo(
+    () => (activePlan?.items ?? []).reduce((sum, item) => sum + (Number(item.durationMinutes) || 0), 0),
+    [activePlan]
+  )
+
+  const updateActivePlan = (updater: (p: ServicePlanDraft) => ServicePlanDraft) => {
+    if (!activePlan) return
+    setPlans((prev) =>
+      prev.map((p) => (p.id === activePlan.id ? { ...updater(p), updatedAt: new Date().toISOString() } : p))
+    )
+  }
+
+  const handleSave = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (!activePlan) return
+    setSaving(true)
+    const scope = user?.id || 'guest'
+    await setBibleLocalKV(`service_plans:${scope}`, plans)
+
+    if (supabase && user) {
+      try {
+        await supabase.from('service_plans').upsert({
+          id: activePlan.id,
+          title: activePlan.title,
+          service_date: activePlan.serviceDate || null,
+          occasion: activePlan.occasion,
+          created_by: user.id,
+        })
+        await supabase.from('service_plan_items').delete().eq('service_plan_id', activePlan.id)
+        if (activePlan.items.length > 0) {
+          await supabase.from('service_plan_items').insert(
+            activePlan.items.map((it, idx) => ({
+              id: it.id,
+              service_plan_id: activePlan.id,
+              item_type: it.itemType,
+              title: it.title,
+              sort_order: idx + 1,
+              duration_minutes: it.durationMinutes,
+              bible_reference: it.bibleReference,
+              assigned_to: it.assignedTo,
+              notes: it.notes,
+            }))
+          )
+        }
+      } catch {
+        // Local cache saved even if remote migration hasn't run yet
+      }
+    }
+    setSaving(false)
+    setNotice('Service plan saved.')
+    setTimeout(() => setNotice(null), 2500)
+  }
+
+  const addItem = (itemType: ServiceItemType) => {
+    const label = ITEM_TYPE_LABELS.find((t) => t.value === itemType)?.label || 'Section'
+    updateActivePlan((p) => ({
+      ...p,
+      items: [
+        ...p.items,
+        {
+          id: crypto.randomUUID(),
+          itemType,
+          title: label,
+          durationMinutes: 5,
+          bibleReference: '',
+          assignedTo: '',
+          notes: '',
+        },
+      ],
+    }))
+  }
+
+  const moveItem = (idx: number, delta: -1 | 1) => {
+    if (!activePlan) return
+    const target = idx + delta
+    if (target < 0 || target >= activePlan.items.length) return
+    updateActivePlan((p) => {
+      const next = [...p.items]
+      const [m] = next.splice(idx, 1)
+      next.splice(target, 0, m)
+      return { ...p, items: next }
+    })
+  }
+
+  const duplicateActivePlan = () => {
+    if (!activePlan) return
+    const copy: ServicePlanDraft = {
+      ...structuredClone(activePlan),
+      id: crypto.randomUUID(),
+      title: `${activePlan.title} (Copy)`,
+      items: activePlan.items.map((i) => ({ ...i, id: crypto.randomUUID() })),
+      updatedAt: new Date().toISOString(),
+    }
+    setPlans((prev) => [copy, ...prev])
+    setActiveId(copy.id)
+  }
+
+  const generateServicePresentation = async () => {
+    if (!activePlan) return
+    const slides = activePlan.items.map((item, idx) => {
+      const s = createDefaultSlide(
+        `${idx + 1}. ${item.title}`,
+        item.title,
+        [item.bibleReference, item.assignedTo, `${item.durationMinutes} min`].filter(Boolean).join(' • ')
+      )
+      s.speakerNotes = item.notes
+      return s
+    })
+    const deck: PresentationDeck = {
+      id: crypto.randomUUID(),
+      title: activePlan.title,
+      contentCategory: 'event_info',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      unit: 'px',
+      headerFooter: {
+        showHeader: true,
+        eventName: `${activePlan.occasion} • ${activePlan.serviceDate}`,
+      },
+      slides,
+      updatedAt: new Date().toISOString(),
+    }
+    await persistDeck(deck, user?.id)
+    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  if (loading) return <LoadingState label="Loading Service Planner..." />
+  if (!activePlan) return <EmptyState title="No service plans" description="Create a worship service plan." />
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <CalendarClock className="h-6 w-6 text-[#8B5CF6]" />
+            Worship Service Planner
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Plan complete church service orders with duration estimates, assigned leaders, scriptures, and notes.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const np = createStarterPlan()
+              setPlans((prev) => [np, ...prev])
+              setActiveId(np.id)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] px-3 py-2 text-xs font-semibold hover:border-[#8B5CF6]"
+          >
+            <Plus className="h-3.5 w-3.5" /> New Plan
+          </button>
+          <button
+            type="button"
+            onClick={duplicateActivePlan}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] px-3 py-2 text-xs font-semibold hover:border-[#8B5CF6]"
+          >
+            <Copy className="h-3.5 w-3.5" /> Duplicate
+          </button>
+          <button
+            type="button"
+            onClick={generateServicePresentation}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-3 py-2 text-xs font-semibold hover:bg-[#7041A5]/30"
+          >
+            <Presentation className="h-3.5 w-3.5" /> Generate Slides
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSave()}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+          >
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            Save Plan
+          </button>
+        </div>
+      </div>
+
+      {notice ? (
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
+          {notice}
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Saved Plans List */}
+        <aside className="lg:col-span-3 lc-card p-4 space-y-3">
+          <p className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF]">Saved Service Plans</p>
+          <div className="space-y-2">
+            {plans.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setActiveId(p.id)}
+                className={`w-full text-left rounded-xl border p-3 text-xs space-y-0.5 transition ${
+                  p.id === activePlan.id
+                    ? 'border-[#8B5CF6] bg-[#7041A5]/15'
+                    : 'border-[var(--lc-border)] bg-[var(--lc-bg)]'
+                }`}
+              >
+                <p className="font-bold truncate">{p.title}</p>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  {p.occasion} • {p.serviceDate}
+                </p>
+              </button>
+            ))}
+          </div>
+          {!user ? (
+            <p className="text-[11px] text-[var(--lc-text-muted)] pt-2 border-t border-[var(--lc-border)]">
+              <Link to="/auth" className="text-[#C4A5FF] underline">
+                Sign in
+              </Link>{' '}
+              to sync service plans to your church workspace.
+            </p>
+          ) : null}
+        </aside>
+
+        {/* Active Plan Sequence Builder */}
+        <section className="lg:col-span-9 space-y-4">
+          <div className="lc-card p-5 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs">
+            <div className="sm:col-span-2 space-y-1">
+              <label className="font-semibold">Service Title</label>
+              <input
+                value={activePlan.title}
+                onChange={(e) => updateActivePlan((p) => ({ ...p, title: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm font-semibold"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="font-semibold">Occasion</label>
+              <select
+                value={activePlan.occasion}
+                onChange={(e) => updateActivePlan((p) => ({ ...p, occasion: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+              >
+                {WORSHIP_OCCASIONS.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="rounded-xl bg-[#7041A5]/15 border border-[#8B5CF6]/35 px-3 py-2 text-center">
+              <p className="text-[10px] uppercase text-[#C4A5FF]">Estimated Duration</p>
+              <p className="text-lg font-bold">{totalMinutes} min</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {ITEM_TYPE_LABELS.map((it) => (
+              <button
+                key={it.value}
+                type="button"
+                onClick={() => addItem(it.value)}
+                className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-[11px] font-medium"
+              >
+                + {it.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-2.5">
+            {activePlan.items.map((item, idx) => (
+              <div
+                key={item.id}
+                draggable
+                onDragStart={() => setDragIdx(idx)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (dragIdx === null || dragIdx === idx) return
+                  updateActivePlan((p) => {
+                    const next = [...p.items]
+                    const [moved] = next.splice(dragIdx, 1)
+                    next.splice(idx, 0, moved)
+                    return { ...p, items: next }
+                  })
+                  setDragIdx(null)
+                }}
+                className="lc-card p-4 space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                    <GripVertical className="h-4 w-4 text-[var(--lc-text-muted)] cursor-grab" />
+                    <span className="font-mono text-[#C4A5FF] font-bold">{idx + 1}.</span>
+                    <input
+                      value={item.title}
+                      onChange={(e) =>
+                        updateActivePlan((p) => ({
+                          ...p,
+                          items: p.items.map((x) => (x.id === item.id ? { ...x, title: e.target.value } : x)),
+                        }))
+                      }
+                      className="flex-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5 font-semibold"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={item.durationMinutes}
+                      onChange={(e) =>
+                        updateActivePlan((p) => ({
+                          ...p,
+                          items: p.items.map((x) =>
+                            x.id === item.id ? { ...x, durationMinutes: Number(e.target.value) } : x
+                          ),
+                        }))
+                      }
+                      className="w-16 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-1 text-center"
+                    />
+                    <span className="text-[var(--lc-text-muted)]">min</span>
+                    <button type="button" onClick={() => moveItem(idx, -1)} className="p-1 hover:text-[#C4A5FF]">
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" onClick={() => moveItem(idx, 1)} className="p-1 hover:text-[#C4A5FF]">
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActivePlan((p) => ({ ...p, items: p.items.filter((x) => x.id !== item.id) }))
+                      }
+                      className="p-1 text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={item.assignedTo}
+                    onChange={(e) =>
+                      updateActivePlan((p) => ({
+                        ...p,
+                        items: p.items.map((x) => (x.id === item.id ? { ...x, assignedTo: e.target.value } : x)),
+                      }))
+                    }
+                    placeholder="Leader / Musician / Team"
+                    className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5"
+                  />
+                  <input
+                    value={item.bibleReference}
+                    onChange={(e) =>
+                      updateActivePlan((p) => ({
+                        ...p,
+                        items: p.items.map((x) => (x.id === item.id ? { ...x, bibleReference: e.target.value } : x)),
+                      }))
+                    }
+                    placeholder="Scripture Reference (optional)"
+                    className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5"
+                  />
+                  <input
+                    value={item.notes}
+                    onChange={(e) =>
+                      updateActivePlan((p) => ({
+                        ...p,
+                        items: p.items.map((x) => (x.id === item.id ? { ...x, notes: e.target.value } : x)),
+                      }))
+                    }
+                    placeholder="Private presenter / transition notes"
+                    className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5"
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+}

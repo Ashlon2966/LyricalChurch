@@ -1,0 +1,20 @@
+{
+  "name": "LyricalChurch — Worship Lyrics, Slides & Ministry Studio",
+  "short_name": "LyricalChurch",
+  "description": "All-in-one Christian worship music, lyrics, chords, presentation design, ministry workspaces, and real-time collaboration.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#101014",
+  "theme_color": "#7041A5",
+  "categories": ["music", "productivity", "design"],
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

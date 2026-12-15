@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="lcBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191920" />
+      <stop offset="55%" stop-color="#7041A5" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+    <linearGradient id="lcAccent" x1="160" y1="120" x2="360" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#C4A5FF" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#lcBg)" />
+  <rect x="20" y="20" width="472" height="472" rx="96" stroke="#C4A5FF" stroke-opacity="0.28" stroke-width="4" />
+  <!-- Stylized worship lyric frame + cross/music beam -->
+  <path
+    d="M256 108V364M188 184H324"
+    stroke="url(#lcAccent)"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+  <path
+    d="M152 332C152 304 174 282 202 282H214V372C214 394 196 412 174 412C152 412 134 394 134 372C134 352 142 339 152 332Z"
+    fill="url(#lcAccent)"
+    fill-opacity="0.92"
+  />
+  <path
+    d="M298 282H310C338 282 360 304 360 332C370 339 378 352 378 372C378 394 360 412 338 412C316 412 298 394 298 372V282Z"
+    fill="#C4A5FF"
+    fill-opacity="0.82"
+  />
+</svg>

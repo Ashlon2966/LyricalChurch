@@ -1,0 +1,397 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
+import * as pdfjsLib from 'pdfjs-dist'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
+import {
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  Presentation,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import { useAuth } from '../../contexts/AuthContext'
+import { getBibleLocalKV, setBibleLocalKV } from '../../services/localCache'
+import { persistDeck } from '../../services/studioStore'
+import { createDefaultSlide, createDefaultTextStyle, type PresentationDeck } from '../../types/studio'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/build/pdf.worker.min.mjs',
+  import.meta.url
+).toString()
+
+export function PdfBookReader({
+  pdfUrl,
+  editionId,
+  title,
+  languageLabel,
+  mode,
+}: {
+  pdfUrl: string
+  editionId: string
+  title: string
+  languageLabel: string
+  mode: 'book' | 'digital'
+}) {
+  const { user } = useAuth()
+  const navigate = useNavigate()
+
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
+  const [numPages, setNumPages] = useState(0)
+  const [pageNum, setPageNum] = useState(1)
+  const [jumpInput, setJumpInput] = useState('1')
+  const [zoom, setZoom] = useState(1.25)
+  const [loadingDoc, setLoadingDoc] = useState(true)
+  const [rendering, setRendering] = useState(false)
+  const [loadProgress, setLoadProgress] = useState(0)
+  const [error, setError] = useState<string | null>(null)
+  const [extractedText, setExtractedText] = useState('')
+  const [bookmarks, setBookmarks] = useState<number[]>([])
+  const [flipDir, setFlipDir] = useState<'idle' | 'next' | 'prev'>('idle')
+
+  const leftCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const rightCanvasRef = useRef<HTMLCanvasElement | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoadingDoc(true)
+    setError(null)
+    setLoadProgress(0)
+
+    const task = pdfjsLib.getDocument({ url: pdfUrl })
+    task.onProgress = (p: { loaded: number; total: number }) => {
+      if (p.total > 0 && !cancelled) {
+        setLoadProgress(Math.round((p.loaded / p.total) * 100))
+      }
+    }
+
+    task.promise
+      .then(async (doc) => {
+        if (cancelled) return
+        setPdfDoc(doc)
+        setNumPages(doc.numPages)
+        const savedPage = await getBibleLocalKV<number>(`pdf_last_page:${editionId}`)
+        const savedBm = await getBibleLocalKV<number[]>(`pdf_bookmarks:${editionId}`)
+        if (savedBm) setBookmarks(savedBm)
+        if (savedPage && savedPage >= 1 && savedPage <= doc.numPages) {
+          setPageNum(savedPage)
+          setJumpInput(String(savedPage))
+        } else {
+          setPageNum(1)
+          setJumpInput('1')
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to load Bible PDF.')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDoc(false)
+      })
+
+    return () => {
+      cancelled = true
+      void task.destroy()
+    }
+  }, [pdfUrl, editionId])
+
+  useEffect(() => {
+    if (!pdfDoc) return
+    let cancelled = false
+    setRendering(true)
+    void setBibleLocalKV(`pdf_last_page:${editionId}`, pageNum)
+
+    const renderPageToCanvas = async (targetPage: number, canvas: HTMLCanvasElement | null) => {
+      if (!canvas || targetPage < 1 || targetPage > pdfDoc.numPages) {
+        if (canvas) {
+          const ctx = canvas.getContext('2d')
+          ctx?.clearRect(0, 0, canvas.width, canvas.height)
+        }
+        return ''
+      }
+      const page = await pdfDoc.getPage(targetPage)
+      if (cancelled) return ''
+      const viewport = page.getViewport({ scale: zoom })
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return ''
+      canvas.width = Math.floor(viewport.width)
+      canvas.height = Math.floor(viewport.height)
+      await page.render({ canvasContext: ctx, viewport, canvas }).promise
+      const textContent = await page.getTextContent()
+      return textContent.items
+        .map((it) => ('str' in it ? it.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    }
+
+    void (async () => {
+      try {
+        const text1 = await renderPageToCanvas(pageNum, leftCanvasRef.current)
+        let text2 = ''
+        if (mode === 'book' && pageNum + 1 <= pdfDoc.numPages) {
+          text2 = await renderPageToCanvas(pageNum + 1, rightCanvasRef.current)
+        }
+        if (!cancelled) {
+          setExtractedText([text1, text2].filter(Boolean).join('\n\n'))
+        }
+      } finally {
+        if (!cancelled) setRendering(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [pdfDoc, pageNum, zoom, mode, editionId])
+
+  const step = mode === 'book' ? 2 : 1
+
+  const goNext = () => {
+    if (pageNum + step > numPages) return
+    if (mode === 'book') {
+      setFlipDir('next')
+      setTimeout(() => setFlipDir('idle'), 450)
+    }
+    const next = Math.min(numPages, pageNum + step)
+    setPageNum(next)
+    setJumpInput(String(next))
+  }
+
+  const goPrev = () => {
+    if (pageNum <= 1) return
+    if (mode === 'book') {
+      setFlipDir('prev')
+      setTimeout(() => setFlipDir('idle'), 450)
+    }
+    const prev = Math.max(1, pageNum - step)
+    setPageNum(prev)
+    setJumpInput(String(prev))
+  }
+
+  const handleJump = (e: FormEvent) => {
+    e.preventDefault()
+    const target = Math.max(1, Math.min(numPages || 1, Number(jumpInput) || 1))
+    setPageNum(target)
+    setJumpInput(String(target))
+  }
+
+  const toggleBookmark = async () => {
+    const exists = bookmarks.includes(pageNum)
+    const next = exists ? bookmarks.filter((p) => p !== pageNum) : [...bookmarks, pageNum].sort((a, b) => a - b)
+    setBookmarks(next)
+    await setBibleLocalKV(`pdf_bookmarks:${editionId}`, next)
+  }
+
+  const sendToPresentation = async () => {
+    const content =
+      extractedText.trim() ||
+      `${title} (${languageLabel}) — Page ${pageNum}`
+    const chunks = content.match(/.{1,260}(\s|$)/g) || [content]
+    const slides = chunks.slice(0, 6).map((chunk, idx) => {
+      const slide = createDefaultSlide(
+        `${title} p.${pageNum}${chunks.length > 1 ? ` (${idx + 1})` : ''}`,
+        chunk.trim(),
+        `${title} • ${languageLabel} • Page ${pageNum}`
+      )
+      slide.layers[0].textStyle = createDefaultTextStyle({
+        fontFamily: 'Noto Sans Devanagari',
+        fontSize: 48,
+      })
+      return slide
+    })
+
+    const deck: PresentationDeck = {
+      id: crypto.randomUUID(),
+      title: `${title} — Page ${pageNum}`,
+      contentCategory: 'bible_passage',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      unit: 'px',
+      headerFooter: { showFooter: true, eventName: `${title} (${languageLabel})` },
+      slides,
+      updatedAt: new Date().toISOString(),
+    }
+    await persistDeck(deck, user?.id)
+    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  if (loadingDoc) {
+    return (
+      <div className="lc-card p-10 flex flex-col items-center justify-center gap-3 text-center">
+        <Loader2 className="h-8 w-8 animate-spin text-[#8B5CF6]" />
+        <p className="text-sm font-semibold">Loading {title} ({languageLabel})...</p>
+        <div className="w-64 h-2 rounded-full bg-white/10 overflow-hidden">
+          <div className="h-full bg-[#8B5CF6] transition-all" style={{ width: `${loadProgress}%` }} />
+        </div>
+        <span className="text-xs text-[var(--lc-text-muted)]">{loadProgress}% buffered locally</span>
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="lc-card p-6 border-red-500/35 text-xs text-red-300">
+        Could not open PDF: {error}
+      </div>
+    )
+  }
+
+  const isBookmarked = bookmarks.includes(pageNum)
+
+  return (
+    <div className="space-y-4">
+      {/* Toolbar */}
+      <div className="lc-card p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-lg bg-[#7041A5]/25 text-[#C4A5FF] px-2.5 py-1 font-bold">
+            {title} ({languageLabel})
+          </span>
+          <form onSubmit={handleJump} className="flex items-center gap-1.5">
+            <span>Page</span>
+            <input
+              type="number"
+              min={1}
+              max={numPages}
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              className="w-16 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-1 text-center font-semibold"
+            />
+            <span className="text-[var(--lc-text-muted)]">/ {numPages}</span>
+            <button type="submit" className="rounded-lg bg-[#7041A5] text-white px-2.5 py-1 font-semibold">
+              Go
+            </button>
+          </form>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.max(0.7, Number((z - 0.15).toFixed(2))))}
+            className="p-1.5 rounded-lg border border-[var(--lc-border)]"
+            title="Zoom out"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          <span className="w-12 text-center font-mono">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
+            className="p-1.5 rounded-lg border border-[var(--lc-border)]"
+            title="Zoom in"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleBookmark}
+            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 font-semibold ${
+              isBookmarked ? 'border-[#8B5CF6] bg-[#7041A5]/25 text-[#C4A5FF]' : 'border-[var(--lc-border)]'
+            }`}
+          >
+            <Bookmark className={`h-3.5 w-3.5 ${isBookmarked ? 'fill-current' : ''}`} />
+            {isBookmarked ? 'Bookmarked' : 'Bookmark'}
+          </button>
+
+          <button
+            type="button"
+            onClick={sendToPresentation}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3 py-1.5 font-semibold"
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            Create Presentation from Page
+          </button>
+        </div>
+      </div>
+
+      {/* Saved PDF Bookmarks */}
+      {bookmarks.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-[var(--lc-text-muted)]">Bookmarks:</span>
+          {bookmarks.map((bm) => (
+            <button
+              key={bm}
+              type="button"
+              onClick={() => {
+                setPageNum(bm)
+                setJumpInput(String(bm))
+              }}
+              className="rounded-lg border border-[#8B5CF6]/35 bg-[#7041A5]/15 px-2 py-0.5 text-[#C4A5FF] font-medium"
+            >
+              p.{bm}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Book Spread or Single Page Canvas */}
+      <div
+        className={`relative rounded-3xl p-3 sm:p-5 border shadow-2xl overflow-auto ${
+          mode === 'book'
+            ? 'border-[#4A2E20] bg-gradient-to-br from-[#2C1B18] via-[#3B231D] to-[#201311]'
+            : 'border-[var(--lc-border)] bg-[var(--lc-surface)]'
+        }`}
+        style={{ perspective: '2000px' }}
+      >
+        {rendering ? (
+          <div className="absolute top-4 right-4 z-20 rounded-full bg-black/70 px-3 py-1 text-[11px] text-[#C4A5FF] flex items-center gap-1.5">
+            <Loader2 className="h-3 w-3 animate-spin" /> Rendering page...
+          </div>
+        ) : null}
+
+        <div
+          className={`mx-auto flex flex-col md:flex-row items-start justify-center gap-3 transition-transform duration-300 ${
+            flipDir === 'next' ? 'scale-[0.99]' : flipDir === 'prev' ? 'scale-[0.99]' : ''
+          }`}
+        >
+          <div className="bg-white rounded-xl shadow-2xl overflow-hidden max-w-full">
+            <canvas ref={leftCanvasRef} className="max-w-full h-auto block" />
+          </div>
+          {mode === 'book' && pageNum + 1 <= numPages ? (
+            <div className="bg-white rounded-xl shadow-2xl overflow-hidden max-w-full">
+              <canvas ref={rightCanvasRef} className="max-w-full h-auto block" />
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Page Controls */}
+      <div className="flex items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={goPrev}
+          disabled={pageNum <= 1}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-4 py-2 text-xs font-semibold disabled:opacity-40"
+        >
+          <ChevronLeft className="h-4 w-4" /> Previous Page
+        </button>
+        <span className="text-xs text-[var(--lc-text-muted)]">
+          Showing page {pageNum}
+          {mode === 'book' && pageNum + 1 <= numPages ? `–${pageNum + 1}` : ''} of {numPages}
+        </span>
+        <button
+          type="button"
+          onClick={goNext}
+          disabled={pageNum + step > numPages}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-4 py-2 text-xs font-semibold disabled:opacity-40"
+        >
+          Next Page <ChevronRight className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Extracted Text Preview */}
+      {extractedText ? (
+        <details className="lc-card p-4 text-xs">
+          <summary className="cursor-pointer font-semibold text-[#C4A5FF]">
+            Extracted Text on Page {pageNum} (used for Create Presentation)
+          </summary>
+          <p className="mt-2 whitespace-pre-line text-[var(--lc-text-muted)] leading-relaxed">{extractedText}</p>
+        </details>
+      ) : null}
+    </div>
+  )
+}

@@ -1,0 +1,414 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
+import {
+  Bell,
+  BookHeart,
+  BookOpen,
+  CalendarClock,
+  Compass,
+  Download,
+  FolderKanban,
+  Home,
+  LayoutTemplate,
+  LogIn,
+  Menu,
+  Moon,
+  Music2,
+  Presentation,
+  Quote,
+  Search,
+  Sun,
+  UserCircle2,
+  Users,
+  Sparkles,
+  X,
+  Church,
+} from 'lucide-react'
+import { useAuth } from '../../contexts/AuthContext'
+import { useTheme } from '../../contexts/ThemeContext'
+import { usePwaInstall } from '../../hooks/usePwaInstall'
+import { supabase } from '../../lib/supabase'
+import { cn } from '../../lib/utils'
+import type { NotificationItem } from '../../types/database'
+import { SupabaseSetupBanner } from '../ui/StateViews'
+
+const NAV_ITEMS = [
+  { to: '/', label: 'Home', icon: Home, exact: true },
+  { to: '/discover', label: 'Discover', icon: Compass },
+  { to: '/songs', label: 'Song Library', icon: Music2 },
+  { to: '/bible', label: 'The Bible', icon: BookOpen },
+  { to: '/studio', label: 'Presentation Studio', icon: Presentation },
+  { to: '/service-planner', label: 'Service Planner', icon: CalendarClock },
+  { to: '/workspaces', label: 'Workspaces', icon: FolderKanban },
+  { to: '/templates', label: 'Templates', icon: LayoutTemplate },
+  { to: '/ministries', label: 'Ministries', icon: Church },
+  { to: '/quotes', label: 'Christian Quotes', icon: Quote },
+  { to: '/journal', label: 'My Journal', icon: BookHeart },
+  { to: '/collaboration', label: 'Collaboration', icon: Users },
+  { to: '/account', label: 'My Account', icon: UserCircle2 },
+]
+
+export function AppShell({ children }: { children: ReactNode }) {
+  const { user, profile, isConfigured } = useAuth()
+  const { resolvedTheme, toggleTheme } = useTheme()
+  const { canInstall, isInstalled, promptInstall } = usePwaInstall()
+  const navigate = useNavigate()
+  const location = useLocation()
+
+  const [searchQuery, setSearchQuery] = useState('')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [notifOpen, setNotifOpen] = useState(false)
+  const [notifications, setNotifications] = useState<NotificationItem[]>([])
+  const [iosHelpOpen, setIosHelpOpen] = useState(false)
+
+  useEffect(() => {
+    setMobileMenuOpen(false)
+  }, [location.pathname])
+
+  useEffect(() => {
+    if (!supabase || !user) {
+      setNotifications([])
+      return
+    }
+    supabase
+      .from('notifications')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+      .limit(12)
+      .then(({ data }) => {
+        if (data) setNotifications(data as NotificationItem[])
+      })
+  }, [user])
+
+  const unreadCount = notifications.filter((n) => !n.is_read).length
+
+  const handleSearch = (e: FormEvent) => {
+    e.preventDefault()
+    const trimmed = searchQuery.trim()
+    navigate(trimmed ? `/discover?q=${encodeURIComponent(trimmed)}` : '/discover')
+  }
+
+  const handleInstallClick = async () => {
+    const res = await promptInstall()
+    if (res === 'ios') setIosHelpOpen(true)
+  }
+
+  const markAllRead = async () => {
+    if (!supabase || !user) return
+    await supabase.from('notifications').update({ is_read: true }).eq('user_id', user.id).eq('is_read', false)
+    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })))
+  }
+
+  return (
+    <div className="min-h-screen flex bg-[var(--lc-bg)] text-[var(--lc-text)]">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[var(--lc-border)] bg-[var(--lc-surface)]/95 backdrop-blur-xl z-30">
+        <div className="flex items-center gap-3 px-5 h-16 border-b border-[var(--lc-border)]">
+          <Link to="/" className="flex items-center gap-2.5 group">
+            <img src="/icons/icon.svg" alt="LyricalChurch" className="h-9 w-9 rounded-xl shadow-md" />
+            <div>
+              <span className="block font-bold tracking-tight text-base leading-none">LyricalChurch</span>
+              <span className="text-[11px] text-[#C4A5FF] font-medium">Worship Media Studio</span>
+            </div>
+          </Link>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary Navigation">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.exact}
+                className={({ isActive }) =>
+                  cn(
+                    'flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all',
+                    isActive
+                      ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white shadow-md shadow-[#7041A5]/25'
+                      : 'text-[var(--lc-text-muted)] hover:bg-[#7041A5]/10 hover:text-[var(--lc-text)]'
+                  )
+                }
+              >
+                <Icon className="h-4.5 w-4.5 shrink-0" />
+                <span>{item.label}</span>
+              </NavLink>
+            )
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-[var(--lc-border)] space-y-2">
+          {canInstall && !isInstalled ? (
+            <button
+              type="button"
+              onClick={handleInstallClick}
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 px-3 py-2 text-xs font-semibold text-[#C4A5FF] hover:bg-[#7041A5]/25 transition"
+            >
+              <Download className="h-4 w-4" />
+              Install LyricalChurch App
+            </button>
+          ) : null}
+
+          <Link
+            to={user ? '/studio' : '/auth'}
+            className="flex items-center justify-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-2.5 text-xs font-semibold transition shadow-sm"
+          >
+            <Sparkles className="h-4 w-4" />
+            {user ? 'New Slide Deck' : 'Sign In / Create Account'}
+          </Link>
+        </div>
+      </aside>
+
+      {/* Main Content Column */}
+      <div className="flex-1 flex flex-col lg:pl-64 min-w-0 pb-20 lg:pb-0">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-20 h-16 border-b border-[var(--lc-border)] bg-[var(--lc-surface)]/85 backdrop-blur-xl px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className="p-2 rounded-xl hover:bg-[#7041A5]/15"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <Link to="/" className="flex items-center gap-2">
+              <img src="/icons/icon.svg" alt="LyricalChurch" className="h-7 w-7 rounded-lg" />
+              <span className="font-bold text-sm">LyricalChurch</span>
+            </Link>
+          </div>
+
+          <form onSubmit={handleSearch} className="hidden sm:flex flex-1 max-w-md relative">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search worship songs, artists, templates, ministries..."
+              className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-10 pr-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/60"
+            />
+          </form>
+
+          <div className="flex items-center gap-2">
+            {canInstall && !isInstalled ? (
+              <button
+                type="button"
+                onClick={handleInstallClick}
+                title="Install PWA"
+                className="sm:hidden flex items-center gap-1 rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 px-2.5 py-1.5 text-xs font-medium text-[#C4A5FF]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Install
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} theme`}
+              aria-label="Toggle theme"
+              className="p-2 rounded-xl border border-[var(--lc-border)] hover:bg-[#7041A5]/15 transition"
+            >
+              {resolvedTheme === 'dark' ? <Sun className="h-4 w-4 text-[#C4A5FF]" /> : <Moon className="h-4 w-4 text-[#7041A5]" />}
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Notifications"
+                title="Notifications"
+                className="relative p-2 rounded-xl border border-[var(--lc-border)] hover:bg-[#7041A5]/15 transition"
+              >
+                <Bell className="h-4 w-4" />
+                {unreadCount > 0 ? (
+                  <span className="absolute -top-1 -right-1 h-4 min-w-4 px-1 rounded-full bg-[#8B5CF6] text-[10px] font-bold text-white flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                ) : null}
+              </button>
+
+              {notifOpen ? (
+                <div className="absolute right-0 mt-2 w-80 max-w-[90vw] lc-card p-3 shadow-2xl z-40">
+                  <div className="flex items-center justify-between pb-2 border-b border-[var(--lc-border)]">
+                    <span className="text-xs font-semibold">Notifications</span>
+                    {unreadCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={markAllRead}
+                        className="text-[11px] text-[#C4A5FF] hover:underline"
+                      >
+                        Mark all read
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="max-h-64 overflow-y-auto divide-y divide-[var(--lc-border)]">
+                    {notifications.length === 0 ? (
+                      <p className="py-6 text-center text-xs text-[var(--lc-text-muted)]">
+                        {user ? 'No notifications yet.' : 'Sign in to receive collaboration and team notifications.'}
+                      </p>
+                    ) : (
+                      notifications.map((n) => (
+                        <div key={n.id} className="py-2.5 text-xs space-y-0.5">
+                          <p className="font-medium">{n.title}</p>
+                          {n.body ? <p className="text-[var(--lc-text-muted)]">{n.body}</p> : null}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {user ? (
+              <Link
+                to="/account"
+                className="flex items-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5 hover:border-[#8B5CF6]/50 transition"
+              >
+                {profile?.avatar_url ? (
+                  <img src={profile.avatar_url} alt={profile.display_name} className="h-6 w-6 rounded-full object-cover" />
+                ) : (
+                  <div className="h-6 w-6 rounded-full bg-[#7041A5] text-white text-xs font-bold flex items-center justify-center">
+                    {(profile?.display_name || user.email || 'U')[0].toUpperCase()}
+                  </div>
+                )}
+                <span className="hidden md:inline text-xs font-medium max-w-[120px] truncate">
+                  {profile?.display_name || user.email}
+                </span>
+              </Link>
+            ) : (
+              <Link
+                to="/auth"
+                className="flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3.5 py-2 text-xs font-semibold transition"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>Sign In</span>
+              </Link>
+            )}
+          </div>
+        </header>
+
+        {/* Unconfigured Supabase notice */}
+        {!isConfigured ? (
+          <div className="px-4 sm:px-6 pt-4">
+            <SupabaseSetupBanner />
+          </div>
+        ) : null}
+
+        {/* Page Body */}
+        <main className="flex-1 px-4 sm:px-6 py-6 max-w-[1440px] w-full mx-auto">{children}</main>
+      </div>
+
+      {/* Mobile Bottom Navigation */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--lc-border)] bg-[var(--lc-surface)]/95 backdrop-blur-xl grid grid-cols-5"
+      >
+        {[
+          { to: '/', label: 'Home', icon: Home, exact: true },
+          { to: '/songs', label: 'Songs', icon: Music2 },
+          { to: '/bible', label: 'Bible', icon: BookOpen },
+          { to: '/studio', label: 'Studio', icon: Presentation },
+          { to: '/workspaces', label: 'Teams', icon: FolderKanban },
+        ].map((item) => {
+          const Icon = item.icon
+          return (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.exact}
+              className={({ isActive }) =>
+                cn(
+                  'flex flex-col items-center justify-center gap-1 text-[11px] font-medium',
+                  isActive ? 'text-[#C4A5FF]' : 'text-[var(--lc-text-muted)]'
+                )
+              }
+            >
+              <Icon className="h-5 w-5" />
+              <span>{item.label}</span>
+            </NavLink>
+          )
+        })}
+      </nav>
+
+      {/* Mobile Slide-Out Drawer */}
+      {mobileMenuOpen ? (
+        <div className="lg:hidden fixed inset-0 z-50 flex">
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setMobileMenuOpen(false)} />
+          <div className="relative w-72 max-w-[82vw] bg-[var(--lc-surface)] h-full p-4 flex flex-col border-r border-[var(--lc-border)] z-10">
+            <div className="flex items-center justify-between pb-4 border-b border-[var(--lc-border)]">
+              <div className="flex items-center gap-2">
+                <img src="/icons/icon.svg" alt="LyricalChurch" className="h-8 w-8 rounded-lg" />
+                <span className="font-bold">LyricalChurch</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close menu"
+                className="p-1.5 rounded-lg hover:bg-[#7041A5]/15"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSearch} className="mt-3 relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search songs, templates..."
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
+              />
+            </form>
+
+            <div className="mt-4 flex-1 overflow-y-auto space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon
+                return (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.exact}
+                    className={({ isActive }) =>
+                      cn(
+                        'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium',
+                        isActive
+                          ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white'
+                          : 'text-[var(--lc-text-muted)]'
+                      )
+                    }
+                  >
+                    <Icon className="h-4 w-4" />
+                    <span>{item.label}</span>
+                  </NavLink>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* iOS PWA Install Modal */}
+      {iosHelpOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="lc-card max-w-sm w-full p-5 space-y-3">
+            <h3 className="font-bold text-base">Install LyricalChurch on iPhone / iPad</h3>
+            <p className="text-sm text-[var(--lc-text-muted)]">
+              Tap the <strong>Share</strong> icon in Safari, then choose <strong>Add to Home Screen</strong> to install
+              LyricalChurch as a standalone app.
+            </p>
+            <button
+              type="button"
+              onClick={() => setIosHelpOpen(false)}
+              className="w-full rounded-xl bg-[#7041A5] text-white py-2 text-sm font-semibold"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
