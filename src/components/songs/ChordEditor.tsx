@@ -93,44 +93,45 @@ export function ChordEditor({
     setError(null)
     setNotice(null)
     try {
-      await saveLocalSongChords(songId, musicalKey, chordProText, userId)
+      const isUuid = /^[0-9a-f-]{36}$/i.test(songId)
+      if (supabase && navigator.onLine && isUuid && userId && userId !== 'local') {
+        const { data: existing, error: fetchErr } = await supabase
+          .from('chords')
+          .select('id')
+          .eq('song_id', songId)
+          .limit(1)
+          .maybeSingle()
+        if (fetchErr) throw fetchErr
 
-      if (supabase && userId && userId !== 'local') {
-        try {
-          const { data: existing } = await supabase
+        if (existing?.id) {
+          const { error: updErr } = await supabase
             .from('chords')
-            .select('id')
-            .eq('song_id', songId)
-            .limit(1)
-            .maybeSingle()
-
-          if (existing?.id) {
-            await supabase
-              .from('chords')
-              .update({
-                musical_key: musicalKey,
-                chord_pro_text: chordProText,
-                instrument,
-              })
-              .eq('id', existing.id)
-          } else {
-            await supabase.from('chords').insert({
-              song_id: songId,
+            .update({
               musical_key: musicalKey,
               chord_pro_text: chordProText,
               instrument,
-              created_by: userId,
             })
-          }
-
-          await supabase
-            .from('songs')
-            .update({ has_chords: chordProText.trim().length > 0, original_key: musicalKey })
-            .eq('id', songId)
-        } catch {
-          // Local chords already saved
+            .eq('id', existing.id)
+          if (updErr) throw updErr
+        } else {
+          const { error: insErr } = await supabase.from('chords').insert({
+            song_id: songId,
+            musical_key: musicalKey,
+            chord_pro_text: chordProText,
+            instrument,
+            created_by: userId,
+          })
+          if (insErr) throw insErr
         }
+
+        const { error: songErr } = await supabase
+          .from('songs')
+          .update({ has_chords: chordProText.trim().length > 0, original_key: musicalKey })
+          .eq('id', songId)
+        if (songErr) throw songErr
       }
+
+      await saveLocalSongChords(songId, musicalKey, chordProText, userId)
 
       setNotice('Chord sheet saved and aligned.')
       onSaved(chordProText, musicalKey)

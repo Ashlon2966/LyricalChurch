@@ -5,8 +5,9 @@ import { SongCard } from '../components/songs/SongCard'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { ALL_MUSICAL_KEYS } from '../lib/chords'
+import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { createSongUnified, listSongsUnified } from '../services/songStore'
-import type { Song } from '../types/database'
+import type { PublicCreatorProfile, Song } from '../types/database'
 
 export function SongsLibraryPage() {
   const { user } = useAuth()
@@ -15,6 +16,7 @@ export function SongsLibraryPage() {
   const initialQuery = searchParams.get('q') || ''
 
   const [songs, setSongs] = useState<Song[]>([])
+  const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState(initialQuery)
@@ -50,6 +52,10 @@ export function SongsLibraryPage() {
         list.sort((a, b) => b.created_at.localeCompare(a.created_at))
       }
       setSongs(list)
+      const creatorIds = list.map((s) => s.created_by).filter((id): id is string => Boolean(id))
+      if (creatorIds.length > 0) {
+        void fetchPublicCreatorsMap(creatorIds).then(setCreatorsMap)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to fetch songs.')
     } finally {
@@ -222,7 +228,12 @@ export function SongsLibraryPage() {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {filtered.map((song, idx) => (
-            <SongCard key={song.id} song={song} index={idx} />
+            <SongCard
+              key={song.id}
+              song={song}
+              index={idx}
+              creator={song.created_by ? creatorsMap[song.created_by] : undefined}
+            />
           ))}
         </div>
       )}

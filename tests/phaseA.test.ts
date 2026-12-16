@@ -9,6 +9,7 @@ import {
   lockSessionLocalPointers,
 } from '../src/services/localCache.ts'
 import { fetchDeckById, getActiveDeckId, listAllDecks, persistDeck } from '../src/services/studioStore.ts'
+import { CANONICAL_APP_URL, getAppOrigin } from '../src/lib/appOrigin.ts'
 
 test('localCache enforces strict userId scoping for keys and draft ownership', () => {
   assert.equal(buildUserScopedKey(null, 'bookmarks'), null)
@@ -97,4 +98,9 @@ test('App router protects private routes and preserves OAuth callback, share, an
       `Expected ${route} not to be unconditionally blocked by RequireAuth`
     )
   }
+})
+
+test('getAppOrigin resolves to canonical lyrical-church.vercel.app domain instead of localhost', () => {
+  assert.equal(CANONICAL_APP_URL, 'https://lyrical-church.vercel.app')
+  assert.equal(getAppOrigin(), 'https://lyrical-church.vercel.app')
 })

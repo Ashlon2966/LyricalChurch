@@ -1,11 +1,14 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { RequireAdmin } from './components/auth/RequireAdmin'
 import { RequireAuth } from './components/auth/RequireAuth'
 import { AppShell } from './components/layout/AppShell'
 import { AuthProvider } from './contexts/AuthContext'
 import { ThemeProvider } from './contexts/ThemeContext'
 import { AccountPage } from './pages/AccountPage'
+import { AdminDashboardPage } from './pages/AdminDashboardPage'
 import { AuthCallbackPage, AuthPage } from './pages/AuthPage'
 import { BiblePage } from './pages/BiblePage'
+import { CreatorProfilePage } from './pages/CreatorProfilePage'
 import { JournalPage } from './pages/JournalPage'
 import { LandingHomePage } from './pages/LandingHomePage'
 import { LivePresenterPage, RemoteControlPage, StageDisplayPage } from './pages/LivePresentationPages'
@@ -44,7 +47,11 @@ export function App() {
                     <Route path="/auth" element={<AuthPage />} />
                     <Route path="/auth/callback" element={<AuthCallbackPage />} />
                     <Route path="/share/:token" element={<SharedResourcePage />} />
+                    <Route path="/creator/:username" element={<CreatorProfilePage />} />
                     <Route path="/remote/:code" element={<RemoteControlPage />} />
+
+                    {/* Super Admin & Moderation Console (DB role verified) */}
+                    <Route path="/admin" element={<RequireAdmin><AdminDashboardPage /></RequireAdmin>} />
 
                     {/* Mandatory Authentication Required for All Private & App Routes */}
                     <Route path="/discover" element={<RequireAuth><DiscoverPage /></RequireAuth>} />

@@ -16,8 +16,9 @@ import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
 import { WORSHIP_OCCASIONS } from '../lib/utils'
-import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache'
+import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
 import { persistDeck } from '../services/studioStore'
+import { appSyncCoordinator } from '../services/syncEngine'
 import { createDefaultSlide, type PresentationDeck } from '../types/studio'
 
 type ServiceItemType =
@@ -48,6 +49,7 @@ interface ServicePlanDraft {
   occasion: string
   items: ServicePlanItemDraft[]
   updatedAt: string
+  remoteUpdatedAt?: string | null
 }
 
 const ITEM_TYPE_LABELS: { value: ServiceItemType; label: string }[] = [
@@ -100,10 +102,85 @@ export function ServicePlannerPage() {
       return
     }
     const scope = user.id
-    const cached = await getBibleLocalKV<ServicePlanDraft[]>(`service_plans:${scope}`)
-    if (cached && cached.length > 0) {
-      setPlans(cached)
-      setActiveId(cached[0].id)
+    const cached = (await getBibleLocalKV<ServicePlanDraft[]>(`service_plans:${scope}`)) ?? []
+    let resolvedPlans = cached
+
+    if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        const [{ data: remotePlans }, pendingOps] = await Promise.all([
+          supabase
+            .from('service_plans')
+            .select('id, title, service_date, occasion, updated_at, created_at')
+            .eq('created_by', scope)
+            .order('updated_at', { ascending: false }),
+          getSyncQueueForUser(scope),
+        ])
+
+        if (remotePlans && remotePlans.length > 0) {
+          const planIds = remotePlans.map((p) => p.id as string)
+          const { data: remoteItems } = await supabase
+            .from('service_plan_items')
+            .select('*')
+            .in('service_plan_id', planIds)
+            .order('sort_order', { ascending: true })
+
+          const itemsByPlan = new Map<string, ServicePlanItemDraft[]>()
+          for (const it of remoteItems ?? []) {
+            const pid = it.service_plan_id as string
+            const list = itemsByPlan.get(pid) ?? []
+            list.push({
+              id: it.id as string,
+              itemType: (it.item_type as ServiceItemType) || 'custom',
+              title: (it.title as string) || 'Section',
+              durationMinutes: Number(it.duration_minutes) || 5,
+              bibleReference: (it.bible_reference as string) || '',
+              assignedTo: (it.assigned_to as string) || '',
+              notes: (it.notes as string) || '',
+            })
+            itemsByPlan.set(pid, list)
+          }
+
+          const mergedById = new Map<string, ServicePlanDraft>()
+          for (const rp of remotePlans) {
+            const id = rp.id as string
+            mergedById.set(id, {
+              id,
+              title: (rp.title as string) || 'Worship Service Plan',
+              serviceDate: (rp.service_date as string) || '',
+              occasion: (rp.occasion as string) || 'Sunday Worship',
+              items: itemsByPlan.get(id) ?? [],
+              updatedAt: (rp.updated_at as string) || (rp.created_at as string) || new Date().toISOString(),
+              remoteUpdatedAt: (rp.updated_at as string) || null,
+            })
+          }
+
+          const cachedById = new Map(cached.map((c) => [c.id, c]))
+          for (const c of cached) {
+            if (!mergedById.has(c.id) && !c.remoteUpdatedAt) {
+              mergedById.set(c.id, c)
+            }
+          }
+          for (const op of pendingOps) {
+            if (op.entityType === 'service_plan') {
+              if (op.operationType === 'delete') mergedById.delete(op.recordId)
+              else {
+                const localDraft = cachedById.get(op.recordId)
+                if (localDraft) mergedById.set(op.recordId, localDraft)
+              }
+            }
+          }
+
+          resolvedPlans = Array.from(mergedById.values())
+          await setBibleLocalKV(`service_plans:${scope}`, resolvedPlans)
+        }
+      } catch {
+        // Keep local cache on transient errors
+      }
+    }
+
+    if (resolvedPlans.length > 0) {
+      setPlans(resolvedPlans)
+      setActiveId(resolvedPlans[0].id)
       setLoading(false)
       return
     }
@@ -141,38 +218,34 @@ export function ServicePlannerPage() {
     const scope = user.id
     await setBibleLocalKV(`service_plans:${scope}`, plans)
 
-    if (supabase && user) {
-      try {
-        await supabase.from('service_plans').upsert({
-          id: activePlan.id,
-          title: activePlan.title,
-          service_date: activePlan.serviceDate || null,
-          occasion: activePlan.occasion,
-          created_by: user.id,
-        })
-        await supabase.from('service_plan_items').delete().eq('service_plan_id', activePlan.id)
-        if (activePlan.items.length > 0) {
-          await supabase.from('service_plan_items').insert(
-            activePlan.items.map((it, idx) => ({
-              id: it.id,
-              service_plan_id: activePlan.id,
-              item_type: it.itemType,
-              title: it.title,
-              sort_order: idx + 1,
-              duration_minutes: it.durationMinutes,
-              bible_reference: it.bibleReference,
-              assigned_to: it.assignedTo,
-              notes: it.notes,
-            }))
-          )
-        }
-      } catch {
-        // Local cache saved even if remote migration hasn't run yet
-      }
+    const syncRes = await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'service_plan',
+      recordId: activePlan.id,
+      operationType: 'upsert',
+      baseUpdatedAt: activePlan.remoteUpdatedAt ?? null,
+      payload: {
+        title: activePlan.title,
+        serviceDate: activePlan.serviceDate || null,
+        occasion: activePlan.occasion,
+        items: activePlan.items,
+      },
+    })
+
+    if (syncRes.syncedImmediately) {
+      const nowIso = new Date().toISOString()
+      const updated = plans.map((p) => (p.id === activePlan.id ? { ...p, remoteUpdatedAt: nowIso } : p))
+      setPlans(updated)
+      await setBibleLocalKV(`service_plans:${scope}`, updated)
+      setNotice('Service plan synced to cloud.')
+    } else if (syncRes.conflict) {
+      setNotice('Sync conflict detected — resolve via header sync status.')
+    } else {
+      setNotice('Saved locally — will sync automatically when online.')
     }
+
     setSaving(false)
-    setNotice('Service plan saved.')
-    setTimeout(() => setNotice(null), 2500)
+    setTimeout(() => setNotice(null), 3000)
   }
 
   const addItem = (itemType: ServiceItemType) => {

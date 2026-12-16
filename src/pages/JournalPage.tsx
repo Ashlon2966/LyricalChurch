@@ -4,7 +4,8 @@ import { BookHeart, Lock, Plus, Search, Share2, Trash2 } from 'lucide-react'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
-import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache'
+import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
+import { appSyncCoordinator } from '../services/syncEngine'
 
 interface JournalEntry {
   id: string
@@ -15,6 +16,7 @@ interface JournalEntry {
   tags: string[]
   isPrivate: boolean
   createdAt: string
+  remoteUpdatedAt?: string | null
 }
 
 export function JournalPage() {
@@ -37,28 +39,47 @@ export function JournalPage() {
       return
     }
     setLoading(true)
-    const cached = await getBibleLocalKV<JournalEntry[]>(`journal:${user.id}`)
-    if (cached) setEntries(cached)
+    const cached = (await getBibleLocalKV<JournalEntry[]>(`journal:${user.id}`)) ?? []
+    if (cached.length > 0) setEntries(cached)
 
-    if (supabase) {
+    if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        const { data } = await supabase
-          .from('bible_journal_entries')
-          .select('*')
-          .eq('user_id', user.id)
-          .order('created_at', { ascending: false })
-        if (data && data.length > 0) {
-          const mapped: JournalEntry[] = data.map((r) => ({
-            id: r.id as string,
-            title: r.title as string,
-            body: r.body as string,
-            entryType: (r.entry_type as JournalEntry['entryType']) || 'reflection',
-            scriptureRef: '',
-            tags: (r.tags as string[]) || [],
-            isPrivate: Boolean(r.is_private),
-            createdAt: r.created_at as string,
-          }))
-          setEntries(mapped)
+        const [{ data }, pendingOps] = await Promise.all([
+          supabase
+            .from('bible_journal_entries')
+            .select('*')
+            .eq('user_id', user.id)
+            .order('created_at', { ascending: false }),
+          getSyncQueueForUser(user.id),
+        ])
+        if (data) {
+          const remoteMap = new Map<string, JournalEntry>()
+          for (const r of data) {
+            remoteMap.set(r.id as string, {
+              id: r.id as string,
+              title: r.title as string,
+              body: r.body as string,
+              entryType: (r.entry_type as JournalEntry['entryType']) || 'reflection',
+              scriptureRef: '',
+              tags: (r.tags as string[]) || [],
+              isPrivate: Boolean(r.is_private),
+              createdAt: r.created_at as string,
+              remoteUpdatedAt: (r.updated_at as string) || null,
+            })
+          }
+          const localMap = new Map(cached.map((c) => [c.id, c]))
+          for (const op of pendingOps) {
+            if (op.entityType === 'journal_entry') {
+              if (op.operationType === 'delete') remoteMap.delete(op.recordId)
+              else {
+                const localItem = localMap.get(op.recordId)
+                if (localItem) remoteMap.set(op.recordId, localItem)
+              }
+            }
+          }
+          const merged = Array.from(remoteMap.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          setEntries(merged)
+          await setBibleLocalKV(`journal:${user.id}`, merged)
         }
       } catch {
         // Fallback to local IndexedDB cache
@@ -86,26 +107,27 @@ export function JournalPage() {
         .filter(Boolean),
       isPrivate,
       createdAt: new Date().toISOString(),
+      remoteUpdatedAt: null,
     }
     const next = [item, ...entries]
     setEntries(next)
     await setBibleLocalKV(`journal:${user.id}`, next)
 
-    if (supabase) {
-      try {
-        await supabase.from('bible_journal_entries').insert({
-          id: item.id,
-          user_id: user.id,
-          title: item.title,
-          body: item.scriptureRef ? `[${item.scriptureRef}]\n\n${item.body}` : item.body,
-          entry_type: item.entryType,
-          tags: item.tags,
-          is_private: item.isPrivate,
-        })
-      } catch {
-        // Stored locally until migration applied
-      }
-    }
+    await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'journal_entry',
+      recordId: item.id,
+      operationType: 'upsert',
+      baseUpdatedAt: null,
+      payload: {
+        title: item.title,
+        body: item.scriptureRef ? `[${item.scriptureRef}]\n\n${item.body}` : item.body,
+        entryType: item.entryType,
+        tags: item.tags,
+        isPrivate: item.isPrivate,
+      },
+    })
+
     setTitle('')
     setBody('')
     setScriptureRef('')
@@ -114,12 +136,18 @@ export function JournalPage() {
 
   const handleDelete = async (id: string) => {
     if (!user) return
+    const existing = entries.find((e) => e.id === id)
     const next = entries.filter((e) => e.id !== id)
     setEntries(next)
     await setBibleLocalKV(`journal:${user.id}`, next)
-    if (supabase) {
-      await supabase.from('bible_journal_entries').delete().eq('id', id).eq('user_id', user.id)
-    }
+    await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'journal_entry',
+      recordId: id,
+      operationType: 'delete',
+      baseUpdatedAt: existing?.remoteUpdatedAt ?? null,
+      payload: {},
+    })
   }
 
   const filtered = useMemo(() => {

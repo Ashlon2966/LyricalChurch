@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, Presentation, Quote, Search } from 'lucide-react'
+import { MessageSquare, Plus, Presentation, Quote, Search } from 'lucide-react'
+import { CommentsSection } from '../components/community/CommentsSection'
 import { LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
@@ -66,6 +67,7 @@ export function QuotesLibraryPage() {
   const [author, setAuthor] = useState('')
   const [source, setSource] = useState('')
   const [category, setCategory] = useState('Faith & Grace')
+  const [openCommentsId, setOpenCommentsId] = useState<string | null>(null)
 
   useEffect(() => {
     if (!supabase) {
@@ -234,15 +236,35 @@ export function QuotesLibraryPage() {
                     <strong>{q.author}</strong>
                     {q.source ? ` • ${q.source}` : ''}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => turnIntoSlide(q)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3.5 py-1.5 font-semibold"
-                  >
-                    <Presentation className="h-3.5 w-3.5" />
-                    Turn into Slide
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setOpenCommentsId((cur) => (cur === q.id ? null : q.id))}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Comments
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => turnIntoSlide(q)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3.5 py-1.5 font-semibold"
+                    >
+                      <Presentation className="h-3.5 w-3.5" />
+                      Turn into Slide
+                    </button>
+                  </div>
                 </div>
+                {openCommentsId === q.id ? (
+                  <div className="pt-3 border-t border-[var(--lc-border)]">
+                    <CommentsSection
+                      resourceType="quote"
+                      resourceId={q.id}
+                      resourceTitle={q.author}
+                      compact
+                    />
+                  </div>
+                ) : null}
               </div>
             ))
           )}

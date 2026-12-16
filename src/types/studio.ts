@@ -184,6 +184,7 @@ export interface PresentationDeck {
   }
   slides: StudioSlide[]
   updatedAt: string
+  remoteUpdatedAt?: string | null
 }
 
 export function createDefaultTextStyle(overrides: Partial<LayerTextStyle> = {}): LayerTextStyle {

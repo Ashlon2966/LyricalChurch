@@ -39,6 +39,8 @@ import {
   Undo2,
   Unlock,
   Users,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
 import { SlideStageCanvas, type RemoteCursor } from '../components/studio/SlideStageCanvas'
 import {
@@ -50,11 +52,14 @@ import {
   WorldFontsModal,
 } from '../components/studio/StudioModals'
 import { useAuth } from '../contexts/AuthContext'
+import { getAppOrigin } from '../lib/appOrigin'
 import { optimizeImageForUpload } from '../lib/imageOptimizer'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../lib/lyricSplitter'
+import { clampZoomPct, computeFitScale, MAX_ZOOM_PCT, MIN_ZOOM_PCT, stepZoomPct } from '../lib/studioZoom'
 import { supabase } from '../lib/supabase'
 import { getSongDetailUnified, listTemplatesUnified } from '../services/songStore'
 import { fetchDeckById, getActiveDeckId, listAllDecks, persistDeck } from '../services/studioStore'
+import { appSyncCoordinator } from '../services/syncEngine'
 import {
   createDefaultBackground,
   createDefaultSlide,
@@ -231,9 +236,35 @@ export function PresentationStudioPage() {
 
   const [rightTab, setRightTab] = useState<'layers' | 'style' | 'background' | 'timeline'>('style')
   const [mobilePanel, setMobilePanel] = useState<'canvas' | 'slides' | 'inspector'>('canvas')
-  const [canvasZoomWidth, setCanvasZoomWidth] = useState(760)
-  const [saveStatus, setSaveStatus] = useState<'Saved' | 'Saving...' | 'Synced to Cloud'>('Saved')
+  const [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit')
+  const [manualZoomPct, setManualZoomPct] = useState<number>(100)
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? Math.max(320, window.innerWidth < 1024 ? window.innerWidth - 36 : Math.round(window.innerWidth * 0.5)) : 820,
+    height: typeof window !== 'undefined' ? Math.max(360, window.innerHeight - 280) : 520,
+  }))
+  const canvasViewportRef = useRef<HTMLDivElement | null>(null)
+  const pinchDistRef = useRef<number | null>(null)
+  const [saveStatus, setSaveStatus] = useState<'Saved Locally' | 'Saving...' | 'Synced to Cloud' | 'Sync Conflict'>('Saved Locally')
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null)
+
+  useEffect(() => {
+    const el = canvasViewportRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect()
+      if (rect.width > 40 && rect.height > 40) {
+        setViewportSize({ width: Math.round(rect.width), height: Math.round(rect.height) })
+      }
+    }
+    updateSize()
+    const observer = new ResizeObserver(updateSize)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [mobilePanel])
+
+  const fitScale = computeFitScale(deck.width, deck.height, viewportSize.width, viewportSize.height)
+  const effectiveScale = zoomMode === 'fit' ? fitScale : clampZoomPct(manualZoomPct) / 100
+  const effectiveZoomPct = Math.round(effectiveScale * 100)
 
   // Modals
   const [wizardOpen, setWizardOpen] = useState(false)
@@ -374,15 +405,28 @@ export function PresentationStudioPage() {
     void init()
   }, [searchParams, setSearchParams, user?.id])
 
-  // Auto-save with debounce
+  // Auto-save with debounce (persists locally in IndexedDB and queues/syncs with Cloud)
   useEffect(() => {
     setSaveStatus('Saving...')
     const timer = setTimeout(async () => {
       const res = await persistDeck(deck, user?.id)
-      setSaveStatus(res.syncedToCloud ? 'Synced to Cloud' : 'Saved')
+      if (res.conflict) setSaveStatus('Sync Conflict')
+      else setSaveStatus(res.syncedToCloud ? 'Synced to Cloud' : 'Saved Locally')
     }, 650)
     return () => clearTimeout(timer)
   }, [deck, user?.id])
+
+  // Update Studio save indicator when background reconnect sync completes or detects conflict for this deck
+  useEffect(() => {
+    return appSyncCoordinator.subscribe((snap) => {
+      const hasConflict = snap.items.some((i) => i.entityType === 'presentation' && i.recordId === deck.id && i.status === 'conflict')
+      const hasPending = snap.items.some((i) => i.entityType === 'presentation' && i.recordId === deck.id && i.status !== 'conflict')
+      if (hasConflict) setSaveStatus('Sync Conflict')
+      else if (!hasPending && snap.lastSyncedAt) {
+        setSaveStatus((cur) => (cur === 'Saved Locally' ? 'Synced to Cloud' : cur))
+      }
+    })
+  }, [deck.id])
 
   // Supabase Realtime Collaboration (Presence + Cursors + Deck Sync)
   useEffect(() => {
@@ -663,7 +707,7 @@ export function PresentationStudioPage() {
         is_active: true,
       })
     }
-    const url = `${window.location.origin}/remote/${code}?deck=${deck.id}`
+    const url = `${getAppOrigin()}/remote/${code}?deck=${deck.id}`
     await navigator.clipboard?.writeText(url)
     setShareToast(`Remote pairing code ${code} copied!`)
     setTimeout(() => setShareToast(null), 4000)
@@ -683,13 +727,13 @@ export function PresentationStudioPage() {
         .select('token')
         .single()
       if (data?.token) {
-        await navigator.clipboard?.writeText(`${window.location.origin}/share/${data.token}`)
+        await navigator.clipboard?.writeText(`${getAppOrigin()}/share/${data.token}`)
         setShareToast('Permanent revocable share link copied!')
         setTimeout(() => setShareToast(null), 3500)
         return
       }
     }
-    await navigator.clipboard?.writeText(`${window.location.origin}/studio?deck=${deck.id}`)
+    await navigator.clipboard?.writeText(`${getAppOrigin()}/studio?deck=${deck.id}`)
     setShareToast('Presentation link copied.')
     setTimeout(() => setShareToast(null), 3500)
   }
@@ -982,11 +1026,11 @@ export function PresentationStudioPage() {
 
         {/* CENTER CANVAS */}
         <section
-          className={`lg:col-span-5 xl:col-span-6 space-y-3 ${
+          className={`lg:col-span-6 xl:col-span-7 min-w-0 space-y-3 ${
             mobilePanel === 'canvas' ? 'block' : 'hidden lg:block'
           }`}
         >
-          {/* Quick Layer Add & Zoom Bar */}
+          {/* Quick Layer Add & Responsive Zoom Controls */}
           <div className="lc-card p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -1020,47 +1064,141 @@ export function PresentationStudioPage() {
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-[var(--lc-text-muted)]">Zoom</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setZoomMode('manual')
+                  setManualZoomPct(stepZoomPct(effectiveZoomPct, -10))
+                }}
+                aria-label="Zoom out"
+                title="Zoom out"
+                className="p-1.5 rounded-lg border border-[var(--lc-border)] hover:border-[#8B5CF6] touch-manipulation"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
               <input
                 type="range"
-                min={320}
-                max={960}
-                value={canvasZoomWidth}
-                onChange={(e) => setCanvasZoomWidth(Number(e.target.value))}
-                className="w-20 accent-[#7041A5]"
+                aria-label="Canvas zoom percentage"
+                min={MIN_ZOOM_PCT}
+                max={MAX_ZOOM_PCT}
+                value={effectiveZoomPct}
+                onChange={(e) => {
+                  setZoomMode('manual')
+                  setManualZoomPct(clampZoomPct(Number(e.target.value)))
+                }}
+                className="w-20 sm:w-24 accent-[#7041A5]"
               />
+              <button
+                type="button"
+                onClick={() => {
+                  setZoomMode('manual')
+                  setManualZoomPct(stepZoomPct(effectiveZoomPct, 10))
+                }}
+                aria-label="Zoom in"
+                title="Zoom in"
+                className="p-1.5 rounded-lg border border-[var(--lc-border)] hover:border-[#8B5CF6] touch-manipulation"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+              <span className="font-mono text-[11px] font-semibold px-1.5 text-[#C4A5FF] min-w-[44px] text-center">
+                {effectiveZoomPct}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setZoomMode('fit')}
+                className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition touch-manipulation ${
+                  zoomMode === 'fit'
+                    ? 'bg-[#7041A5] border-[#8B5CF6] text-white'
+                    : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
+                }`}
+                title="Fit presentation canvas cleanly to viewport"
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setZoomMode('manual')
+                  setManualZoomPct(100)
+                }}
+                className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition touch-manipulation ${
+                  zoomMode === 'manual' && manualZoomPct === 100
+                    ? 'bg-[#7041A5] border-[#8B5CF6] text-white'
+                    : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
+                }`}
+                title="Reset zoom to 100% actual canvas dimensions"
+              >
+                100%
+              </button>
             </div>
           </div>
 
-          <div className="rounded-2xl border border-[var(--lc-border)] bg-black/30 p-3 sm:p-5 overflow-auto flex justify-center">
-            {currentSlide ? (
-              <SlideStageCanvas
-                deck={deck}
-                slide={currentSlide}
-                editable
-                selectedLayerId={selectedLayerId}
-                onSelectLayer={(id) => {
-                  setSelectedLayerId(id)
-                  if (id) setRightTab('style')
-                }}
-                onUpdateLayer={updateLayer}
-                onPointerMoveCanvas={(xPct, yPct) => {
-                  if (!realtimeChannelRef.current || !user) return
-                  const myColor = COLLAB_COLORS[user.id.charCodeAt(0) % COLLAB_COLORS.length]
-                  const myName = profile?.display_name || user.email?.split('@')[0] || 'Collaborator'
-                  void realtimeChannelRef.current.send({
-                    type: 'broadcast',
-                    event: 'cursor',
-                    payload: { userId: user.id, name: myName, color: myColor, xPct, yPct, slideId: currentSlide.id },
-                  })
-                }}
-                remoteCursors={remoteCursors}
-                timelinePlayTick={timelinePlayTick}
-                timelinePaused={timelinePaused}
-                maxWidth={canvasZoomWidth}
-              />
-            ) : null}
+          <div
+            ref={canvasViewportRef}
+            onWheel={(e) => {
+              if (e.ctrlKey || e.metaKey) {
+                e.preventDefault()
+                setZoomMode('manual')
+                setManualZoomPct(stepZoomPct(effectiveZoomPct, e.deltaY < 0 ? 5 : -5))
+              }
+            }}
+            onTouchStart={(e) => {
+              if (e.touches.length === 2) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX
+                const dy = e.touches[0].clientY - e.touches[1].clientY
+                pinchDistRef.current = Math.hypot(dx, dy)
+              }
+            }}
+            onTouchMove={(e) => {
+              if (e.touches.length === 2 && pinchDistRef.current) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX
+                const dy = e.touches[0].clientY - e.touches[1].clientY
+                const nextDist = Math.hypot(dx, dy)
+                const diff = nextDist - pinchDistRef.current
+                if (Math.abs(diff) > 8) {
+                  setZoomMode('manual')
+                  setManualZoomPct((prev) =>
+                    clampZoomPct((zoomMode === 'fit' ? effectiveZoomPct : prev) + (diff > 0 ? 5 : -5))
+                  )
+                  pinchDistRef.current = nextDist
+                }
+              }
+            }}
+            onTouchEnd={() => {
+              pinchDistRef.current = null
+            }}
+            className="rounded-2xl border border-[var(--lc-border)] bg-black/35 p-2 sm:p-4 overflow-auto h-[52vh] min-h-[320px] sm:h-[58vh] lg:h-[calc(100vh-250px)] w-full max-w-full"
+          >
+            <div className="min-w-full min-h-full flex items-center justify-center">
+              {currentSlide ? (
+                <SlideStageCanvas
+                  deck={deck}
+                  slide={currentSlide}
+                  editable
+                  selectedLayerId={selectedLayerId}
+                  onSelectLayer={(id) => {
+                    setSelectedLayerId(id)
+                    if (id) setRightTab('style')
+                  }}
+                  onUpdateLayer={updateLayer}
+                  onPointerMoveCanvas={(xPct, yPct) => {
+                    if (!realtimeChannelRef.current || !user) return
+                    const myColor = COLLAB_COLORS[user.id.charCodeAt(0) % COLLAB_COLORS.length]
+                    const myName = profile?.display_name || user.email?.split('@')[0] || 'Collaborator'
+                    void realtimeChannelRef.current.send({
+                      type: 'broadcast',
+                      event: 'cursor',
+                      payload: { userId: user.id, name: myName, color: myColor, xPct, yPct, slideId: currentSlide.id },
+                    })
+                  }}
+                  remoteCursors={remoteCursors}
+                  timelinePlayTick={timelinePlayTick}
+                  timelinePaused={timelinePaused}
+                  scale={effectiveScale}
+                />
+              ) : null}
+            </div>
           </div>
 
           {/* Slide Label + Speaker Notes */}
@@ -1084,7 +1222,7 @@ export function PresentationStudioPage() {
 
         {/* RIGHT INSPECTOR: Layers, Style/Typography, Background, Timeline */}
         <aside
-          className={`lg:col-span-4 lc-card p-3.5 space-y-4 max-h-[78vh] overflow-y-auto ${
+          className={`lg:col-span-3 lc-card p-3.5 space-y-4 max-h-[78vh] overflow-y-auto ${
             mobilePanel === 'inspector' ? 'block' : 'hidden lg:block'
           }`}
         >

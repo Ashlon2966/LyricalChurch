@@ -5,6 +5,7 @@ import {
   Church,
   Compass,
   Download,
+  Flag,
   Folder,
   FolderKanban,
   HardDrive,
@@ -12,22 +13,30 @@ import {
   LayoutTemplate,
   Loader2,
   MailPlus,
+  MessageSquare,
   Plus,
   Presentation,
   Search,
   Sparkles,
   Trash2,
+  User,
   Users,
+  X,
 } from 'lucide-react'
+import { CommentsSection } from '../components/community/CommentsSection'
+import { EngagementBar } from '../components/community/EngagementBar'
+import { ReportContentModal } from '../components/community/ReportContentModal'
 import { SongCard } from '../components/songs/SongCard'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { getAppOrigin } from '../lib/appOrigin'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { DEFAULT_MINISTRIES, slugify, WORSHIP_OCCASIONS } from '../lib/utils'
+import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { estimateCacheUsageMB, listStudioDrafts } from '../services/localCache'
 import { getFavouriteSongIds, listSongsUnified, listTemplatesUnified } from '../services/songStore'
 import { persistDeck } from '../services/studioStore'
-import type { Ministry, MinistryType, Song, Template, Workspace } from '../types/database'
+import type { Ministry, MinistryType, PublicCreatorProfile, Song, Template, Workspace } from '../types/database'
 import { createDefaultSlide, type PresentationDeck } from '../types/studio'
 
 function scoreSongForOccasion(song: Song, occasion: string, lang: string, favIds: Set<string>): { score: number; reason: string } {
@@ -430,7 +439,7 @@ export function WorkspacesPage() {
       return
     }
     if (data?.token) {
-      setInviteLink(`${window.location.origin}/collaboration?invite=${data.token}`)
+      setInviteLink(`${getAppOrigin()}/collaboration?invite=${data.token}`)
       setInviteEmail('')
     }
   }
@@ -670,16 +679,27 @@ export function WorkspacesPage() {
 }
 
 export function TemplatesPage() {
-  const { user } = useAuth()
+  const { user, isSuspended } = useAuth()
   const [templates, setTemplates] = useState<Template[]>([])
+  const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [favIds, setFavIds] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [reportTarget, setReportTarget] = useState<Template | null>(null)
+  const [commentsTarget, setCommentsTarget] = useState<Template | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   useEffect(() => {
     void (async () => {
       try {
         const list = await listTemplatesUnified()
         setTemplates(list)
+        const creatorIds = list
+          .map((t) => t.creator_id)
+          .filter((cid): cid is string => Boolean(cid))
+        if (creatorIds.length > 0) {
+          const creators = await fetchPublicCreatorsMap(creatorIds)
+          setCreatorsMap(creators)
+        }
         if (supabase && user) {
           try {
             const { data: favs } = await supabase.from('template_favourites').select('template_id').eq('user_id', user.id)
@@ -695,7 +715,7 @@ export function TemplatesPage() {
   }, [user])
 
   const toggleFav = async (tplId: string) => {
-    if (!supabase || !user) return
+    if (!supabase || !user || isSuspended) return
     const exists = favIds.has(tplId)
     if (exists) {
       await supabase.from('template_favourites').delete().eq('user_id', user.id).eq('template_id', tplId)
@@ -722,6 +742,15 @@ export function TemplatesPage() {
         </p>
       </div>
 
+      {notice ? (
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300 flex items-center justify-between">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice(null)} className="underline">
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+
       {loading ? (
         <LoadingState label="Loading templates..." />
       ) : templates.length === 0 ? (
@@ -734,15 +763,22 @@ export function TemplatesPage() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {templates.map((tpl) => {
             const isFav = favIds.has(tpl.id)
+            const creator = tpl.creator_id ? creatorsMap[tpl.creator_id] : undefined
             return (
               <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="relative h-32 rounded-xl bg-gradient-to-br from-[#7041A5]/65 via-[#281845] to-[#101014] flex items-center justify-center p-3 text-center">
                     <span className="font-bold text-white text-sm">{tpl.title}</span>
+                    {tpl.is_featured ? (
+                      <span className="absolute top-2 left-2 rounded-full bg-amber-500/80 px-2 py-0.5 text-[10px] font-bold text-black">
+                        Featured
+                      </span>
+                    ) : null}
                     {user ? (
                       <button
                         type="button"
                         onClick={() => toggleFav(tpl.id)}
+                        title={isFav ? 'Remove favourite' : 'Save template'}
                         className={`absolute top-2 right-2 p-1.5 rounded-lg bg-black/40 ${
                           isFav ? 'text-pink-400' : 'text-white/70'
                         }`}
@@ -755,19 +791,94 @@ export function TemplatesPage() {
                     <span>{tpl.category}</span>
                     <span>{tpl.slide_count} slides</span>
                   </div>
-                  <p className="text-xs text-[var(--lc-text-muted)]">{tpl.description}</p>
+                  <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{tpl.description}</p>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--lc-text-muted)] pt-1 border-t border-[var(--lc-border)]/70">
+                    {creator?.username ? (
+                      <Link
+                        to={`/creator/${creator.username}`}
+                        className="inline-flex items-center gap-1 text-[#C4A5FF] hover:underline truncate"
+                      >
+                        <User className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{creator.display_name || creator.username}</span>
+                      </Link>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <User className="h-3 w-3 shrink-0" />
+                        Platform Template
+                      </span>
+                    )}
+                    {user && tpl.creator_id !== user.id && !isSuspended ? (
+                      <button
+                        type="button"
+                        onClick={() => setReportTarget(tpl)}
+                        title="Report template"
+                        className="p-1 rounded hover:bg-red-500/15 hover:text-red-300"
+                      >
+                        <Flag className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                  <EngagementBar
+                    contentType="template"
+                    contentId={tpl.id}
+                    compact
+                    onNotify={(msg) => setNotice(msg)}
+                  />
                 </div>
-                <Link
-                  to={`/studio?template=${tpl.id}`}
-                  className="w-full text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 text-xs font-semibold transition"
-                >
-                  Use Template (Independent Copy)
-                </Link>
+                <div className="flex gap-2">
+                  <Link
+                    to={`/studio?template=${tpl.id}`}
+                    className="flex-1 text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 text-xs font-semibold transition"
+                  >
+                    Use Template
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setCommentsTarget(tpl)}
+                    title="Comments & Replies"
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold transition"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                  </button>
+                </div>
               </div>
             )
           })}
         </div>
       )}
+
+      {commentsTarget ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-2xl w-full p-6 space-y-4 max-h-[88vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-[var(--lc-border)] pb-3">
+              <div>
+                <h2 className="font-bold text-base">{commentsTarget.title}</h2>
+                <p className="text-xs text-[var(--lc-text-muted)]">{commentsTarget.category} Template Discussion</p>
+              </div>
+              <button type="button" onClick={() => setCommentsTarget(null)} className="p-1">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <CommentsSection
+              resourceType="template"
+              resourceId={commentsTarget.id}
+              resourceTitle={commentsTarget.title}
+              compact
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {reportTarget ? (
+        <ReportContentModal
+          contentType="template"
+          contentId={reportTarget.id}
+          contentLabel={reportTarget.title}
+          reportedUserId={reportTarget.creator_id}
+          onClose={() => setReportTarget(null)}
+          onSubmitted={(msg) => setNotice(msg)}
+        />
+      ) : null}
     </div>
   )
 }

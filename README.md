@@ -1,32 +1,38 @@
-# React + TypeScript + Vite
+# LyricalChurch
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Full-stack Christian church worship music, lyrics, chords, presentation studio, Bible reader, and collaboration platform built with React 19, TypeScript, Vite, Tailwind CSS, and Supabase.
 
-Currently, two official plugins are available:
+## Local Development
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. Copy `.env.example` to `.env` (already ignored by `.gitignore`) and fill in your Supabase project URL, anon/publishable key, and canonical app URL:
+   - `VITE_SUPABASE_URL`
+   - `VITE_SUPABASE_ANON_KEY`
+   - `VITE_APP_URL`
+2. Never place `SUPABASE_SERVICE_ROLE_KEY`, database passwords, or Supabase CLI tokens in `.env` or any `VITE_*` frontend variable.
+3. Install dependencies and start Vite:
+   ```bash
+   npm install
+   npm run dev
+   ```
 
-## React Compiler
+## Vercel Deployment Configuration
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- **Framework Preset:** Vite
+- **Build Command:** `npm run build` (`tsc -b && vite build`)
+- **Output Directory:** `dist`
+- **SPA Routing & PWA Headers:** Configured in `vercel.json` (rewrites `/(.*)` to `/index.html`, disables SW caching on `/sw.js`, and sets `manifest.webmanifest` content type).
+- **Required Vercel Environment Variables (Production & Preview):**
+  - `VITE_SUPABASE_URL` — Public Supabase Project URL
+  - `VITE_SUPABASE_ANON_KEY` — Public Supabase anon/publishable key
+  - `VITE_APP_URL` — Canonical web URL (`https://lyrical-church.vercel.app`)
 
-## Expanding the Oxlint configuration
+> Server-only credentials such as `SUPABASE_SERVICE_ROLE_KEY` belong exclusively in Supabase Edge Function secrets (never in Vercel client `VITE_*` variables).
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+## Quality Checks
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npx tsc -b
+npm run lint
+npm run build
+node --test tests/*.test.ts
 ```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.

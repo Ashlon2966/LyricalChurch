@@ -17,6 +17,7 @@ import {
   Presentation,
   Quote,
   Search,
+  ShieldCheck,
   Sun,
   UserCircle2,
   Users,
@@ -31,6 +32,7 @@ import { supabase } from '../../lib/supabase'
 import { cn } from '../../lib/utils'
 import type { NotificationItem } from '../../types/database'
 import { SupabaseSetupBanner } from '../ui/StateViews'
+import { SyncStatusIndicator } from '../ui/SyncStatusIndicator'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, exact: true },
@@ -49,7 +51,7 @@ const NAV_ITEMS = [
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { user, profile, isConfigured } = useAuth()
+  const { user, profile, isConfigured, isPlatformModerator } = useAuth()
   const { resolvedTheme, toggleTheme } = useTheme()
   const { canInstall, isInstalled, promptInstall } = usePwaInstall()
   const navigate = useNavigate()
@@ -136,6 +138,22 @@ export function AppShell({ children }: { children: ReactNode }) {
               </NavLink>
             )
           })}
+          {isPlatformModerator ? (
+            <NavLink
+              to="/admin"
+              className={({ isActive }) =>
+                cn(
+                  'flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all border border-[#8B5CF6]/30 mt-2',
+                  isActive
+                    ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white shadow-md shadow-[#7041A5]/25'
+                    : 'text-[#C4A5FF] bg-[#7041A5]/10 hover:bg-[#7041A5]/20'
+                )
+              }
+            >
+              <ShieldCheck className="h-4.5 w-4.5 shrink-0" />
+              <span>Admin Console</span>
+            </NavLink>
+          ) : null}
         </nav>
 
         <div className="p-3 border-t border-[var(--lc-border)] space-y-2">
@@ -191,6 +209,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </form>
 
           <div className="flex items-center gap-2">
+            <SyncStatusIndicator />
             {canInstall && !isInstalled ? (
               <button
                 type="button"
@@ -251,7 +270,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                     ) : (
                       notifications.map((n) => (
                         <div key={n.id} className="py-2.5 text-xs space-y-0.5">
-                          <p className="font-medium">{n.title}</p>
+                          {n.link_url ? (
+                            <Link
+                              to={n.link_url}
+                              onClick={() => setNotifOpen(false)}
+                              className="font-medium text-[#C4A5FF] hover:underline block"
+                            >
+                              {n.title}
+                            </Link>
+                          ) : (
+                            <p className="font-medium">{n.title}</p>
+                          )}
                           {n.body ? <p className="text-[var(--lc-text-muted)]">{n.body}</p> : null}
                         </div>
                       ))
@@ -385,6 +414,20 @@ export function AppShell({ children }: { children: ReactNode }) {
                   </NavLink>
                 )
               })}
+              {isPlatformModerator ? (
+                <NavLink
+                  to="/admin"
+                  className={({ isActive }) =>
+                    cn(
+                      'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium border border-[#8B5CF6]/30',
+                      isActive ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white' : 'text-[#C4A5FF]'
+                    )
+                  }
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  <span>Admin Console</span>
+                </NavLink>
+              ) : null}
             </div>
           </div>
         </div>

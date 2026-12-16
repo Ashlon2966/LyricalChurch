@@ -1,6 +1,7 @@
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { FileText, Guitar, Music2, Presentation } from 'lucide-react'
-import type { Song } from '../../types/database'
+import { FileText, Guitar, Music2, Presentation, User } from 'lucide-react'
+import type { PublicCreatorProfile, Song } from '../../types/database'
 import { cn } from '../../lib/utils'
 
 const THUMB_GRADIENTS = [
@@ -10,14 +11,30 @@ const THUMB_GRADIENTS = [
   'from-[#6D28D9]/75 via-[#311A5A] to-[#191920]',
 ]
 
-export function SongCard({ song, index = 0 }: { song: Song; index?: number }) {
+export function SongCard({
+  song,
+  index = 0,
+  creator,
+}: {
+  song: Song
+  index?: number
+  creator?: PublicCreatorProfile
+}) {
   const gradient = THUMB_GRADIENTS[index % THUMB_GRADIENTS.length]
+  const [imgError, setImgError] = useState(false)
+  const hasValidCover = Boolean(song.cover_url && !imgError)
 
   return (
     <article className="lc-card group overflow-hidden flex flex-col hover:border-[#8B5CF6]/55 transition-all duration-200 hover:-translate-y-0.5">
-      <Link to={`/songs/${song.slug || song.id}`} className="block relative h-32 overflow-hidden">
-        {song.cover_url ? (
-          <img src={song.cover_url} alt={song.title} className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300" />
+      <Link to={`/songs/${song.slug || song.id}`} className="block relative aspect-[16/9] w-full overflow-hidden">
+        {hasValidCover ? (
+          <img
+            key={song.cover_url}
+            src={song.cover_url}
+            alt={song.title}
+            onError={() => setImgError(true)}
+            className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+          />
         ) : (
           <div className={cn('h-full w-full bg-gradient-to-br flex items-center justify-center relative', gradient)}>
             <Music2 className="h-9 w-9 text-[#C4A5FF]/70 group-hover:scale-110 transition-transform" />
@@ -99,7 +116,20 @@ export function SongCard({ song, index = 0 }: { song: Song; index?: number }) {
               <Presentation className="h-3 w-3" />
               Slides
             </span>
+            {song.tempo_bpm ? (
+              <span>• {song.tempo_bpm} BPM</span>
+            ) : null}
           </div>
+          {creator?.username ? (
+            <Link
+              to={`/creator/${creator.username}`}
+              className="inline-flex items-center gap-1 text-[11px] text-[#C4A5FF] hover:underline truncate max-w-[130px]"
+              title={`View @${creator.username}`}
+            >
+              <User className="h-3 w-3 shrink-0" />
+              <span className="truncate">{creator.display_name || creator.username}</span>
+            </Link>
+          ) : null}
         </div>
       </div>
     </article>

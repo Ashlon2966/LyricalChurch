@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
   BookOpen,
+  Camera,
+  Check,
   CheckCircle2,
   Copy,
   Download,
   Edit3,
+  ExternalLink,
+  Flag,
   FolderPlus,
   Guitar,
   Heart,
@@ -14,39 +18,68 @@ import {
   Loader2,
   MessageSquarePlus,
   Minus,
+  Music2,
   Plus,
   Presentation,
   Settings2,
   Share2,
+  ShieldCheck,
+  Trash2,
+  User,
   X,
 } from 'lucide-react'
+import { CommentsSection } from '../components/community/CommentsSection'
+import { EngagementBar } from '../components/community/EngagementBar'
+import { ReportContentModal } from '../components/community/ReportContentModal'
 import { ChordEditor, ChordSheetDisplay } from '../components/songs/ChordEditor'
 import { LyricsEditor } from '../components/songs/LyricsEditor'
 import { YouTubeIntegration } from '../components/songs/YouTubeIntegration'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { ALL_MUSICAL_KEYS, getSemitoneDiff, transposeChordPro } from '../lib/chords'
+import { getAppOrigin } from '../lib/appOrigin'
+import { parseLyricsToBlocks } from '../lib/lyricSplitter'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
+import {
+  fetchPublicCreatorsMap,
+  fetchSongSuggestions,
+  reviewSongSuggestion,
+  submitSongSuggestion,
+} from '../services/communityStore'
 import {
   createLocalOrCloudCollection,
   createSongUnified,
   getFavouriteSongIds,
   getSongDetailUnified,
   listCollectionsUnified,
+  removeSongCoverImage,
   toggleFavouriteSongUnified,
   updateSongDetailsUnified,
+  uploadSongCoverImage,
 } from '../services/songStore'
-import type { Collection, LyricSection, Song, Workspace, YoutubeVideoRef } from '../types/database'
+import type {
+  Collection,
+  LyricSection,
+  PublicCreatorProfile,
+  Song,
+  SongEditSuggestion,
+  SuggestionCategory,
+  Workspace,
+  YoutubeVideoRef,
+} from '../types/database'
 
 type SongTab = 'lyrics' | 'chords' | 'edit_lyrics' | 'edit_chords'
 
 export function SongDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const { user } = useAuth()
+  const { user, isPlatformAdmin, isSuspended } = useAuth()
   const navigate = useNavigate()
 
   const [song, setSong] = useState<Song | null>(null)
   const [sections, setSections] = useState<LyricSection[]>([])
+  const [creatorProfile, setCreatorProfile] = useState<PublicCreatorProfile | null>(null)
+  const [suggestions, setSuggestions] = useState<SongEditSuggestion[]>([])
+  const [suggestionAuthors, setSuggestionAuthors] = useState<Record<string, PublicCreatorProfile>>({})
   const [chordPro, setChordPro] = useState<string>('')
   const [chordBaseKey, setChordBaseKey] = useState<string>('C')
   const [displayKey, setDisplayKey] = useState<string>('C')
@@ -61,6 +94,10 @@ export function SongDetailPage() {
   const [workspaceModal, setWorkspaceModal] = useState(false)
   const [collectionModal, setCollectionModal] = useState(false)
   const [suggestModal, setSuggestModal] = useState(false)
+  const [reportModalOpen, setReportModalOpen] = useState(false)
+  const [coverImgError, setCoverImgError] = useState(false)
+  const [uploadingCover, setUploadingCover] = useState(false)
+  const [coverAttribution, setCoverAttribution] = useState('')
 
   const [metaDraft, setMetaDraft] = useState({
     title: '',
@@ -80,8 +117,24 @@ export function SongDetailPage() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [collections, setCollections] = useState<Collection[]>([])
   const [newCollectionTitle, setNewCollectionTitle] = useState('')
+  const [suggestCategory, setSuggestCategory] = useState<SuggestionCategory>('metadata')
   const [suggestSummary, setSuggestSummary] = useState('')
-  const [suggestDetails, setSuggestDetails] = useState('')
+  const [suggestExplanation, setSuggestExplanation] = useState('')
+  const [suggestReferenceUrl, setSuggestReferenceUrl] = useState('')
+  const [suggestDraft, setSuggestDraft] = useState({
+    title: '',
+    artist_name: '',
+    worship_band: '',
+    original_key: 'C',
+    tempo_bpm: '',
+    category_name: '',
+    bible_references: '',
+    youtube_url: '',
+    lyrics_text: '',
+    chord_pro_text: '',
+  })
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
+  const [reviewingId, setReviewingId] = useState<string | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
 
   const showToast = (msg: string) => {
@@ -126,24 +179,83 @@ export function SongDetailPage() {
 
       const favs = await getFavouriteSongIds(user?.id)
       setIsFavourite(favs.has(s.id))
+
+      const isUuidSong = /^[0-9a-f-]{36}$/i.test(s.id)
+      setCoverImgError(false)
+      setCoverAttribution(s.cover_attribution || '')
+      if (s.created_by) {
+        const creators = await fetchPublicCreatorsMap([s.created_by])
+        setCreatorProfile(creators[s.created_by] ?? null)
+      } else {
+        setCreatorProfile(null)
+      }
+
+      if (user && isUuidSong) {
+        const sugList = await fetchSongSuggestions(s.id)
+        setSuggestions(sugList)
+        const submitterIds = sugList
+          .map((item) => item.suggested_by)
+          .filter((cid): cid is string => Boolean(cid))
+        if (submitterIds.length > 0) {
+          setSuggestionAuthors(await fetchPublicCreatorsMap(submitterIds))
+        }
+      } else {
+        setSuggestions([])
+      }
     } catch (err) {
       setError(getSupabaseErrorMessage(err, 'Unable to load song details.'))
     } finally {
       setLoading(false)
     }
-  }, [id, user?.id])
+  }, [id, user])
 
   useEffect(() => {
     void loadSong()
   }, [loadSong])
 
-  const canEditSong = true
+  const isDbSong = Boolean(song && /^[0-9a-f-]{36}$/i.test(song.id))
+  const canEditSong = Boolean(
+    song && user && !isSuspended && (song.created_by === user.id || isPlatformAdmin)
+  )
 
   const toggleFavourite = async () => {
     if (!song) return
     const next = await toggleFavouriteSongUnified(song.id, user?.id)
     setIsFavourite(next)
     showToast(next ? 'Saved to favourites.' : 'Removed from favourites.')
+  }
+
+  const handleCoverUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !song || !user || !canEditSong) return
+    setUploadingCover(true)
+    try {
+      const updated = await uploadSongCoverImage(song, file, user.id, coverAttribution)
+      setSong(updated)
+      setCoverImgError(false)
+      showToast('Song cover artwork updated.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not upload cover artwork.'))
+    } finally {
+      setUploadingCover(false)
+    }
+  }
+
+  const handleCoverRemove = async () => {
+    if (!song || !user || !canEditSong) return
+    setUploadingCover(true)
+    try {
+      const updated = await removeSongCoverImage(song, user.id)
+      setSong(updated)
+      setCoverAttribution('')
+      setCoverImgError(false)
+      showToast('Song cover artwork removed.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not remove cover artwork.'))
+    } finally {
+      setUploadingCover(false)
+    }
   }
 
   const handleTransposeStep = (delta: -1 | 1) => {
@@ -171,11 +283,14 @@ export function SongDetailPage() {
         description: metaDraft.description.trim(),
         credits: metaDraft.credits.trim(),
         copyright_info: metaDraft.copyright_info.trim(),
+        cover_attribution: coverAttribution.trim(),
       }, user?.id)
       setSong(updated)
       setDisplayKey(updated.original_key || 'C')
       setEditMetaModal(false)
       showToast('Song details & musical key updated.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not update song details.'))
     } finally {
       setActionBusy(false)
     }
@@ -233,12 +348,13 @@ export function SongDetailPage() {
     setActionBusy(true)
     try {
       if (supabase && user) {
-        await supabase.from('collection_songs').insert({
+        const { error: colErr } = await supabase.from('collection_songs').insert({
           collection_id: collectionId,
           song_id: song.id,
           chosen_key: displayKey,
           added_by: user.id,
         })
+        if (colErr) throw colErr
       }
       setCollectionModal(false)
       showToast('Added song to Worship Collection.')
@@ -263,28 +379,137 @@ export function SongDetailPage() {
     }
   }
 
+  const inferSectionType = (label: string): string => {
+    const l = label.toLowerCase()
+    if (l.includes('pre-chorus') || l.includes('pre chorus')) return 'pre_chorus'
+    if (l.includes('chorus') || l.includes('refrain')) return 'chorus'
+    if (l.includes('bridge')) return 'bridge'
+    if (l.includes('intro')) return 'intro'
+    if (l.includes('outro')) return 'outro'
+    if (l.includes('tag')) return 'tag'
+    if (l.includes('ending')) return 'ending'
+    if (l.includes('interlude')) return 'interlude'
+    return 'verse'
+  }
+
+  const openSuggestModal = (category: SuggestionCategory = 'metadata') => {
+    if (!song) return
+    const currentLyrics = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+    setSuggestCategory(category)
+    setSuggestSummary('')
+    setSuggestExplanation('')
+    setSuggestReferenceUrl('')
+    setSuggestDraft({
+      title: song.title,
+      artist_name: song.artist_name,
+      worship_band: song.worship_band,
+      original_key: song.original_key || 'C',
+      tempo_bpm: song.tempo_bpm ? String(song.tempo_bpm) : '',
+      category_name: song.category_name,
+      bible_references: song.bible_references || '',
+      youtube_url: song.youtube_url || '',
+      lyrics_text: currentLyrics,
+      chord_pro_text: chordPro,
+    })
+    setSuggestModal(true)
+  }
+
   const handleSuggestEdit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!song) return
+    if (!song || !user || isSuspended) return
     setActionBusy(true)
     try {
-      if (supabase && user) {
-        await supabase.from('song_edit_suggestions').insert({
-          song_id: song.id,
-          suggested_by: user.id,
-          summary: suggestSummary.trim(),
-          proposed_payload: { details: suggestDetails.trim() },
-        })
+      const currentLyrics = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+      let originalValue: Record<string, unknown> = {}
+      let proposedValue: Record<string, unknown> = {}
+
+      if (suggestCategory === 'lyrics') {
+        const blocks = parseLyricsToBlocks(suggestDraft.lyrics_text)
+        originalValue = { lyrics_text: currentLyrics }
+        proposedValue = {
+          lyrics_text: suggestDraft.lyrics_text.trim(),
+          sections: blocks.map((b) => ({
+            section_type: inferSectionType(b.label),
+            section_label: b.label,
+            content: b.lines.join('\n'),
+          })),
+        }
+      } else if (suggestCategory === 'chords') {
+        originalValue = { chord_pro_text: chordPro, original_key: song.original_key }
+        proposedValue = {
+          chord_pro_text: suggestDraft.chord_pro_text.trim(),
+          original_key: suggestDraft.original_key,
+        }
+      } else if (suggestCategory === 'links') {
+        originalValue = { youtube_url: song.youtube_url }
+        proposedValue = { youtube_url: suggestDraft.youtube_url.trim() }
+      } else if (suggestCategory === 'artist') {
+        originalValue = { artist_name: song.artist_name, worship_band: song.worship_band }
+        proposedValue = {
+          artist_name: suggestDraft.artist_name.trim(),
+          worship_band: suggestDraft.worship_band.trim(),
+        }
+      } else if (suggestCategory === 'title') {
+        originalValue = { title: song.title }
+        proposedValue = { title: suggestDraft.title.trim() }
+      } else if (suggestCategory === 'category') {
+        originalValue = { category_name: song.category_name }
+        proposedValue = { category_name: suggestDraft.category_name.trim() }
+      } else {
+        originalValue = {
+          original_key: song.original_key,
+          tempo_bpm: song.tempo_bpm,
+          bible_references: song.bible_references,
+        }
+        proposedValue = {
+          original_key: suggestDraft.original_key,
+          tempo_bpm: suggestDraft.tempo_bpm.trim() ? Number(suggestDraft.tempo_bpm) : null,
+          bible_references: suggestDraft.bible_references.trim(),
+        }
       }
-      setSuggestModal(false)
-      setSuggestSummary('')
-      setSuggestDetails('')
-      showToast('Edit suggestion recorded.')
+
+      const res = await submitSongSuggestion({
+        songId: song.id,
+        suggestedBy: user.id,
+        category: suggestCategory,
+        summary: suggestSummary,
+        originalValue,
+        proposedValue,
+        explanation: suggestExplanation,
+        referenceUrl: suggestReferenceUrl,
+      })
+
+      if (res.error) {
+        showToast(res.error)
+      } else {
+        setSuggestModal(false)
+        setSuggestSummary('')
+        setSuggestExplanation('')
+        setSuggestReferenceUrl('')
+        setSuggestions(await fetchSongSuggestions(song.id))
+        showToast('Edit suggestion sent for creator review.')
+      }
     } catch (err) {
       showToast(getSupabaseErrorMessage(err, 'Could not submit suggestion.'))
     } finally {
       setActionBusy(false)
     }
+  }
+
+  const handleReviewSuggestion = async (suggestionId: string, decision: 'accepted' | 'rejected') => {
+    setReviewingId(suggestionId)
+    const res = await reviewSongSuggestion(suggestionId, decision, reviewNotes[suggestionId] || '')
+    setReviewingId(null)
+    if (res.error) {
+      showToast(res.error)
+      return
+    }
+    showToast(
+      decision === 'accepted'
+        ? 'Suggestion accepted and applied safely.'
+        : 'Suggestion rejected and logged.'
+    )
+    await loadSong()
   }
 
   const handleDownload = (format: 'txt' | 'cho') => {
@@ -328,7 +553,7 @@ export function SongDetailPage() {
           .select('token')
           .single()
         if (data?.token) {
-          await navigator.clipboard?.writeText(`${window.location.origin}/share/${data.token}`)
+          await navigator.clipboard?.writeText(`${getAppOrigin()}/share/${data.token}`)
           showToast('Permanent share link copied to clipboard!')
           return
         }
@@ -374,23 +599,109 @@ export function SongDetailPage() {
       <div className="lc-card p-6 sm:p-8 space-y-6">
         {/* Header & Primary Actions */}
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 font-semibold">
-                {song.category_name}
-              </span>
-              <span className="rounded-lg border border-[var(--lc-border)] px-2.5 py-0.5">{song.language}</span>
-              {song.is_public_domain ? (
-                <span className="rounded-lg bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 font-medium">
-                  Public Domain
-                </span>
+          <div className="flex flex-col sm:flex-row items-start gap-4">
+            {/* Song Cover Artwork Thumbnail */}
+            <div className="relative w-full sm:w-44 aspect-video sm:aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shrink-0 bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
+              {song.cover_url && !coverImgError ? (
+                <img
+                  key={song.cover_url}
+                  src={song.cover_url}
+                  alt={`${song.title} cover artwork`}
+                  onError={() => setCoverImgError(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="h-full w-full flex flex-col items-center justify-center text-[#C4A5FF]/75 gap-1">
+                  <Music2 className="h-9 w-9" />
+                  <span className="text-[10px] uppercase tracking-wider font-semibold">Worship Song</span>
+                </div>
+              )}
+              {canEditSong ? (
+                <div className="absolute bottom-2 right-2 flex items-center gap-1">
+                  <label
+                    title="Upload or replace song cover image (PNG, JPG, WEBP <= 5MB)"
+                    className="h-7 px-2 rounded-lg bg-black/70 hover:bg-[#7041A5] text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                  >
+                    {uploadingCover ? <Loader2 className="h-3 w-3 animate-spin" /> : <Camera className="h-3 w-3" />}
+                    <span>{song.cover_url ? 'Replace' : 'Cover'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      disabled={uploadingCover}
+                      onChange={handleCoverUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {song.cover_url ? (
+                    <button
+                      type="button"
+                      disabled={uploadingCover}
+                      onClick={handleCoverRemove}
+                      title="Remove cover image"
+                      className="h-7 w-7 rounded-lg bg-black/70 hover:bg-red-600 text-white inline-flex items-center justify-center transition"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
             </div>
-            <h1 className="text-2xl sm:text-3xl font-bold">{song.title}</h1>
-            <p className="text-sm text-[var(--lc-text-muted)]">
-              {song.artist_name}
-              {song.worship_band && song.worship_band !== song.artist_name ? ` • ${song.worship_band}` : ''}
-            </p>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 font-semibold">
+                  {song.category_name}
+                </span>
+                <span className="rounded-lg border border-[var(--lc-border)] px-2.5 py-0.5">{song.language}</span>
+                {song.is_public_domain ? (
+                  <span className="rounded-lg bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 font-medium">
+                    Public Domain
+                  </span>
+                ) : null}
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-bold">{song.title}</h1>
+              <p className="text-sm text-[var(--lc-text-muted)]">
+                {song.artist_name}
+                {song.worship_band && song.worship_band !== song.artist_name ? ` • ${song.worship_band}` : ''}
+              </p>
+              {song.cover_attribution ? (
+                <p className="text-[11px] text-[var(--lc-text-muted)]">Cover art: {song.cover_attribution}</p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                {creatorProfile?.username ? (
+                  <Link
+                    to={`/creator/${creatorProfile.username}`}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[#C4A5FF] hover:border-[#8B5CF6] transition"
+                  >
+                    {creatorProfile.avatar_url ? (
+                      <img
+                        src={creatorProfile.avatar_url}
+                        alt={creatorProfile.display_name || creatorProfile.username}
+                        className="h-4 w-4 rounded-full object-cover"
+                      />
+                    ) : (
+                      <User className="h-3.5 w-3.5" />
+                    )}
+                    <span>Shared by {creatorProfile.display_name || creatorProfile.username}</span>
+                  </Link>
+                ) : song.created_by === null ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[var(--lc-text-muted)]">
+                    <ShieldCheck className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                    Platform Catalog (Admin Managed)
+                  </span>
+                ) : null}
+                {user && song.created_by === user.id ? (
+                  <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    Your Contribution
+                  </span>
+                ) : null}
+              </div>
+              {isDbSong ? (
+                <div className="pt-2">
+                  <EngagementBar contentType="song" contentId={song.id} onNotify={showToast} />
+                </div>
+              ) : null}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -402,14 +713,16 @@ export function SongDetailPage() {
               Open in Presentation Studio
             </Link>
 
-            <button
-              type="button"
-              onClick={() => setEditMetaModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              Edit Song Info / Key
-            </button>
+            {canEditSong ? (
+              <button
+                type="button"
+                onClick={() => setEditMetaModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                Edit Song Info / Key
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -452,14 +765,27 @@ export function SongDetailPage() {
               Duplicate
             </button>
 
-            <button
-              type="button"
-              onClick={() => setSuggestModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold"
-            >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-              Suggest Edit
-            </button>
+            {user && !isSuspended && isDbSong ? (
+              <button
+                type="button"
+                onClick={() => openSuggestModal('metadata')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-3 py-2 text-xs font-semibold text-[#C4A5FF]"
+              >
+                <MessageSquarePlus className="h-3.5 w-3.5" />
+                Suggest Edit
+              </button>
+            ) : null}
+
+            {user && !isSuspended && isDbSong && song.created_by !== user.id ? (
+              <button
+                type="button"
+                onClick={() => setReportModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-red-400/60 hover:text-red-300 px-3 py-2 text-xs font-semibold"
+              >
+                <Flag className="h-3.5 w-3.5" />
+                Report
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -598,15 +924,27 @@ export function SongDetailPage() {
                 <p className="text-sm font-semibold">No lyrics added yet</p>
                 <p className="text-xs text-[var(--lc-text-muted)] max-w-md mx-auto">
                   {song.copyright_info ||
-                    'Click "Add / Edit Lyrics" above to enter your church-licensed verses, chorus, and bridge.'}
+                    (canEditSong
+                      ? 'Click "Add / Edit Lyrics" above to enter your church-licensed verses, chorus, and bridge.'
+                      : 'Only the original creator or an authorized platform administrator can edit lyrics directly. You can submit a lyric suggestion for review.')}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('edit_lyrics')}
-                  className="rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
-                >
-                  Add Lyrics Now
-                </button>
+                {canEditSong ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('edit_lyrics')}
+                    className="rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
+                  >
+                    Add Lyrics Now
+                  </button>
+                ) : user && !isSuspended && isDbSong ? (
+                  <button
+                    type="button"
+                    onClick={() => openSuggestModal('lyrics')}
+                    className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-4 py-2 text-xs font-semibold"
+                  >
+                    Suggest Lyrics
+                  </button>
+                ) : null}
               </div>
             ) : (
               <div className="space-y-4">
@@ -643,13 +981,23 @@ export function SongDetailPage() {
             ) : (
               <div className="rounded-2xl border border-dashed border-[var(--lc-border)] p-8 text-center space-y-3 text-xs text-[var(--lc-text-muted)]">
                 <p>No chord sheet saved yet.</p>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('edit_chords')}
-                  className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold"
-                >
-                  Add Chords & Key
-                </button>
+                {canEditSong ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('edit_chords')}
+                    className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold"
+                  >
+                    Add Chords & Key
+                  </button>
+                ) : user && !isSuspended && isDbSong ? (
+                  <button
+                    type="button"
+                    onClick={() => openSuggestModal('chords')}
+                    className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-4 py-2 font-semibold"
+                  >
+                    Suggest Chords & Key
+                  </button>
+                ) : null}
               </div>
             )
           ) : null}
@@ -701,6 +1049,167 @@ export function SongDetailPage() {
           setSong((prev) => (prev ? { ...prev, youtube_url: primaryUrl, youtube_videos: videos } : prev))
         }
       />
+
+      {/* Community Edit Suggestions & Creator Review Queue */}
+      {user && isDbSong ? (
+        <div className="lc-card p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <MessageSquarePlus className="h-4 w-4 text-[#8B5CF6]" />
+                Community Suggestions ({suggestions.length})
+              </h2>
+              <p className="text-xs text-[var(--lc-text-muted)]">
+                {canEditSong
+                  ? 'Review community corrections below. Accepting applies changes transactionally while preserving your original attribution.'
+                  : 'Suggest improvements without altering the creator’s original song directly. You can see suggestions you submitted here.'}
+              </p>
+            </div>
+            {!isSuspended ? (
+              <button
+                type="button"
+                onClick={() => openSuggestModal('metadata')}
+                className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-3 py-1.5 text-xs font-semibold text-[#C4A5FF]"
+              >
+                + New Suggestion
+              </button>
+            ) : null}
+          </div>
+
+          {suggestions.length === 0 ? (
+            <p className="text-xs text-[var(--lc-text-muted)] py-3">
+              No edit suggestions recorded yet for this song.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {suggestions.map((sug) => {
+                const submitter = sug.suggested_by ? suggestionAuthors[sug.suggested_by] : undefined
+                const statusBadge =
+                  sug.status === 'accepted' || sug.status === 'approved'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : sug.status === 'rejected'
+                      ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                return (
+                  <div
+                    key={sug.id}
+                    className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 space-y-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-md bg-[#7041A5]/20 px-2 py-0.5 font-semibold uppercase text-[10px] text-[#C4A5FF]">
+                          {sug.suggestion_category}
+                        </span>
+                        <span className={`rounded-full border px-2 py-0.5 font-semibold capitalize text-[10px] ${statusBadge}`}>
+                          {sug.status}
+                        </span>
+                        <span className="font-semibold text-sm">{sug.summary}</span>
+                      </div>
+                      <span className="text-[11px] text-[var(--lc-text-muted)]">
+                        {sug.submitter_type === 'guest' ? (
+                          `Guest (${sug.guest_identifier || 'visitor'})`
+                        ) : submitter?.username ? (
+                          <Link to={`/creator/${submitter.username}`} className="text-[#C4A5FF] hover:underline">
+                            @{submitter.username}
+                          </Link>
+                        ) : (
+                          'Contributor'
+                        )}{' '}
+                        • {new Date(sug.created_at).toLocaleDateString()}
+                      </span>
+                    </div>
+
+                    {sug.explanation ? (
+                      <p className="text-[var(--lc-text-muted)]">{sug.explanation}</p>
+                    ) : null}
+
+                    {sug.reference_url ? (
+                      <a
+                        href={sug.reference_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[#C4A5FF] hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Reference source
+                      </a>
+                    ) : null}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                      <div className="rounded-lg border border-[var(--lc-border)] p-2.5">
+                        <p className="text-[10px] uppercase tracking-wider text-[var(--lc-text-muted)] mb-1">
+                          Original Value
+                        </p>
+                        <pre className="whitespace-pre-wrap break-words text-[11px] font-mono text-[var(--lc-text-muted)] max-h-36 overflow-y-auto">
+                          {JSON.stringify(sug.original_value || {}, null, 2)}
+                        </pre>
+                      </div>
+                      <div className="rounded-lg border border-[#8B5CF6]/30 p-2.5">
+                        <p className="text-[10px] uppercase tracking-wider text-[#C4A5FF] mb-1">
+                          Proposed Value
+                        </p>
+                        <pre className="whitespace-pre-wrap break-words text-[11px] font-mono max-h-36 overflow-y-auto">
+                          {JSON.stringify(
+                            Object.keys(sug.proposed_value || {}).length > 0
+                              ? sug.proposed_value
+                              : sug.proposed_payload || {},
+                            null,
+                            2
+                          )}
+                        </pre>
+                      </div>
+                    </div>
+
+                    {sug.moderation_note ? (
+                      <p className="text-[11px] text-[#C4A5FF]">Reviewer note: {sug.moderation_note}</p>
+                    ) : null}
+
+                    {sug.status === 'pending' && canEditSong ? (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-[var(--lc-border)]">
+                        <input
+                          type="text"
+                          value={reviewNotes[sug.id] || ''}
+                          onChange={(e) =>
+                            setReviewNotes((prev) => ({ ...prev, [sug.id]: e.target.value }))
+                          }
+                          placeholder="Optional note for contributor..."
+                          className="flex-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2.5 py-1.5 text-xs"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={reviewingId === sug.id}
+                            onClick={() => handleReviewSuggestion(sug.id, 'accepted')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 font-semibold"
+                          >
+                            {reviewingId === sug.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            Accept & Apply
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewingId === sug.id}
+                            onClick={() => handleReviewSuggestion(sug.id, 'rejected')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-300 px-3 py-1.5 font-semibold"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Threaded Community Comments & Replies */}
+      <CommentsSection resourceType="song" resourceId={song.id} resourceTitle={song.title} />
 
       {/* Edit Metadata / Key Modal */}
       {editMetaModal ? (
@@ -809,6 +1318,15 @@ export function SongDetailPage() {
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
                 />
               </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Cover Artwork Attribution (optional)</label>
+                <input
+                  value={coverAttribution}
+                  onChange={(e) => setCoverAttribution(e.target.value)}
+                  placeholder="e.g. Grace Church Media Team / Licensed Unsplash photo"
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={actionBusy}
@@ -915,41 +1433,229 @@ export function SongDetailPage() {
 
       {/* Suggest Edit Modal */}
       {suggestModal ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="lc-card max-w-md w-full p-6 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
-              <h2 className="font-bold text-base">Suggest a Song Edit</h2>
+              <h2 className="font-bold text-base">Suggest a Song Correction</h2>
               <button type="button" onClick={() => setSuggestModal(false)} className="p-1">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleSuggestEdit} className="space-y-3">
-              <input
-                required
-                value={suggestSummary}
-                onChange={(e) => setSuggestSummary(e.target.value)}
-                placeholder="Summary (e.g. Correct tempo BPM or scripture ref)"
-                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
-              />
-              <textarea
-                rows={4}
-                required
-                value={suggestDetails}
-                onChange={(e) => setSuggestDetails(e.target.value)}
-                placeholder="Describe the suggested correction..."
-                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
-              />
+            <form onSubmit={handleSuggestEdit} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Suggestion Category</label>
+                  <select
+                    value={suggestCategory}
+                    onChange={(e) => setSuggestCategory(e.target.value as SuggestionCategory)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  >
+                    <option value="metadata">Key, Tempo & Scripture</option>
+                    <option value="lyrics">Lyrics Correction</option>
+                    <option value="chords">Chords & Key Sheet</option>
+                    <option value="artist">Artist / Worship Band</option>
+                    <option value="links">YouTube Reference Link</option>
+                    <option value="category">Song Category</option>
+                    <option value="title">Song Title</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Summary *</label>
+                  <input
+                    required
+                    value={suggestSummary}
+                    onChange={(e) => setSuggestSummary(e.target.value)}
+                    placeholder="e.g. Correct Verse 2 lyrics or BPM"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              {suggestCategory === 'lyrics' ? (
+                <div>
+                  <label className="block font-medium mb-1">Proposed Lyrics (use [Verse 1], [Chorus], etc.)</label>
+                  <textarea
+                    rows={7}
+                    required
+                    value={suggestDraft.lyrics_text}
+                    onChange={(e) => setSuggestDraft({ ...suggestDraft, lyrics_text: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+              ) : null}
+
+              {suggestCategory === 'chords' ? (
+                <div className="space-y-2">
+                  <div>
+                    <label className="block font-medium mb-1">Musical Key</label>
+                    <select
+                      value={suggestDraft.original_key}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, original_key: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    >
+                      {ALL_MUSICAL_KEYS.map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Proposed ChordPro Sheet</label>
+                    <textarea
+                      rows={6}
+                      required
+                      value={suggestDraft.chord_pro_text}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, chord_pro_text: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {suggestCategory === 'title' ? (
+                <div>
+                  <label className="block font-medium mb-1">Proposed Title</label>
+                  <input
+                    required
+                    value={suggestDraft.title}
+                    onChange={(e) => setSuggestDraft({ ...suggestDraft, title: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              ) : null}
+
+              {suggestCategory === 'artist' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Artist Name</label>
+                    <input
+                      required
+                      value={suggestDraft.artist_name}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, artist_name: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Worship Band / Ministry</label>
+                    <input
+                      value={suggestDraft.worship_band}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, worship_band: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {suggestCategory === 'links' ? (
+                <div>
+                  <label className="block font-medium mb-1">Proposed YouTube URL</label>
+                  <input
+                    required
+                    type="url"
+                    value={suggestDraft.youtube_url}
+                    onChange={(e) => setSuggestDraft({ ...suggestDraft, youtube_url: e.target.value })}
+                    placeholder="https://www.youtube.com/watch?v=..."
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              ) : null}
+
+              {suggestCategory === 'category' ? (
+                <div>
+                  <label className="block font-medium mb-1">Proposed Category</label>
+                  <input
+                    required
+                    value={suggestDraft.category_name}
+                    onChange={(e) => setSuggestDraft({ ...suggestDraft, category_name: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              ) : null}
+
+              {suggestCategory === 'metadata' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Key</label>
+                    <select
+                      value={suggestDraft.original_key}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, original_key: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    >
+                      {ALL_MUSICAL_KEYS.map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Tempo BPM</label>
+                    <input
+                      type="number"
+                      min={21}
+                      max={299}
+                      value={suggestDraft.tempo_bpm}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, tempo_bpm: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Bible Reference</label>
+                    <input
+                      value={suggestDraft.bible_references}
+                      onChange={(e) => setSuggestDraft({ ...suggestDraft, bible_references: e.target.value })}
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Explanation (optional)</label>
+                  <textarea
+                    rows={2}
+                    value={suggestExplanation}
+                    onChange={(e) => setSuggestExplanation(e.target.value)}
+                    placeholder="Why should this correction be made?"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Reference URL (optional)</label>
+                  <input
+                    type="url"
+                    value={suggestReferenceUrl}
+                    onChange={(e) => setSuggestReferenceUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={actionBusy}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#7041A5] text-white py-2.5 text-xs font-semibold"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2.5 text-xs font-semibold"
               >
                 {actionBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                Submit Suggestion
+                Submit Suggestion for Creator Review
               </button>
             </form>
           </div>
         </div>
+      ) : null}
+
+      {reportModalOpen && song ? (
+        <ReportContentModal
+          contentType="song"
+          contentId={song.id}
+          contentLabel={song.title}
+          reportedUserId={song.created_by}
+          onClose={() => setReportModalOpen(false)}
+          onSubmitted={(msg) => showToast(msg)}
+        />
       ) : null}
     </div>
   )

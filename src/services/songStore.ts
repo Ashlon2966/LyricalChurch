@@ -1,6 +1,7 @@
 import { SEED_CHORDS_BY_SLUG, SEED_LYRICS_BY_SLUG, SEED_SONGS, SEED_TEMPLATES } from '../data/seedSongs.ts'
+import { optimizeImageForUpload } from '../lib/imageOptimizer.ts'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter.ts'
-import { supabase } from '../lib/supabase.ts'
+import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import { slugify } from '../lib/utils.ts'
 import type { Collection, LyricSection, Song, Template } from '../types/database.ts'
 import { getBibleLocalKV, setBibleLocalKV } from './localCache.ts'
@@ -175,6 +176,77 @@ export async function createSongUnified(
     updated_at: now,
   }
 
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine
+  if (supabase && isOnline) {
+    const { data: inserted, error: insertErr } = await supabase
+      .from('songs')
+      .insert({
+        id: newSong.id,
+        title: newSong.title,
+        slug: newSong.slug,
+        artist_name: newSong.artist_name,
+        worship_band: newSong.worship_band,
+        original_key: newSong.original_key,
+        tempo_bpm: newSong.tempo_bpm,
+        time_signature: newSong.time_signature,
+        language: newSong.language,
+        category_name: newSong.category_name,
+        bible_references: newSong.bible_references,
+        description: newSong.description,
+        youtube_url: newSong.youtube_url,
+        youtube_videos: newSong.youtube_videos,
+        has_lyrics: hasLyrics,
+        has_chords: hasChords,
+        is_public: true,
+        created_by: userId,
+      })
+      .select()
+      .single()
+
+    if (insertErr) {
+      throw new Error(getSupabaseErrorMessage(insertErr, 'Could not create song in Supabase.'))
+    }
+
+    if (inserted && hasLyrics && payload.lyricsText) {
+      const blocks = parseLyricsToBlocks(payload.lyricsText)
+      const { data: lyr, error: lyrErr } = await supabase
+        .from('lyrics')
+        .insert({ song_id: newSong.id, language: newSong.language, created_by: userId, updated_by: userId })
+        .select('id')
+        .single()
+      if (lyrErr) {
+        throw new Error(getSupabaseErrorMessage(lyrErr, 'Song saved, but could not save lyrics metadata.'))
+      }
+      if (lyr?.id && blocks.length > 0) {
+        const { error: secErr } = await supabase.from('lyric_sections').insert(
+          blocks.map((b, idx) => ({
+            lyrics_id: lyr.id,
+            song_id: newSong.id,
+            section_type: b.label.toLowerCase().includes('chorus') ? 'chorus' : 'verse',
+            section_label: b.label,
+            sort_order: idx + 1,
+            content: b.lines.join('\n'),
+          }))
+        )
+        if (secErr) {
+          throw new Error(getSupabaseErrorMessage(secErr, 'Song saved, but could not save lyric sections.'))
+        }
+      }
+    }
+
+    if (inserted && hasChords && payload.chordProText) {
+      const { error: chErr } = await supabase.from('chords').insert({
+        song_id: newSong.id,
+        musical_key: newSong.original_key,
+        chord_pro_text: payload.chordProText,
+        created_by: userId,
+      })
+      if (chErr) {
+        throw new Error(getSupabaseErrorMessage(chErr, 'Song saved, but could not save chord sheet.'))
+      }
+    }
+  }
+
   const localKey = userScopedKey(userId, 'local_songs')!
   const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
   await setBibleLocalKV(localKey, [newSong, ...existingLocal])
@@ -207,67 +279,6 @@ export async function createSongUnified(
     const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(chKey)) ?? {}
     localChordsMap[id] = { key: newSong.original_key, chordPro: payload.chordProText }
     await setBibleLocalKV(chKey, localChordsMap)
-  }
-
-  if (supabase) {
-    try {
-      const { data: inserted } = await supabase
-        .from('songs')
-        .insert({
-          id: newSong.id,
-          title: newSong.title,
-          slug: newSong.slug,
-          artist_name: newSong.artist_name,
-          worship_band: newSong.worship_band,
-          original_key: newSong.original_key,
-          tempo_bpm: newSong.tempo_bpm,
-          time_signature: newSong.time_signature,
-          language: newSong.language,
-          category_name: newSong.category_name,
-          bible_references: newSong.bible_references,
-          description: newSong.description,
-          youtube_url: newSong.youtube_url,
-          youtube_videos: newSong.youtube_videos,
-          has_lyrics: hasLyrics,
-          has_chords: hasChords,
-          is_public: true,
-          created_by: userId,
-        })
-        .select()
-        .single()
-
-      if (inserted && hasLyrics && payload.lyricsText) {
-        const blocks = parseLyricsToBlocks(payload.lyricsText)
-        const { data: lyr } = await supabase
-          .from('lyrics')
-          .insert({ song_id: newSong.id, language: newSong.language, created_by: userId, updated_by: userId })
-          .select('id')
-          .single()
-        if (lyr?.id && blocks.length > 0) {
-          await supabase.from('lyric_sections').insert(
-            blocks.map((b, idx) => ({
-              lyrics_id: lyr.id,
-              song_id: newSong.id,
-              section_type: b.label.toLowerCase().includes('chorus') ? 'chorus' : 'verse',
-              section_label: b.label,
-              sort_order: idx + 1,
-              content: b.lines.join('\n'),
-            }))
-          )
-        }
-      }
-
-      if (inserted && hasChords && payload.chordProText) {
-        await supabase.from('chords').insert({
-          song_id: newSong.id,
-          musical_key: newSong.original_key,
-          chord_pro_text: payload.chordProText,
-          created_by: userId,
-        })
-      }
-    } catch {
-      // User-scoped local copy preserved
-    }
   }
 
   return newSong
@@ -316,6 +327,16 @@ export async function updateSongDetailsUnified(
   userId?: string | null
 ): Promise<Song> {
   if (!userId) throw new Error('Authentication required to edit songs.')
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine
+  const isUuid = /^[0-9a-f-]{36}$/i.test(song.id)
+
+  if (supabase && isOnline && isUuid) {
+    const { error: updErr } = await supabase.from('songs').update(patch).eq('id', song.id)
+    if (updErr) {
+      throw new Error(getSupabaseErrorMessage(updErr, 'You do not have permission to update this song.'))
+    }
+  }
+
   const updated: Song = { ...song, ...patch, updated_at: new Date().toISOString() }
   const localKey = userScopedKey(userId, 'local_songs')!
   const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
@@ -323,14 +344,6 @@ export async function updateSongDetailsUnified(
   if (idx >= 0) existingLocal[idx] = updated
   else existingLocal.unshift(updated)
   await setBibleLocalKV(localKey, existingLocal)
-
-  if (supabase) {
-    try {
-      await supabase.from('songs').update(patch).eq('id', song.id)
-    } catch {
-      // Local preserved
-    }
-  }
   return updated
 }
 
@@ -431,4 +444,88 @@ export async function createLocalOrCloudCollection(
     }
   }
   return col
+}
+
+export const ALLOWED_COVER_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+export const MAX_COVER_BYTES = 5 * 1024 * 1024
+
+export function validateSongCoverFile(file: { type: string; size: number }): string | null {
+  if (!ALLOWED_COVER_MIME_TYPES.has(file.type)) {
+    return 'Cover artwork must be a PNG, JPG, WEBP, or GIF image.'
+  }
+  if (file.size <= 0 || file.size > MAX_COVER_BYTES) {
+    return 'Cover artwork must be smaller than 5 MB.'
+  }
+  return null
+}
+
+export async function uploadSongCoverImage(
+  song: Song,
+  file: File,
+  userId: string,
+  attribution = ''
+): Promise<Song> {
+  const invalidReason = validateSongCoverFile(file)
+  if (invalidReason) throw new Error(invalidReason)
+  if (!supabase) throw new Error('Supabase Storage is not configured.')
+
+  const optimized = await optimizeImageForUpload(file, 1280, 0.85)
+  const isPng = optimized.blob.type === 'image/png'
+  const ext = isPng ? 'png' : 'webp'
+  const storagePath = `${userId}/${song.id}/cover-${Date.now()}.${ext}`
+
+  const { error: uploadErr } = await supabase.storage
+    .from('song-covers')
+    .upload(storagePath, optimized.blob, {
+      upsert: true,
+      contentType: optimized.blob.type || 'image/webp',
+    })
+  if (uploadErr) {
+    throw new Error(getSupabaseErrorMessage(uploadErr, 'Failed to upload cover artwork.'))
+  }
+  void supabase.rpc('record_storage_audit_event', {
+    p_bucket_id: 'song-covers',
+    p_object_path: storagePath,
+    p_operation: 'upload',
+  }).then(() => {}, () => {})
+
+  const { data: pub } = supabase.storage.from('song-covers').getPublicUrl(storagePath)
+  const cleanUrl = pub.publicUrl
+  return await updateSongDetailsUnified(
+    song,
+    {
+      cover_url: cleanUrl,
+      cover_attribution: attribution.trim(),
+    },
+    userId
+  )
+}
+
+export async function removeSongCoverImage(song: Song, userId: string): Promise<Song> {
+  if (supabase && song.cover_url.includes('/song-covers/')) {
+    const marker = '/song-covers/'
+    const idx = song.cover_url.indexOf(marker)
+    if (idx !== -1) {
+      const objectPath = decodeURIComponent(song.cover_url.slice(idx + marker.length).split('?')[0])
+      await supabase.storage.from('song-covers').remove([objectPath]).catch(() => {})
+      void supabase.rpc('record_storage_audit_event', {
+        p_bucket_id: 'song-covers',
+        p_object_path: objectPath,
+        p_operation: 'delete',
+      }).then(() => {}, () => {})
+    }
+  }
+  return await updateSongDetailsUnified(
+    song,
+    {
+      cover_url: '',
+      cover_attribution: '',
+    },
+    userId
+  )
 }

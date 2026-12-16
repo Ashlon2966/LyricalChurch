@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isInstalledPwa, isTauriRuntime } from '../lib/runtime'
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
@@ -6,16 +7,12 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export function usePwaInstall() {
+  const inDesktopApp = isTauriRuntime()
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null)
-  const [isInstalled, setIsInstalled] = useState(() => {
-    if (typeof window === 'undefined') return false
-    return (
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as { standalone?: boolean }).standalone === true
-    )
-  })
+  const [isInstalled, setIsInstalled] = useState(() => isInstalledPwa())
 
   useEffect(() => {
+    if (inDesktopApp) return
     const onBeforeInstallPrompt = (e: Event) => {
       e.preventDefault()
       setDeferredPrompt(e as BeforeInstallPromptEvent)
@@ -30,14 +27,16 @@ export function usePwaInstall() {
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt)
       window.removeEventListener('appinstalled', onAppInstalled)
     }
-  }, [])
+  }, [inDesktopApp])
 
   const isIos =
+    !inDesktopApp &&
     typeof navigator !== 'undefined' &&
     /iphone|ipad|ipod/i.test(navigator.userAgent) &&
     !(window as unknown as { MSStream?: unknown }).MSStream
 
   const promptInstall = async (): Promise<'accepted' | 'dismissed' | 'ios' | 'unavailable'> => {
+    if (inDesktopApp) return 'unavailable'
     if (deferredPrompt) {
       await deferredPrompt.prompt()
       const choice = await deferredPrompt.userChoice
@@ -49,7 +48,7 @@ export function usePwaInstall() {
   }
 
   return {
-    canInstall: Boolean(deferredPrompt) || (isIos && !isInstalled),
+    canInstall: !inDesktopApp && (Boolean(deferredPrompt) || (isIos && !isInstalled)),
     isInstalled,
     isIos,
     promptInstall,

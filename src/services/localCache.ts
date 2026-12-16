@@ -1,5 +1,39 @@
 import { openDB, type IDBPDatabase } from 'idb'
 
+export interface SyncConflictInfo {
+  reason: 'remote_newer' | 'remote_deleted'
+  remoteUpdatedAt: string | null
+  remoteSnapshot: Record<string, unknown> | null
+}
+
+export type SyncEntityType =
+  | 'presentation'
+  | 'bible_note'
+  | 'bible_highlight'
+  | 'bible_bookmark'
+  | 'journal_entry'
+  | 'service_plan'
+
+export type SyncOperationStatus = 'pending' | 'syncing' | 'failed' | 'conflict' | 'synced'
+
+export interface SyncOperationRecord {
+  operationId: string
+  userId: string
+  operationType: 'upsert' | 'delete'
+  entityType: SyncEntityType
+  recordId: string
+  payload: Record<string, unknown>
+  baseUpdatedAt: string | null
+  localUpdatedAt: string
+  createdAt: string
+  lastAttemptedAt: string | null
+  nextRetryAt: string | null
+  retryCount: number
+  status: SyncOperationStatus
+  errorMessage: string | null
+  conflictInfo?: SyncConflictInfo
+}
+
 interface LyricalChurchDB {
   bibleTranslations: {
     key: string
@@ -22,6 +56,11 @@ interface LyricalChurchDB {
     key: string
     value: unknown
   }
+  syncQueue: {
+    key: string
+    value: SyncOperationRecord
+    indexes: { byUserId: string }
+  }
 }
 
 let dbPromise: Promise<IDBPDatabase<LyricalChurchDB>> | null = null
@@ -29,7 +68,7 @@ let dbPromise: Promise<IDBPDatabase<LyricalChurchDB>> | null = null
 function getDb() {
   if (typeof indexedDB === 'undefined') return null
   if (!dbPromise) {
-    dbPromise = openDB<LyricalChurchDB>('lyricalchurch-cache', 2, {
+    dbPromise = openDB<LyricalChurchDB>('lyricalchurch-cache', 3, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('bibleTranslations')) {
           db.createObjectStore('bibleTranslations', { keyPath: 'code' })
@@ -39,6 +78,10 @@ function getDb() {
         }
         if (!db.objectStoreNames.contains('bibleLocalState')) {
           db.createObjectStore('bibleLocalState')
+        }
+        if (!db.objectStoreNames.contains('syncQueue')) {
+          const store = db.createObjectStore('syncQueue', { keyPath: 'operationId' })
+          store.createIndex('byUserId', 'userId')
         }
       },
     })
@@ -203,6 +246,46 @@ export async function clearUserLocalCache(userId?: string | null): Promise<void>
       if (ks.includes(`:${userId}`) || ks.startsWith(`lyricalchurch:${userId}:`)) {
         await conn.delete('bibleLocalState', k)
       }
+    }
+
+    const queueItems = await conn.getAllFromIndex('syncQueue', 'byUserId', userId)
+    for (const op of queueItems) {
+      await conn.delete('syncQueue', op.operationId)
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export async function getSyncQueueForUser(userId: string): Promise<SyncOperationRecord[]> {
+  const db = getDb()
+  if (!db || !userId) return []
+  try {
+    const items = await (await db).getAllFromIndex('syncQueue', 'byUserId', userId)
+    return items.filter((item) => item.userId === userId)
+  } catch {
+    return []
+  }
+}
+
+export async function putSyncQueueItem(item: SyncOperationRecord): Promise<void> {
+  const db = getDb()
+  if (!db || !item.userId || !item.operationId) return
+  try {
+    await (await db).put('syncQueue', item)
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export async function deleteSyncQueueItem(operationId: string, userId: string): Promise<void> {
+  const db = getDb()
+  if (!db || !userId || !operationId) return
+  try {
+    const conn = await db
+    const existing = await conn.get('syncQueue', operationId)
+    if (existing && existing.userId === userId) {
+      await conn.delete('syncQueue', operationId)
     }
   } catch {
     // Ignore cleanup errors

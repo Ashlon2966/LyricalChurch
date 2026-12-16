@@ -119,58 +119,61 @@ export function LyricsEditor({
         updated_at: now,
       }))
 
-      await saveLocalSongSections(songId, savedRows, userId)
+      const isUuid = /^[0-9a-f-]{36}$/i.test(songId)
+      if (supabase && navigator.onLine && isUuid && userId && userId !== 'local') {
+        const { data: existingLyrics, error: fetchErr } = await supabase
+          .from('lyrics')
+          .select('id')
+          .eq('song_id', songId)
+          .limit(1)
+          .maybeSingle()
+        if (fetchErr) throw fetchErr
 
-      if (supabase && userId && userId !== 'local') {
-        try {
-          const { data: existingLyrics } = await supabase
+        let lyricsId = existingLyrics?.id as string | undefined
+        if (!lyricsId) {
+          const { data: createdLyrics, error: createErr } = await supabase
             .from('lyrics')
+            .insert({
+              song_id: songId,
+              language,
+              version_name: 'Standard',
+              created_by: userId,
+              updated_by: userId,
+            })
             .select('id')
-            .eq('song_id', songId)
-            .limit(1)
-            .maybeSingle()
+            .single()
+          if (createErr) throw createErr
+          lyricsId = createdLyrics?.id as string | undefined
+        } else {
+          const { error: updErr } = await supabase.from('lyrics').update({ updated_by: userId }).eq('id', lyricsId)
+          if (updErr) throw updErr
+        }
 
-          let lyricsId = existingLyrics?.id as string | undefined
-          if (!lyricsId) {
-            const { data: createdLyrics } = await supabase
-              .from('lyrics')
-              .insert({
-                song_id: songId,
-                language,
-                version_name: 'Standard',
-                created_by: userId,
-                updated_by: userId,
-              })
-              .select('id')
-              .single()
-            lyricsId = createdLyrics?.id as string | undefined
-          } else {
-            await supabase.from('lyrics').update({ updated_by: userId }).eq('id', lyricsId)
+        if (lyricsId) {
+          const { error: delErr } = await supabase.from('lyric_sections').delete().eq('lyrics_id', lyricsId)
+          if (delErr) throw delErr
+          if (nonEmpty.length > 0) {
+            const rows = nonEmpty.map((s, idx) => ({
+              lyrics_id: lyricsId!,
+              song_id: songId,
+              section_type: s.section_type,
+              section_label: s.section_label.trim() || `Section ${idx + 1}`,
+              sort_order: idx + 1,
+              content: s.content,
+            }))
+            const { data: insRows, error: insErr } = await supabase.from('lyric_sections').insert(rows).select()
+            if (insErr) throw insErr
+            if (insRows && insRows.length > 0) savedRows = insRows as LyricSection[]
           }
-
-          if (lyricsId) {
-            await supabase.from('lyric_sections').delete().eq('lyrics_id', lyricsId)
-            if (nonEmpty.length > 0) {
-              const rows = nonEmpty.map((s, idx) => ({
-                lyrics_id: lyricsId!,
-                song_id: songId,
-                section_type: s.section_type,
-                section_label: s.section_label.trim() || `Section ${idx + 1}`,
-                sort_order: idx + 1,
-                content: s.content,
-              }))
-              const { data: insRows } = await supabase.from('lyric_sections').insert(rows).select()
-              if (insRows && insRows.length > 0) savedRows = insRows as LyricSection[]
-            }
-            await supabase
-              .from('songs')
-              .update({ has_lyrics: savedRows.some((r) => r.content.trim().length > 0) })
-              .eq('id', songId)
-          }
-        } catch {
-          // Local sections already saved
+          const { error: songUpdErr } = await supabase
+            .from('songs')
+            .update({ has_lyrics: savedRows.some((r) => r.content.trim().length > 0) })
+            .eq('id', songId)
+          if (songUpdErr) throw songUpdErr
         }
       }
+
+      await saveLocalSongSections(songId, savedRows, userId)
 
       setSavedNotice('Lyrics sections saved.')
       onSaved(savedRows)

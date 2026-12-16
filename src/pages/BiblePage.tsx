@@ -37,7 +37,8 @@ import {
   type BibleSearchHit,
 } from '../lib/bible'
 import { supabase } from '../lib/supabase'
-import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache'
+import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
+import { appSyncCoordinator } from '../services/syncEngine'
 import { persistDeck } from '../services/studioStore'
 import {
   createDefaultBackground,
@@ -145,23 +146,105 @@ export function BiblePage() {
     loadBibleTranslation(other).then((d) => setParallelData(d))
   }, [parallelMode, translation])
 
-  // Load personal state from IndexedDB (strictly scoped to authenticated user)
+  // Load personal state from IndexedDB & merge remote cloud state (preserving any unsynced offline changes)
   useEffect(() => {
     if (!user?.id) return
     const scope = user.id
+    let active = true
     Promise.all([
       getBibleLocalKV<string[]>(`bookmarks:${scope}`),
       getBibleLocalKV<Record<string, string>>(`highlights:${scope}`),
       getBibleLocalKV<BibleNoteItem[]>(`notes:${scope}`),
       getBibleLocalKV<string[]>(`plans:${scope}`),
       getBibleLocalKV<ReadingHistoryItem[]>(`history:${scope}`),
-    ]).then(([bm, hl, nt, pl, hist]) => {
-      if (bm) setBookmarks(bm)
-      if (hl) setHighlights(hl)
-      if (nt) setNotes(nt)
+      getSyncQueueForUser(scope),
+    ]).then(async ([bm, hl, nt, pl, hist, pendingOps]) => {
+      if (!active) return
+      let mergedBm = bm ?? []
+      let mergedHl = hl ?? {}
+      let mergedNt = nt ?? []
       if (pl) setCompletedChapters(pl)
       if (hist) setHistory(hist)
+
+      if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
+        try {
+          const [bmRes, hlRes, ntRes] = await Promise.all([
+            supabase.from('bible_bookmarks').select('book_id, chapter, verse').eq('user_id', scope),
+            supabase.from('bible_highlights').select('book_id, chapter, verse, color').eq('user_id', scope),
+            supabase
+              .from('bible_notes')
+              .select('id, translation_code, book_id, chapter, verse_start, note_text, created_at')
+              .eq('user_id', scope)
+              .order('created_at', { ascending: false }),
+          ])
+
+          if (bmRes.data) {
+            const bmSet = new Set(bmRes.data.map((r) => `${r.book_id}:${r.chapter}:${r.verse}`))
+            for (const op of pendingOps) {
+              if (op.entityType === 'bible_bookmark') {
+                if (op.operationType === 'delete') bmSet.delete(op.recordId)
+                else bmSet.add(op.recordId)
+              }
+            }
+            mergedBm = Array.from(bmSet)
+            await setBibleLocalKV(`bookmarks:${scope}`, mergedBm)
+          }
+
+          if (hlRes.data) {
+            const hlMap: Record<string, string> = {}
+            for (const r of hlRes.data) {
+              hlMap[`${r.book_id}:${r.chapter}:${r.verse}`] = r.color as string
+            }
+            for (const op of pendingOps) {
+              if (op.entityType === 'bible_highlight') {
+                if (op.operationType === 'delete') delete hlMap[op.recordId]
+                else if (typeof op.payload.color === 'string') hlMap[op.recordId] = op.payload.color
+              }
+            }
+            mergedHl = hlMap
+            await setBibleLocalKV(`highlights:${scope}`, mergedHl)
+          }
+
+          if (ntRes.data) {
+            const remoteNotes: BibleNoteItem[] = ntRes.data.map((r) => {
+              const meta = BIBLE_BOOKS.find((b) => b.id === Number(r.book_id))
+              return {
+                id: r.id as string,
+                refKey: `${r.book_id}:${r.chapter}:${r.verse_start}`,
+                label: `${meta?.name || 'Book'} ${r.chapter}:${r.verse_start} (${r.translation_code || 'KJV'})`,
+                text: r.note_text as string,
+                createdAt: r.created_at as string,
+              }
+            })
+            const pendingNoteMap = new Map<string, BibleNoteItem>()
+            for (const item of mergedNt) pendingNoteMap.set(item.id, item)
+            const mergedById = new Map<string, BibleNoteItem>()
+            for (const r of remoteNotes) mergedById.set(r.id, r)
+            for (const op of pendingOps) {
+              if (op.entityType === 'bible_note') {
+                if (op.operationType === 'delete') mergedById.delete(op.recordId)
+                else {
+                  const localItem = pendingNoteMap.get(op.recordId)
+                  if (localItem) mergedById.set(op.recordId, localItem)
+                }
+              }
+            }
+            mergedNt = Array.from(mergedById.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            await setBibleLocalKV(`notes:${scope}`, mergedNt)
+          }
+        } catch {
+          // Keep offline IndexedDB cache on transient remote read errors
+        }
+      }
+
+      if (!active) return
+      setBookmarks(mergedBm)
+      setHighlights(mergedHl)
+      setNotes(mergedNt)
     })
+    return () => {
+      active = false
+    }
   }, [user])
 
   const currentBookMeta = useMemo(
@@ -252,26 +335,19 @@ export function BiblePage() {
     setBookmarks(next)
     await setBibleLocalKV(`bookmarks:${scope}`, next)
 
-    if (supabase && user) {
-      if (exists) {
-        await supabase
-          .from('bible_bookmarks')
-          .delete()
-          .eq('user_id', user.id)
-          .eq('book_id', bookId)
-          .eq('chapter', chapter)
-          .eq('verse', v)
-      } else {
-        await supabase.from('bible_bookmarks').upsert({
-          user_id: user.id,
-          translation_code: translation,
-          book_id: bookId,
-          chapter,
-          verse: v,
-          label: `${currentBookMeta.name} ${chapter}:${v}`,
-        })
-      }
-    }
+    await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'bible_bookmark',
+      recordId: key,
+      operationType: exists ? 'delete' : 'upsert',
+      payload: {
+        translationCode: translation,
+        bookId,
+        chapter,
+        verse: v,
+        label: `${currentBookMeta.name} ${chapter}:${v}`,
+      },
+    })
   }
 
   const applyHighlight = async (v: number, hex: string | null) => {
@@ -284,26 +360,19 @@ export function BiblePage() {
     setHighlights(next)
     await setBibleLocalKV(`highlights:${scope}`, next)
 
-    if (supabase && user) {
-      if (!hex) {
-        await supabase
-          .from('bible_highlights')
-          .delete()
-          .eq('user_id', user.id)
-          .eq('book_id', bookId)
-          .eq('chapter', chapter)
-          .eq('verse', v)
-      } else {
-        await supabase.from('bible_highlights').upsert({
-          user_id: user.id,
-          translation_code: translation,
-          book_id: bookId,
-          chapter,
-          verse: v,
-          color: hex,
-        })
-      }
-    }
+    await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'bible_highlight',
+      recordId: key,
+      operationType: !hex ? 'delete' : 'upsert',
+      payload: {
+        translationCode: translation,
+        bookId,
+        chapter,
+        verse: v,
+        color: hex || '',
+      },
+    })
   }
 
   const handleSaveNote = async (e: FormEvent) => {
@@ -322,17 +391,21 @@ export function BiblePage() {
     setNoteInput('')
     await setBibleLocalKV(`notes:${scope}`, next)
 
-    if (supabase && user) {
-      await supabase.from('bible_notes').insert({
-        user_id: user.id,
-        translation_code: translation,
-        book_id: bookId,
+    await appSyncCoordinator.enqueueOperation({
+      userId: user.id,
+      entityType: 'bible_note',
+      recordId: item.id,
+      operationType: 'upsert',
+      payload: {
+        translationCode: translation,
+        bookId,
         chapter,
-        verse_start: noteVerseTarget,
-        note_text: item.text,
-        is_private: true,
-      })
-    }
+        verseStart: noteVerseTarget,
+        noteText: item.text,
+        isPrivate: true,
+      },
+      baseUpdatedAt: null,
+    })
   }
 
   const toggleChapterComplete = async (bId: number, chap: number) => {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lyricalchurch-shell-v1'
+const CACHE_NAME = 'lyricalchurch-shell-v2'
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon.svg']
 
 self.addEventListener('install', (event) => {
@@ -26,8 +26,9 @@ self.addEventListener('fetch', (event) => {
   // Never intercept Supabase API, auth, realtime, or external origins
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api')) return
 
-  // Network-first for HTML navigation; stale-while-revalidate for static assets
+  // Network-first for HTML navigation (skip caching auth callbacks); stale-while-revalidate for static assets
   if (request.mode === 'navigate') {
+    if (url.pathname.startsWith('/auth')) return
     event.respondWith(
       fetch(request)
         .then((response) => {

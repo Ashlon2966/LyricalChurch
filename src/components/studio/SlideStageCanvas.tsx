@@ -23,6 +23,7 @@ export function SlideStageCanvas({
   timelinePlayTick = 0,
   timelinePaused = false,
   maxWidth = 960,
+  scale: explicitScale,
 }: {
   deck: PresentationDeck
   slide: StudioSlide
@@ -35,6 +36,7 @@ export function SlideStageCanvas({
   timelinePlayTick?: number
   timelinePaused?: boolean
   maxWidth?: number
+  scale?: number
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const [snapLines, setSnapLines] = useState<{ v?: number; h?: number }>({})
@@ -50,7 +52,10 @@ export function SlideStageCanvas({
     origRot: number
   } | null>(null)
 
-  const scale = Math.min(1, maxWidth / Math.max(1, deck.width))
+  const scale =
+    typeof explicitScale === 'number' && Number.isFinite(explicitScale)
+      ? Math.max(0.1, explicitScale)
+      : Math.min(1, maxWidth / Math.max(1, deck.width))
   const displayW = Math.round(deck.width * scale)
   const displayH = Math.round(deck.height * scale)
 

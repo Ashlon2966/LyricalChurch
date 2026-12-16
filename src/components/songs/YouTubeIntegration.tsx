@@ -55,18 +55,16 @@ export function YouTubeIntegration({
         await setBibleLocalKV(ytKey, localYts)
       }
 
-      if (supabase) {
-        try {
-          await supabase
-            .from('songs')
-            .update({
-              youtube_url: nextPrimary,
-              youtube_videos: nextVideos,
-            })
-            .eq('id', songId)
-        } catch {
-          // Local saved
-        }
+      const isUuid = /^[0-9a-f-]{36}$/i.test(songId)
+      if (supabase && navigator.onLine && isUuid) {
+        const { error: updErr } = await supabase
+          .from('songs')
+          .update({
+            youtube_url: nextPrimary,
+            youtube_videos: nextVideos,
+          })
+          .eq('id', songId)
+        if (updErr) throw updErr
       }
       onUpdated(nextPrimary, nextVideos)
     } catch (err) {

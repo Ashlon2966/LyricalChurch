@@ -17,9 +17,10 @@ import {
 import { SongCard } from '../components/songs/SongCard'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { listSongsUnified, listTemplatesUnified } from '../services/songStore'
 import { DEFAULT_MINISTRIES, WORSHIP_OCCASIONS } from '../lib/utils'
-import type { Song, Template } from '../types/database'
+import type { PublicCreatorProfile, Song, Template } from '../types/database'
 
 const MUSICAL_KEYS = ['All', 'C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
 
@@ -30,6 +31,7 @@ export function LandingHomePage() {
   const [heroSearch, setHeroSearch] = useState('')
   const [songs, setSongs] = useState<Song[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
+  const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -48,6 +50,13 @@ export function LandingHomePage() {
       const [sList, tList] = await Promise.all([listSongsUnified(), listTemplatesUnified()])
       setSongs(sList)
       setTemplates(tList)
+      const ids = [
+        ...sList.map((s) => s.created_by),
+        ...tList.map((t) => t.creator_id),
+      ].filter((id): id is string => Boolean(id))
+      if (ids.length > 0) {
+        void fetchPublicCreatorsMap(ids).then(setCreatorsMap)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load worship catalogue.')
     } finally {
@@ -383,7 +392,12 @@ export function LandingHomePage() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {filteredSongs.map((song, idx) => (
-              <SongCard key={song.id} song={song} index={idx} />
+              <SongCard
+                key={song.id}
+                song={song}
+                index={idx}
+                creator={song.created_by ? creatorsMap[song.created_by] : undefined}
+              />
             ))}
           </div>
         )}
