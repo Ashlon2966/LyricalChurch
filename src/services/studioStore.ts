@@ -1,31 +1,41 @@
-import { supabase } from '../lib/supabase'
-import type { PresentationDeck } from '../types/studio'
-import { listStudioDrafts, loadStudioDraft, saveStudioDraft } from './localCache'
+import { supabase } from '../lib/supabase.ts'
+import type { PresentationDeck } from '../types/studio.ts'
+import { listStudioDrafts, loadStudioDraft, saveStudioDraft } from './localCache.ts'
 
-const ACTIVE_DECK_KEY = 'lyricalchurch-active-deck-id'
+function activeDeckKey(userId: string) {
+  return `lyricalchurch-active-deck-id:${userId}`
+}
 
-export function setActiveDeckId(id: string) {
+export function setActiveDeckId(id: string, userId?: string | null) {
+  if (!userId) return
   try {
-    window.localStorage.setItem(ACTIVE_DECK_KEY, id)
+    window.localStorage.setItem(activeDeckKey(userId), id)
   } catch {
     // ignore
   }
 }
 
-export function getActiveDeckId(): string | null {
+export function getActiveDeckId(userId?: string | null): string | null {
+  if (!userId) return null
   try {
-    return window.localStorage.getItem(ACTIVE_DECK_KEY)
+    return window.localStorage.getItem(activeDeckKey(userId))
   } catch {
     return null
   }
 }
 
-export async function persistDeck(deck: PresentationDeck, userId?: string | null): Promise<{ syncedToCloud: boolean }> {
+export async function persistDeck(
+  deck: PresentationDeck,
+  userId?: string | null
+): Promise<{ syncedToCloud: boolean }> {
+  if (!userId) {
+    return { syncedToCloud: false }
+  }
   const updated: PresentationDeck = { ...deck, updatedAt: new Date().toISOString() }
-  await saveStudioDraft(updated.id, updated)
-  setActiveDeckId(updated.id)
+  await saveStudioDraft(updated.id, updated, userId)
+  setActiveDeckId(updated.id, userId)
 
-  if (!supabase || !userId) {
+  if (!supabase) {
     return { syncedToCloud: false }
   }
 
@@ -53,12 +63,16 @@ export async function persistDeck(deck: PresentationDeck, userId?: string | null
   }
 }
 
-export async function fetchDeckById(id: string): Promise<PresentationDeck | null> {
-  const local = await loadStudioDraft<PresentationDeck>(id)
-  if (local) return local
+export async function fetchDeckById(id: string, userId?: string | null): Promise<PresentationDeck | null> {
+  // Never read private local IndexedDB drafts unless authenticated as that user
+  if (userId) {
+    const local = await loadStudioDraft<PresentationDeck>(id, userId)
+    if (local) return local
+  }
 
   if (!supabase) return null
   try {
+    // Enforced by Supabase RLS: unauthenticated requests only return is_public = TRUE presentations
     const { data } = await supabase.from('presentations').select('*').eq('id', id).maybeSingle()
     if (!data) return null
     const snapshot = (data.theme_config as { slidesSnapshot?: PresentationDeck['slides'] } | null)?.slidesSnapshot
@@ -76,19 +90,20 @@ export async function fetchDeckById(id: string): Promise<PresentationDeck | null
       slides: snapshot ?? [],
       updatedAt: (data.updated_at as string) || new Date().toISOString(),
     }
-    await saveStudioDraft(deck.id, deck)
+    if (userId) {
+      await saveStudioDraft(deck.id, deck, userId)
+    }
     return deck
   } catch {
     return null
   }
 }
 
-export async function listAllDecks(): Promise<PresentationDeck[]> {
-  const drafts = await listStudioDrafts()
-  const localDecks = drafts
+export async function listAllDecks(userId?: string | null): Promise<PresentationDeck[]> {
+  if (!userId) return []
+  const drafts = await listStudioDrafts(userId)
+  return drafts
     .map((d) => d.payload as PresentationDeck)
     .filter((d) => Boolean(d?.id && Array.isArray(d?.slides)))
     .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-
-  return localDecks
 }

@@ -13,7 +13,8 @@ import {
   X,
 } from 'lucide-react'
 import { SlideStageCanvas } from '../components/studio/SlideStageCanvas'
-import { LoadingState } from '../components/ui/StateViews'
+import { EmptyState, LoadingState } from '../components/ui/StateViews'
+import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
 import { fetchDeckById } from '../services/studioStore'
 import type { PresentationDeck } from '../types/studio'
@@ -26,10 +27,12 @@ function formatTimer(seconds: number) {
 
 export function LivePresenterPage() {
   const { id } = useParams<{ id: string }>()
+  const { user, loading: authLoading } = useAuth()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
 
   const [deck, setDeck] = useState<PresentationDeck | null>(null)
+  const [deckResolved, setDeckResolved] = useState(false)
   const [slideIdx, setSlideIdx] = useState(() => Number(searchParams.get('slide') || 0))
   const [blackout, setBlackout] = useState(false)
   const [autoPlay, setAutoPlay] = useState(false)
@@ -41,11 +44,22 @@ export function LivePresenterPage() {
   const touchStartX = useRef<number | null>(null)
 
   useEffect(() => {
-    if (!id) return
-    fetchDeckById(id).then((d) => {
-      if (d) setDeck(d)
-    })
-  }, [id])
+    if (!id || authLoading) return
+    let active = true
+    setDeckResolved(false)
+    fetchDeckById(id, user?.id)
+      .then((d) => {
+        if (!active) return
+        setDeck(d)
+        setDeckResolved(true)
+      })
+      .catch(() => {
+        if (active) setDeckResolved(true)
+      })
+    return () => {
+      active = false
+    }
+  }, [id, user?.id, authLoading])
 
   useEffect(() => {
     const onResize = () => setStageWidth(Math.min(window.innerWidth - 24, 1440))
@@ -133,7 +147,41 @@ export function LivePresenterPage() {
     return () => clearInterval(t)
   }, [countdownRunning, countdownSec])
 
-  if (!deck) return <LoadingState label="Preparing live presentation..." />
+  if (authLoading || !deckResolved) return <LoadingState label="Preparing live presentation..." />
+  if (!deck) {
+    return (
+      <div className="min-h-screen bg-[#101014] flex items-center justify-center p-6">
+        <EmptyState
+          title="Presentation unavailable or private"
+          description={
+            user
+              ? 'This presentation could not be found or you do not have permission to view it.'
+              : 'Sign in with an authorised account or use a public presentation link.'
+          }
+          action={
+            <div className="flex items-center gap-2">
+              {!user ? (
+                <button
+                  type="button"
+                  onClick={() => navigate(`/auth?redirect=${encodeURIComponent(`/present/${id || ''}`)}`)}
+                  className="rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
+                >
+                  Sign In
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="rounded-xl border border-white/20 text-white px-4 py-2 text-xs font-semibold"
+              >
+                Home
+              </button>
+            </div>
+          }
+        />
+      </div>
+    )
+  }
   const slide = deck.slides[slideIdx] ?? deck.slides[0]
 
   return (
@@ -247,7 +295,10 @@ export function LivePresenterPage() {
 
 export function StageDisplayPage() {
   const { id } = useParams<{ id: string }>()
+  const { user, loading: authLoading } = useAuth()
+  const navigate = useNavigate()
   const [deck, setDeck] = useState<PresentationDeck | null>(null)
+  const [deckResolved, setDeckResolved] = useState(false)
   const [slideIdx, setSlideIdx] = useState(0)
   const [blackout, setBlackout] = useState(false)
   const [countdownSec, setCountdownSec] = useState(0)
@@ -259,8 +310,14 @@ export function StageDisplayPage() {
   }, [])
 
   useEffect(() => {
-    if (!id) return
-    fetchDeckById(id).then((d) => d && setDeck(d))
+    if (!id || authLoading) return
+    setDeckResolved(false)
+    fetchDeckById(id, user?.id)
+      .then((d) => {
+        setDeck(d)
+        setDeckResolved(true)
+      })
+      .catch(() => setDeckResolved(true))
     const bc = new BroadcastChannel(`lc-live:${id}`)
     bc.onmessage = (e) => {
       if (e.data?.type === 'state' || e.data?.type === 'cmd') {
@@ -270,7 +327,7 @@ export function StageDisplayPage() {
       }
     }
     return () => bc.close()
-  }, [id])
+  }, [id, user?.id, authLoading])
 
   const sendCmd = (patch: Record<string, unknown>) => {
     if (!id) return
@@ -281,7 +338,32 @@ export function StageDisplayPage() {
     if (typeof patch.blackout === 'boolean') setBlackout(patch.blackout)
   }
 
-  if (!deck) return <LoadingState label="Loading Stage Display..." />
+  if (authLoading || !deckResolved) return <LoadingState label="Loading Stage Display..." />
+  if (!deck) {
+    return (
+      <div className="min-h-screen bg-[#0B0B0F] flex items-center justify-center p-6">
+        <EmptyState
+          title="Stage Display unavailable"
+          description={
+            user
+              ? 'This presentation could not be found or you lack access.'
+              : 'Sign in with an authorised account or use a public stage link.'
+          }
+          action={
+            <button
+              type="button"
+              onClick={() =>
+                navigate(user ? '/' : `/auth?redirect=${encodeURIComponent(`/stage/${id || ''}`)}`)
+              }
+              className="rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
+            >
+              {user ? 'Return Home' : 'Sign In'}
+            </button>
+          }
+        />
+      </div>
+    )
+  }
   const current = deck.slides[slideIdx] ?? deck.slides[0]
   const upcoming = deck.slides[slideIdx + 1]
 
@@ -365,6 +447,7 @@ export function StageDisplayPage() {
 
 export function RemoteControlPage() {
   const { code } = useParams<{ code: string }>()
+  const { user } = useAuth()
   const [searchParams] = useSearchParams()
   const deckId = searchParams.get('deck')
 
@@ -373,8 +456,8 @@ export function RemoteControlPage() {
   const [blackout, setBlackout] = useState(false)
 
   useEffect(() => {
-    if (deckId) fetchDeckById(deckId).then((d) => d && setDeck(d))
-  }, [deckId])
+    if (deckId) fetchDeckById(deckId, user?.id).then((d) => d && setDeck(d))
+  }, [deckId, user?.id])
 
   const sendRemoteCmd = async (patch: Record<string, unknown>) => {
     if (typeof patch.slideIdx === 'number') setSlideIdx(patch.slideIdx)

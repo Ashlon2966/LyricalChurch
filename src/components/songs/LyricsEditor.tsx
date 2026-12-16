@@ -119,7 +119,7 @@ export function LyricsEditor({
         updated_at: now,
       }))
 
-      await saveLocalSongSections(songId, savedRows)
+      await saveLocalSongSections(songId, savedRows, userId)
 
       if (supabase && userId && userId !== 'local') {
         try {

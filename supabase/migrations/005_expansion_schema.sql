@@ -98,8 +98,8 @@ CREATE TABLE IF NOT EXISTS public.bible_journal_entries (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_bible_journal_updated_at
-  BEFORE UPDATE ON public.bible_journal_entries
+DROP TRIGGER IF EXISTS trg_bible_journal_updated_at ON public.bible_journal_entries;
+CREATE TRIGGER trg_bible_journal_updated_at BEFORE UPDATE ON public.bible_journal_entries
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.bible_reading_plans (
@@ -187,8 +187,8 @@ CREATE TABLE IF NOT EXISTS public.service_plans (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_service_plans_updated_at
-  BEFORE UPDATE ON public.service_plans
+DROP TRIGGER IF EXISTS trg_service_plans_updated_at ON public.service_plans;
+CREATE TRIGGER trg_service_plans_updated_at BEFORE UPDATE ON public.service_plans
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.service_plan_items (
@@ -226,8 +226,8 @@ CREATE TABLE IF NOT EXISTS public.live_presentation_sessions (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_live_sessions_updated_at
-  BEFORE UPDATE ON public.live_presentation_sessions
+DROP TRIGGER IF EXISTS trg_live_sessions_updated_at ON public.live_presentation_sessions;
+CREATE TRIGGER trg_live_sessions_updated_at BEFORE UPDATE ON public.live_presentation_sessions
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 6. SEED ALL 66 BOOKS OF THE BIBLE + KJV & WEB TRANSLATION METADATA

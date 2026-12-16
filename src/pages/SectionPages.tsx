@@ -87,7 +87,7 @@ export function DiscoverPage() {
     void (async () => {
       try {
         const [sList, tList, favs] = await Promise.all([
-          listSongsUnified(),
+          listSongsUnified(user?.id),
           listTemplatesUnified(),
           getFavouriteSongIds(user?.id),
         ])
@@ -316,7 +316,7 @@ export function WorkspacesPage() {
   const loadWorkspaces = useCallback(async () => {
     const est = await estimateCacheUsageMB()
     setCacheInfo(est)
-    setLocalDraftCount((await listStudioDrafts()).length)
+    setLocalDraftCount(user?.id ? (await listStudioDrafts(user.id)).length : 0)
 
     if (!supabase || !user) {
       setLoading(false)
@@ -436,7 +436,7 @@ export function WorkspacesPage() {
   }
 
   const handleExportBackup = async () => {
-    const drafts = await listStudioDrafts()
+    const drafts = user?.id ? await listStudioDrafts(user.id) : []
     const payload = {
       exportedAt: new Date().toISOString(),
       workspaces,

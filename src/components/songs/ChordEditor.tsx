@@ -93,7 +93,7 @@ export function ChordEditor({
     setError(null)
     setNotice(null)
     try {
-      await saveLocalSongChords(songId, musicalKey, chordProText)
+      await saveLocalSongChords(songId, musicalKey, chordProText, userId)
 
       if (supabase && userId && userId !== 'local') {
         try {

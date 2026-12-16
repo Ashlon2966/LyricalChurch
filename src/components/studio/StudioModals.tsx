@@ -1,5 +1,6 @@
 import { useMemo, useState, type ChangeEvent } from 'react'
 import { Download, Loader2, Search, Star, Upload, X } from 'lucide-react'
+import { useAuth } from '../../contexts/AuthContext'
 import { exportDeckAsZip, exportDeckToPdf, exportSingleSlideImage } from '../../lib/exporter'
 import { ensureGoogleFontLoaded, registerCustomFontFromFile, WORLD_FONTS } from '../../lib/fonts'
 import { optimizeImageForUpload } from '../../lib/imageOptimizer'
@@ -394,6 +395,7 @@ export function LyricImportModal({
   onImportSlides: (slides: StudioSlide[], title?: string) => void
   onClose: () => void
 }) {
+  const { user } = useAuth()
   const [rawLyrics, setRawLyrics] = useState('')
   const [secondLangLyrics, setSecondLangLyrics] = useState('')
   const [dualLang, setDualLang] = useState(false)
@@ -407,7 +409,7 @@ export function LyricImportModal({
       setSongResults([])
       return
     }
-    const all = await listSongsUnified()
+    const all = await listSongsUnified(user?.id)
     const lower = q.trim().toLowerCase()
     setSongResults(
       all
@@ -421,7 +423,7 @@ export function LyricImportModal({
   }
 
   const pickSong = async (song: Song) => {
-    const detail = await getSongDetailUnified(song.slug || song.id)
+    const detail = await getSongDetailUnified(song.slug || song.id, user?.id)
     if (detail.sections.length > 0) {
       const formatted = detail.sections
         .map((s) => `[${s.section_label}]\n${s.content}`)

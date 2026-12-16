@@ -36,8 +36,8 @@ export const BIBLE_TRANSLATIONS: BibleTranslationMeta[] = [
     code: 'BBE',
     name: 'Bible in Basic English (1949/1965)',
     language: 'English',
-    license: 'Public Domain',
-    attribution: 'Public Domain worldwide — clear everyday English translation',
+    license: 'Public Domain (US)',
+    attribution: 'Public Domain in the United States (1965 notice omission); verify local rights outside the US',
     file: '/bible/bbe.json',
   },
 ]

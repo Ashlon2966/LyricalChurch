@@ -33,8 +33,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_profiles_updated_at
-  BEFORE UPDATE ON public.profiles
+DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.profiles;
+CREATE TRIGGER trg_profiles_updated_at BEFORE UPDATE ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- Auto-create profile when a user signs up
@@ -99,8 +99,8 @@ CREATE TABLE IF NOT EXISTS public.workspaces (
 
 CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON public.workspaces(owner_id);
 
-CREATE TRIGGER trg_workspaces_updated_at
-  BEFORE UPDATE ON public.workspaces
+DROP TRIGGER IF EXISTS trg_workspaces_updated_at ON public.workspaces;
+CREATE TRIGGER trg_workspaces_updated_at BEFORE UPDATE ON public.workspaces
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.workspace_members (
@@ -155,8 +155,8 @@ CREATE TABLE IF NOT EXISTS public.ministries (
   UNIQUE (workspace_id, slug)
 );
 
-CREATE TRIGGER trg_ministries_updated_at
-  BEFORE UPDATE ON public.ministries
+DROP TRIGGER IF EXISTS trg_ministries_updated_at ON public.ministries;
+CREATE TRIGGER trg_ministries_updated_at BEFORE UPDATE ON public.ministries
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.ministry_members (
@@ -180,8 +180,8 @@ CREATE TABLE IF NOT EXISTS public.workspace_folders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_workspace_folders_updated_at
-  BEFORE UPDATE ON public.workspace_folders
+DROP TRIGGER IF EXISTS trg_workspace_folders_updated_at ON public.workspace_folders;
+CREATE TRIGGER trg_workspace_folders_updated_at BEFORE UPDATE ON public.workspace_folders
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 4. SONGS, LYRICS, SECTIONS, CHORDS, FAVOURITES
@@ -227,8 +227,8 @@ CREATE INDEX IF NOT EXISTS idx_songs_popularity ON public.songs(popularity_score
 CREATE INDEX IF NOT EXISTS idx_songs_created ON public.songs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_songs_workspace ON public.songs(workspace_id);
 
-CREATE TRIGGER trg_songs_updated_at
-  BEFORE UPDATE ON public.songs
+DROP TRIGGER IF EXISTS trg_songs_updated_at ON public.songs;
+CREATE TRIGGER trg_songs_updated_at BEFORE UPDATE ON public.songs
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.lyrics (
@@ -245,8 +245,8 @@ CREATE TABLE IF NOT EXISTS public.lyrics (
 
 CREATE INDEX IF NOT EXISTS idx_lyrics_song ON public.lyrics(song_id);
 
-CREATE TRIGGER trg_lyrics_updated_at
-  BEFORE UPDATE ON public.lyrics
+DROP TRIGGER IF EXISTS trg_lyrics_updated_at ON public.lyrics;
+CREATE TRIGGER trg_lyrics_updated_at BEFORE UPDATE ON public.lyrics
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.lyric_sections (
@@ -265,8 +265,8 @@ CREATE TABLE IF NOT EXISTS public.lyric_sections (
 
 CREATE INDEX IF NOT EXISTS idx_lyric_sections_lyrics ON public.lyric_sections(lyrics_id, sort_order);
 
-CREATE TRIGGER trg_lyric_sections_updated_at
-  BEFORE UPDATE ON public.lyric_sections
+DROP TRIGGER IF EXISTS trg_lyric_sections_updated_at ON public.lyric_sections;
+CREATE TRIGGER trg_lyric_sections_updated_at BEFORE UPDATE ON public.lyric_sections
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.chords (
@@ -284,8 +284,8 @@ CREATE TABLE IF NOT EXISTS public.chords (
 
 CREATE INDEX IF NOT EXISTS idx_chords_song ON public.chords(song_id);
 
-CREATE TRIGGER trg_chords_updated_at
-  BEFORE UPDATE ON public.chords
+DROP TRIGGER IF EXISTS trg_chords_updated_at ON public.chords;
+CREATE TRIGGER trg_chords_updated_at BEFORE UPDATE ON public.chords
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.song_favourites (
@@ -366,8 +366,8 @@ CREATE TABLE IF NOT EXISTS public.presentations (
 CREATE INDEX IF NOT EXISTS idx_presentations_workspace ON public.presentations(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_presentations_creator ON public.presentations(created_by);
 
-CREATE TRIGGER trg_presentations_updated_at
-  BEFORE UPDATE ON public.presentations
+DROP TRIGGER IF EXISTS trg_presentations_updated_at ON public.presentations;
+CREATE TRIGGER trg_presentations_updated_at BEFORE UPDATE ON public.presentations
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_slides (
@@ -386,8 +386,8 @@ CREATE TABLE IF NOT EXISTS public.presentation_slides (
 
 CREATE INDEX IF NOT EXISTS idx_slides_presentation ON public.presentation_slides(presentation_id, sort_order);
 
-CREATE TRIGGER trg_presentation_slides_updated_at
-  BEFORE UPDATE ON public.presentation_slides
+DROP TRIGGER IF EXISTS trg_presentation_slides_updated_at ON public.presentation_slides;
+CREATE TRIGGER trg_presentation_slides_updated_at BEFORE UPDATE ON public.presentation_slides
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.slide_elements (
@@ -413,8 +413,8 @@ CREATE TABLE IF NOT EXISTS public.slide_elements (
 
 CREATE INDEX IF NOT EXISTS idx_elements_slide ON public.slide_elements(slide_id, z_index);
 
-CREATE TRIGGER trg_slide_elements_updated_at
-  BEFORE UPDATE ON public.slide_elements
+DROP TRIGGER IF EXISTS trg_slide_elements_updated_at ON public.slide_elements;
+CREATE TRIGGER trg_slide_elements_updated_at BEFORE UPDATE ON public.slide_elements
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_assets (
@@ -458,8 +458,8 @@ CREATE TABLE IF NOT EXISTS public.templates (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_templates_updated_at
-  BEFORE UPDATE ON public.templates
+DROP TRIGGER IF EXISTS trg_templates_updated_at ON public.templates;
+CREATE TRIGGER trg_templates_updated_at BEFORE UPDATE ON public.templates
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.template_favourites (
@@ -495,8 +495,8 @@ CREATE TABLE IF NOT EXISTS public.collections (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_collections_updated_at
-  BEFORE UPDATE ON public.collections
+DROP TRIGGER IF EXISTS trg_collections_updated_at ON public.collections;
+CREATE TRIGGER trg_collections_updated_at BEFORE UPDATE ON public.collections
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.collection_songs (
@@ -530,8 +530,8 @@ CREATE TABLE IF NOT EXISTS public.shared_links (
 
 CREATE INDEX IF NOT EXISTS idx_shared_links_token ON public.shared_links(token);
 
-CREATE TRIGGER trg_shared_links_updated_at
-  BEFORE UPDATE ON public.shared_links
+DROP TRIGGER IF EXISTS trg_shared_links_updated_at ON public.shared_links;
+CREATE TRIGGER trg_shared_links_updated_at BEFORE UPDATE ON public.shared_links
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.invitations (
@@ -548,8 +548,8 @@ CREATE TABLE IF NOT EXISTS public.invitations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_invitations_updated_at
-  BEFORE UPDATE ON public.invitations
+DROP TRIGGER IF EXISTS trg_invitations_updated_at ON public.invitations;
+CREATE TRIGGER trg_invitations_updated_at BEFORE UPDATE ON public.invitations
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.collaboration_sessions (
@@ -577,8 +577,8 @@ CREATE TABLE IF NOT EXISTS public.comments (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_comments_updated_at
-  BEFORE UPDATE ON public.comments
+DROP TRIGGER IF EXISTS trg_comments_updated_at ON public.comments;
+CREATE TRIGGER trg_comments_updated_at BEFORE UPDATE ON public.comments
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.activity_logs (

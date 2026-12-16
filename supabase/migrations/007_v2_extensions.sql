@@ -29,8 +29,8 @@ CREATE TABLE IF NOT EXISTS public.bible_notes (
 
 CREATE INDEX IF NOT EXISTS idx_bible_notes_user ON public.bible_notes(user_id, book_id, chapter);
 
-CREATE TRIGGER trg_bible_notes_updated_at
-  BEFORE UPDATE ON public.bible_notes
+DROP TRIGGER IF EXISTS trg_bible_notes_updated_at ON public.bible_notes;
+CREATE TRIGGER trg_bible_notes_updated_at BEFORE UPDATE ON public.bible_notes
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 2. JOURNAL CATEGORIES
@@ -73,8 +73,8 @@ CREATE TABLE IF NOT EXISTS public.master_slide_templates (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_master_slides_updated_at
-  BEFORE UPDATE ON public.master_slide_templates
+DROP TRIGGER IF EXISTS trg_master_slides_updated_at ON public.master_slide_templates;
+CREATE TRIGGER trg_master_slides_updated_at BEFORE UPDATE ON public.master_slide_templates
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_animations (
@@ -103,11 +103,13 @@ CREATE TABLE IF NOT EXISTS public.background_assets (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Add BBE (Bible in Basic English - Public Domain) translation metadata
+-- Add BBE (Bible in Basic English - US Public Domain due to 1965 notice omission) translation metadata
 INSERT INTO public.bible_translations (code, name, language, license_type, copyright_attribution, is_public_domain)
 VALUES
-  ('BBE', 'Bible in Basic English (1949/1965)', 'English', 'Public Domain', 'Public Domain (Worldwide)', TRUE)
-ON CONFLICT (code) DO NOTHING;
+  ('BBE', 'Bible in Basic English (1949/1965)', 'English', 'Public Domain (US)', 'Public Domain in the United States (1965 notice omission); verify local copyright outside the US', TRUE)
+ON CONFLICT (code) DO UPDATE SET
+  license_type = EXCLUDED.license_type,
+  copyright_attribution = EXCLUDED.copyright_attribution;
 
 -- Seed default Reading Plans
 INSERT INTO public.bible_reading_plans (slug, title, description, duration_days, schedule)

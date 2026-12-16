@@ -94,7 +94,12 @@ export function ServicePlannerPage() {
 
   const loadPlans = useCallback(async () => {
     setLoading(true)
-    const scope = user?.id || 'guest'
+    if (!user?.id) {
+      setPlans([])
+      setLoading(false)
+      return
+    }
+    const scope = user.id
     const cached = await getBibleLocalKV<ServicePlanDraft[]>(`service_plans:${scope}`)
     if (cached && cached.length > 0) {
       setPlans(cached)
@@ -131,9 +136,9 @@ export function ServicePlannerPage() {
 
   const handleSave = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (!activePlan) return
+    if (!activePlan || !user?.id) return
     setSaving(true)
-    const scope = user?.id || 'guest'
+    const scope = user.id
     await setBibleLocalKV(`service_plans:${scope}`, plans)
 
     if (supabase && user) {

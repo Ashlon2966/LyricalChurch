@@ -69,13 +69,22 @@ export function SharedResourcePage() {
             <ExternalLink className="h-3.5 w-3.5" /> Open Song
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={() => navigate(`/studio?deck=${resolved.resource_id}`)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
-          >
-            <Copy className="h-3.5 w-3.5" /> Open Presentation
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => navigate(`/present/${resolved.resource_id}`)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
+            >
+              <ExternalLink className="h-3.5 w-3.5" /> Present Live
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate(`/studio?deck=${resolved.resource_id}`)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] px-4 py-2 text-xs font-semibold"
+            >
+              <Copy className="h-3.5 w-3.5" /> Open in Studio
+            </button>
+          </>
         )}
       </div>
     </div>

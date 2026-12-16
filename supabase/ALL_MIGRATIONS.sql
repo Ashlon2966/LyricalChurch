@@ -1,11 +1,9 @@
-﻿-- LyricalChurch Consolidated Migration (001 through 009)
--- Run in Supabase SQL Editor to initialize schema, RLS, storage, songs, Bible metadata, and seeds.
+﻿-- ============================================================================
+-- LYRICALCHURCH — CONSOLIDATED MIGRATION SCRIPT (001 through 009)
+-- Run in Supabase Dashboard -> SQL Editor (for fresh/empty database)
+-- ============================================================================
 
-
--- ============================================
--- FILE: 001_initial_schema.sql
--- ============================================
-
+-- >>> SOURCE: 001_initial_schema.sql
 -- LyricalChurch Initial Relational Schema
 -- Covers users/profiles, songs, lyrics, chords, workspaces, ministries,
 -- presentations, slides, elements, templates, collections, sharing,
@@ -41,8 +39,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_profiles_updated_at
-  BEFORE UPDATE ON public.profiles
+DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.profiles;
+CREATE TRIGGER trg_profiles_updated_at BEFORE UPDATE ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- Auto-create profile when a user signs up
@@ -107,8 +105,8 @@ CREATE TABLE IF NOT EXISTS public.workspaces (
 
 CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON public.workspaces(owner_id);
 
-CREATE TRIGGER trg_workspaces_updated_at
-  BEFORE UPDATE ON public.workspaces
+DROP TRIGGER IF EXISTS trg_workspaces_updated_at ON public.workspaces;
+CREATE TRIGGER trg_workspaces_updated_at BEFORE UPDATE ON public.workspaces
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.workspace_members (
@@ -163,8 +161,8 @@ CREATE TABLE IF NOT EXISTS public.ministries (
   UNIQUE (workspace_id, slug)
 );
 
-CREATE TRIGGER trg_ministries_updated_at
-  BEFORE UPDATE ON public.ministries
+DROP TRIGGER IF EXISTS trg_ministries_updated_at ON public.ministries;
+CREATE TRIGGER trg_ministries_updated_at BEFORE UPDATE ON public.ministries
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.ministry_members (
@@ -188,8 +186,8 @@ CREATE TABLE IF NOT EXISTS public.workspace_folders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_workspace_folders_updated_at
-  BEFORE UPDATE ON public.workspace_folders
+DROP TRIGGER IF EXISTS trg_workspace_folders_updated_at ON public.workspace_folders;
+CREATE TRIGGER trg_workspace_folders_updated_at BEFORE UPDATE ON public.workspace_folders
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 4. SONGS, LYRICS, SECTIONS, CHORDS, FAVOURITES
@@ -235,8 +233,8 @@ CREATE INDEX IF NOT EXISTS idx_songs_popularity ON public.songs(popularity_score
 CREATE INDEX IF NOT EXISTS idx_songs_created ON public.songs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_songs_workspace ON public.songs(workspace_id);
 
-CREATE TRIGGER trg_songs_updated_at
-  BEFORE UPDATE ON public.songs
+DROP TRIGGER IF EXISTS trg_songs_updated_at ON public.songs;
+CREATE TRIGGER trg_songs_updated_at BEFORE UPDATE ON public.songs
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.lyrics (
@@ -253,8 +251,8 @@ CREATE TABLE IF NOT EXISTS public.lyrics (
 
 CREATE INDEX IF NOT EXISTS idx_lyrics_song ON public.lyrics(song_id);
 
-CREATE TRIGGER trg_lyrics_updated_at
-  BEFORE UPDATE ON public.lyrics
+DROP TRIGGER IF EXISTS trg_lyrics_updated_at ON public.lyrics;
+CREATE TRIGGER trg_lyrics_updated_at BEFORE UPDATE ON public.lyrics
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.lyric_sections (
@@ -273,8 +271,8 @@ CREATE TABLE IF NOT EXISTS public.lyric_sections (
 
 CREATE INDEX IF NOT EXISTS idx_lyric_sections_lyrics ON public.lyric_sections(lyrics_id, sort_order);
 
-CREATE TRIGGER trg_lyric_sections_updated_at
-  BEFORE UPDATE ON public.lyric_sections
+DROP TRIGGER IF EXISTS trg_lyric_sections_updated_at ON public.lyric_sections;
+CREATE TRIGGER trg_lyric_sections_updated_at BEFORE UPDATE ON public.lyric_sections
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.chords (
@@ -292,8 +290,8 @@ CREATE TABLE IF NOT EXISTS public.chords (
 
 CREATE INDEX IF NOT EXISTS idx_chords_song ON public.chords(song_id);
 
-CREATE TRIGGER trg_chords_updated_at
-  BEFORE UPDATE ON public.chords
+DROP TRIGGER IF EXISTS trg_chords_updated_at ON public.chords;
+CREATE TRIGGER trg_chords_updated_at BEFORE UPDATE ON public.chords
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.song_favourites (
@@ -374,8 +372,8 @@ CREATE TABLE IF NOT EXISTS public.presentations (
 CREATE INDEX IF NOT EXISTS idx_presentations_workspace ON public.presentations(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_presentations_creator ON public.presentations(created_by);
 
-CREATE TRIGGER trg_presentations_updated_at
-  BEFORE UPDATE ON public.presentations
+DROP TRIGGER IF EXISTS trg_presentations_updated_at ON public.presentations;
+CREATE TRIGGER trg_presentations_updated_at BEFORE UPDATE ON public.presentations
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_slides (
@@ -394,8 +392,8 @@ CREATE TABLE IF NOT EXISTS public.presentation_slides (
 
 CREATE INDEX IF NOT EXISTS idx_slides_presentation ON public.presentation_slides(presentation_id, sort_order);
 
-CREATE TRIGGER trg_presentation_slides_updated_at
-  BEFORE UPDATE ON public.presentation_slides
+DROP TRIGGER IF EXISTS trg_presentation_slides_updated_at ON public.presentation_slides;
+CREATE TRIGGER trg_presentation_slides_updated_at BEFORE UPDATE ON public.presentation_slides
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.slide_elements (
@@ -421,8 +419,8 @@ CREATE TABLE IF NOT EXISTS public.slide_elements (
 
 CREATE INDEX IF NOT EXISTS idx_elements_slide ON public.slide_elements(slide_id, z_index);
 
-CREATE TRIGGER trg_slide_elements_updated_at
-  BEFORE UPDATE ON public.slide_elements
+DROP TRIGGER IF EXISTS trg_slide_elements_updated_at ON public.slide_elements;
+CREATE TRIGGER trg_slide_elements_updated_at BEFORE UPDATE ON public.slide_elements
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_assets (
@@ -466,8 +464,8 @@ CREATE TABLE IF NOT EXISTS public.templates (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_templates_updated_at
-  BEFORE UPDATE ON public.templates
+DROP TRIGGER IF EXISTS trg_templates_updated_at ON public.templates;
+CREATE TRIGGER trg_templates_updated_at BEFORE UPDATE ON public.templates
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.template_favourites (
@@ -503,8 +501,8 @@ CREATE TABLE IF NOT EXISTS public.collections (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_collections_updated_at
-  BEFORE UPDATE ON public.collections
+DROP TRIGGER IF EXISTS trg_collections_updated_at ON public.collections;
+CREATE TRIGGER trg_collections_updated_at BEFORE UPDATE ON public.collections
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.collection_songs (
@@ -538,8 +536,8 @@ CREATE TABLE IF NOT EXISTS public.shared_links (
 
 CREATE INDEX IF NOT EXISTS idx_shared_links_token ON public.shared_links(token);
 
-CREATE TRIGGER trg_shared_links_updated_at
-  BEFORE UPDATE ON public.shared_links
+DROP TRIGGER IF EXISTS trg_shared_links_updated_at ON public.shared_links;
+CREATE TRIGGER trg_shared_links_updated_at BEFORE UPDATE ON public.shared_links
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.invitations (
@@ -556,8 +554,8 @@ CREATE TABLE IF NOT EXISTS public.invitations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_invitations_updated_at
-  BEFORE UPDATE ON public.invitations
+DROP TRIGGER IF EXISTS trg_invitations_updated_at ON public.invitations;
+CREATE TRIGGER trg_invitations_updated_at BEFORE UPDATE ON public.invitations
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.collaboration_sessions (
@@ -585,8 +583,8 @@ CREATE TABLE IF NOT EXISTS public.comments (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_comments_updated_at
-  BEFORE UPDATE ON public.comments
+DROP TRIGGER IF EXISTS trg_comments_updated_at ON public.comments;
+CREATE TRIGGER trg_comments_updated_at BEFORE UPDATE ON public.comments
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.activity_logs (
@@ -618,10 +616,7 @@ CREATE TABLE IF NOT EXISTS public.notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications(user_id, is_read, created_at DESC);
 
 
--- ============================================
--- FILE: 002_rls_policies.sql
--- ============================================
-
+-- >>> SOURCE: 002_rls_policies.sql
 -- LyricalChurch Row Level Security (RLS) Policies & Helper Functions
 -- Uses SECURITY DEFINER helpers to prevent recursive RLS checks on workspace_members.
 
@@ -706,57 +701,57 @@ ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 
 -- PROFILES
-CREATE POLICY "Public profiles are viewable or own profile"
-  ON public.profiles FOR SELECT
+DROP POLICY IF EXISTS "Public profiles are viewable or own profile" ON public.profiles;
+CREATE POLICY "Public profiles are viewable or own profile" ON public.profiles FOR SELECT
   USING (is_public = TRUE OR auth.uid() = id);
 
-CREATE POLICY "Users can update own profile"
-  ON public.profiles FOR UPDATE
+DROP POLICY IF EXISTS "Users can update own profile" ON public.profiles;
+CREATE POLICY "Users can update own profile" ON public.profiles FOR UPDATE
   USING (auth.uid() = id)
   WITH CHECK (auth.uid() = id);
 
-CREATE POLICY "Users can insert own profile"
-  ON public.profiles FOR INSERT
+DROP POLICY IF EXISTS "Users can insert own profile" ON public.profiles;
+CREATE POLICY "Users can insert own profile" ON public.profiles FOR INSERT
   WITH CHECK (auth.uid() = id);
 
 -- SONG CATEGORIES & ARTISTS (Public read, authenticated create)
-CREATE POLICY "Anyone can view song categories"
-  ON public.song_categories FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view song categories" ON public.song_categories;
+CREATE POLICY "Anyone can view song categories" ON public.song_categories FOR SELECT USING (TRUE);
 
-CREATE POLICY "Anyone can view song artists"
-  ON public.song_artists FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view song artists" ON public.song_artists;
+CREATE POLICY "Anyone can view song artists" ON public.song_artists FOR SELECT USING (TRUE);
 
-CREATE POLICY "Authenticated users can add song artists"
-  ON public.song_artists FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users can add song artists" ON public.song_artists;
+CREATE POLICY "Authenticated users can add song artists" ON public.song_artists FOR INSERT
   TO authenticated WITH CHECK (TRUE);
 
 -- SONGS
-CREATE POLICY "Public or workspace songs are viewable"
-  ON public.songs FOR SELECT
+DROP POLICY IF EXISTS "Public or workspace songs are viewable" ON public.songs;
+CREATE POLICY "Public or workspace songs are viewable" ON public.songs FOR SELECT
   USING (
     is_public = TRUE
     OR created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Authenticated users can create songs"
-  ON public.songs FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users can create songs" ON public.songs;
+CREATE POLICY "Authenticated users can create songs" ON public.songs FOR INSERT
   TO authenticated
   WITH CHECK (
     created_by = auth.uid()
     AND (workspace_id IS NULL OR public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "Owners or workspace editors can update songs"
-  ON public.songs FOR UPDATE
+DROP POLICY IF EXISTS "Owners or workspace editors can update songs" ON public.songs;
+CREATE POLICY "Owners or workspace editors can update songs" ON public.songs FOR UPDATE
   TO authenticated
   USING (
     created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "Owners or workspace admins can delete songs"
-  ON public.songs FOR DELETE
+DROP POLICY IF EXISTS "Owners or workspace admins can delete songs" ON public.songs;
+CREATE POLICY "Owners or workspace admins can delete songs" ON public.songs FOR DELETE
   TO authenticated
   USING (
     created_by = auth.uid()
@@ -764,15 +759,15 @@ CREATE POLICY "Owners or workspace admins can delete songs"
   );
 
 -- LYRICS, LYRIC SECTIONS, CHORDS (follow song access)
-CREATE POLICY "View lyrics if song is accessible"
-  ON public.lyrics FOR SELECT
+DROP POLICY IF EXISTS "View lyrics if song is accessible" ON public.lyrics;
+CREATE POLICY "View lyrics if song is accessible" ON public.lyrics FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.songs s WHERE s.id = lyrics.song_id
       AND (s.is_public = TRUE OR s.created_by = auth.uid() OR (s.workspace_id IS NOT NULL AND public.is_workspace_member(s.workspace_id)))
   ));
 
-CREATE POLICY "Authenticated users manage lyrics on editable songs"
-  ON public.lyrics FOR ALL
+DROP POLICY IF EXISTS "Authenticated users manage lyrics on editable songs" ON public.lyrics;
+CREATE POLICY "Authenticated users manage lyrics on editable songs" ON public.lyrics FOR ALL
   TO authenticated
   USING (
     created_by = auth.uid()
@@ -788,15 +783,15 @@ CREATE POLICY "Authenticated users manage lyrics on editable songs"
     )
   );
 
-CREATE POLICY "View lyric sections if song is accessible"
-  ON public.lyric_sections FOR SELECT
+DROP POLICY IF EXISTS "View lyric sections if song is accessible" ON public.lyric_sections;
+CREATE POLICY "View lyric sections if song is accessible" ON public.lyric_sections FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.songs s WHERE s.id = lyric_sections.song_id
       AND (s.is_public = TRUE OR s.created_by = auth.uid() OR (s.workspace_id IS NOT NULL AND public.is_workspace_member(s.workspace_id)))
   ));
 
-CREATE POLICY "Manage lyric sections on editable songs"
-  ON public.lyric_sections FOR ALL
+DROP POLICY IF EXISTS "Manage lyric sections on editable songs" ON public.lyric_sections;
+CREATE POLICY "Manage lyric sections on editable songs" ON public.lyric_sections FOR ALL
   TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.songs s WHERE s.id = lyric_sections.song_id
@@ -807,15 +802,15 @@ CREATE POLICY "Manage lyric sections on editable songs"
       AND (s.created_by = auth.uid() OR (s.workspace_id IS NOT NULL AND public.is_workspace_member(s.workspace_id, ARRAY['owner','admin','editor'])))
   ));
 
-CREATE POLICY "View chords if song is accessible"
-  ON public.chords FOR SELECT
+DROP POLICY IF EXISTS "View chords if song is accessible" ON public.chords;
+CREATE POLICY "View chords if song is accessible" ON public.chords FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.songs s WHERE s.id = chords.song_id
       AND (s.is_public = TRUE OR s.created_by = auth.uid() OR (s.workspace_id IS NOT NULL AND public.is_workspace_member(s.workspace_id)))
   ));
 
-CREATE POLICY "Manage chords on editable songs"
-  ON public.chords FOR ALL
+DROP POLICY IF EXISTS "Manage chords on editable songs" ON public.chords;
+CREATE POLICY "Manage chords on editable songs" ON public.chords FOR ALL
   TO authenticated
   USING (
     created_by = auth.uid()
@@ -833,75 +828,75 @@ CREATE POLICY "Manage chords on editable songs"
   );
 
 -- SONG FAVOURITES & SUGGESTIONS
-CREATE POLICY "Users manage own song favourites"
-  ON public.song_favourites FOR ALL
+DROP POLICY IF EXISTS "Users manage own song favourites" ON public.song_favourites;
+CREATE POLICY "Users manage own song favourites" ON public.song_favourites FOR ALL
   TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users view own suggestions or submit suggestions"
-  ON public.song_edit_suggestions FOR SELECT
+DROP POLICY IF EXISTS "Users view own suggestions or submit suggestions" ON public.song_edit_suggestions;
+CREATE POLICY "Users view own suggestions or submit suggestions" ON public.song_edit_suggestions FOR SELECT
   TO authenticated
   USING (suggested_by = auth.uid());
 
-CREATE POLICY "Authenticated users submit edit suggestions"
-  ON public.song_edit_suggestions FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users submit edit suggestions" ON public.song_edit_suggestions;
+CREATE POLICY "Authenticated users submit edit suggestions" ON public.song_edit_suggestions FOR INSERT
   TO authenticated
   WITH CHECK (suggested_by = auth.uid());
 
 -- WORKSPACES & MEMBERS
-CREATE POLICY "Members view their workspaces"
-  ON public.workspaces FOR SELECT
+DROP POLICY IF EXISTS "Members view their workspaces" ON public.workspaces;
+CREATE POLICY "Members view their workspaces" ON public.workspaces FOR SELECT
   TO authenticated
   USING (owner_id = auth.uid() OR public.is_workspace_member(id));
 
-CREATE POLICY "Users create workspaces"
-  ON public.workspaces FOR INSERT
+DROP POLICY IF EXISTS "Users create workspaces" ON public.workspaces;
+CREATE POLICY "Users create workspaces" ON public.workspaces FOR INSERT
   TO authenticated
   WITH CHECK (owner_id = auth.uid());
 
-CREATE POLICY "Workspace owners and admins update workspace"
-  ON public.workspaces FOR UPDATE
+DROP POLICY IF EXISTS "Workspace owners and admins update workspace" ON public.workspaces;
+CREATE POLICY "Workspace owners and admins update workspace" ON public.workspaces FOR UPDATE
   TO authenticated
   USING (owner_id = auth.uid() OR public.is_workspace_member(id, ARRAY['owner','admin']));
 
-CREATE POLICY "Workspace owners delete workspace"
-  ON public.workspaces FOR DELETE
+DROP POLICY IF EXISTS "Workspace owners delete workspace" ON public.workspaces;
+CREATE POLICY "Workspace owners delete workspace" ON public.workspaces FOR DELETE
   TO authenticated
   USING (owner_id = auth.uid());
 
-CREATE POLICY "Members view workspace membership"
-  ON public.workspace_members FOR SELECT
+DROP POLICY IF EXISTS "Members view workspace membership" ON public.workspace_members;
+CREATE POLICY "Members view workspace membership" ON public.workspace_members FOR SELECT
   TO authenticated
   USING (user_id = auth.uid() OR public.is_workspace_member(workspace_id));
 
-CREATE POLICY "Workspace admins manage members"
-  ON public.workspace_members FOR ALL
+DROP POLICY IF EXISTS "Workspace admins manage members" ON public.workspace_members;
+CREATE POLICY "Workspace admins manage members" ON public.workspace_members FOR ALL
   TO authenticated
   USING (public.is_workspace_member(workspace_id, ARRAY['owner','admin']))
   WITH CHECK (public.is_workspace_member(workspace_id, ARRAY['owner','admin']));
 
 -- MINISTRIES, MINISTRY MEMBERS, FOLDERS
-CREATE POLICY "Workspace members view ministries"
-  ON public.ministries FOR SELECT
+DROP POLICY IF EXISTS "Workspace members view ministries" ON public.ministries;
+CREATE POLICY "Workspace members view ministries" ON public.ministries FOR SELECT
   TO authenticated
   USING (public.is_workspace_member(workspace_id));
 
-CREATE POLICY "Workspace editors manage ministries"
-  ON public.ministries FOR ALL
+DROP POLICY IF EXISTS "Workspace editors manage ministries" ON public.ministries;
+CREATE POLICY "Workspace editors manage ministries" ON public.ministries FOR ALL
   TO authenticated
   USING (public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   WITH CHECK (public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']));
 
-CREATE POLICY "View ministry members"
-  ON public.ministry_members FOR SELECT
+DROP POLICY IF EXISTS "View ministry members" ON public.ministry_members;
+CREATE POLICY "View ministry members" ON public.ministry_members FOR SELECT
   TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.ministries m WHERE m.id = ministry_members.ministry_id AND public.is_workspace_member(m.workspace_id)
   ));
 
-CREATE POLICY "Workspace admins manage ministry members"
-  ON public.ministry_members FOR ALL
+DROP POLICY IF EXISTS "Workspace admins manage ministry members" ON public.ministry_members;
+CREATE POLICY "Workspace admins manage ministry members" ON public.ministry_members FOR ALL
   TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.ministries m WHERE m.id = ministry_members.ministry_id AND public.is_workspace_member(m.workspace_id, ARRAY['owner','admin','editor'])
@@ -910,23 +905,23 @@ CREATE POLICY "Workspace admins manage ministry members"
     SELECT 1 FROM public.ministries m WHERE m.id = ministry_members.ministry_id AND public.is_workspace_member(m.workspace_id, ARRAY['owner','admin','editor'])
   ));
 
-CREATE POLICY "Workspace members manage folders"
-  ON public.workspace_folders FOR ALL
+DROP POLICY IF EXISTS "Workspace members manage folders" ON public.workspace_folders;
+CREATE POLICY "Workspace members manage folders" ON public.workspace_folders FOR ALL
   TO authenticated
   USING (public.is_workspace_member(workspace_id))
   WITH CHECK (public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']));
 
 -- MEDIA ASSETS & USER FONTS
-CREATE POLICY "View builtin, own, or workspace media"
-  ON public.media_assets FOR SELECT
+DROP POLICY IF EXISTS "View builtin, own, or workspace media" ON public.media_assets;
+CREATE POLICY "View builtin, own, or workspace media" ON public.media_assets FOR SELECT
   USING (
     is_builtin = TRUE
     OR owner_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Authenticated users manage own or workspace media"
-  ON public.media_assets FOR ALL
+DROP POLICY IF EXISTS "Authenticated users manage own or workspace media" ON public.media_assets;
+CREATE POLICY "Authenticated users manage own or workspace media" ON public.media_assets FOR ALL
   TO authenticated
   USING (
     owner_id = auth.uid()
@@ -937,57 +932,57 @@ CREATE POLICY "Authenticated users manage own or workspace media"
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "Users manage own fonts"
-  ON public.user_fonts FOR ALL
+DROP POLICY IF EXISTS "Users manage own fonts" ON public.user_fonts;
+CREATE POLICY "Users manage own fonts" ON public.user_fonts FOR ALL
   TO authenticated
   USING (owner_id = auth.uid() OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id)))
   WITH CHECK (owner_id = auth.uid());
 
 -- PRESENTATIONS, SLIDES, ELEMENTS, ASSETS, VERSIONS
-CREATE POLICY "View accessible presentations"
-  ON public.presentations FOR SELECT
+DROP POLICY IF EXISTS "View accessible presentations" ON public.presentations;
+CREATE POLICY "View accessible presentations" ON public.presentations FOR SELECT
   USING (public.can_access_presentation(id, FALSE));
 
-CREATE POLICY "Authenticated users create presentations"
-  ON public.presentations FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users create presentations" ON public.presentations;
+CREATE POLICY "Authenticated users create presentations" ON public.presentations FOR INSERT
   TO authenticated
   WITH CHECK (
     created_by = auth.uid()
     AND (workspace_id IS NULL OR public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "Editors update presentations"
-  ON public.presentations FOR UPDATE
+DROP POLICY IF EXISTS "Editors update presentations" ON public.presentations;
+CREATE POLICY "Editors update presentations" ON public.presentations FOR UPDATE
   TO authenticated
   USING (public.can_access_presentation(id, TRUE));
 
-CREATE POLICY "Owners delete presentations"
-  ON public.presentations FOR DELETE
+DROP POLICY IF EXISTS "Owners delete presentations" ON public.presentations;
+CREATE POLICY "Owners delete presentations" ON public.presentations FOR DELETE
   TO authenticated
   USING (
     created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin']))
   );
 
-CREATE POLICY "View slides of accessible presentations"
-  ON public.presentation_slides FOR SELECT
+DROP POLICY IF EXISTS "View slides of accessible presentations" ON public.presentation_slides;
+CREATE POLICY "View slides of accessible presentations" ON public.presentation_slides FOR SELECT
   USING (public.can_access_presentation(presentation_id, FALSE));
 
-CREATE POLICY "Edit slides of editable presentations"
-  ON public.presentation_slides FOR ALL
+DROP POLICY IF EXISTS "Edit slides of editable presentations" ON public.presentation_slides;
+CREATE POLICY "Edit slides of editable presentations" ON public.presentation_slides FOR ALL
   TO authenticated
   USING (public.can_access_presentation(presentation_id, TRUE))
   WITH CHECK (public.can_access_presentation(presentation_id, TRUE));
 
-CREATE POLICY "View elements of accessible slides"
-  ON public.slide_elements FOR SELECT
+DROP POLICY IF EXISTS "View elements of accessible slides" ON public.slide_elements;
+CREATE POLICY "View elements of accessible slides" ON public.slide_elements FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.presentation_slides s
     WHERE s.id = slide_elements.slide_id AND public.can_access_presentation(s.presentation_id, FALSE)
   ));
 
-CREATE POLICY "Edit elements of editable slides"
-  ON public.slide_elements FOR ALL
+DROP POLICY IF EXISTS "Edit elements of editable slides" ON public.slide_elements;
+CREATE POLICY "Edit elements of editable slides" ON public.slide_elements FOR ALL
   TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.presentation_slides s
@@ -998,65 +993,65 @@ CREATE POLICY "Edit elements of editable slides"
     WHERE s.id = slide_elements.slide_id AND public.can_access_presentation(s.presentation_id, TRUE)
   ));
 
-CREATE POLICY "Manage presentation assets"
-  ON public.presentation_assets FOR ALL
+DROP POLICY IF EXISTS "Manage presentation assets" ON public.presentation_assets;
+CREATE POLICY "Manage presentation assets" ON public.presentation_assets FOR ALL
   TO authenticated
   USING (public.can_access_presentation(presentation_id, TRUE))
   WITH CHECK (public.can_access_presentation(presentation_id, TRUE));
 
-CREATE POLICY "View presentation versions"
-  ON public.presentation_versions FOR SELECT
+DROP POLICY IF EXISTS "View presentation versions" ON public.presentation_versions;
+CREATE POLICY "View presentation versions" ON public.presentation_versions FOR SELECT
   TO authenticated
   USING (public.can_access_presentation(presentation_id, FALSE));
 
-CREATE POLICY "Create presentation versions"
-  ON public.presentation_versions FOR INSERT
+DROP POLICY IF EXISTS "Create presentation versions" ON public.presentation_versions;
+CREATE POLICY "Create presentation versions" ON public.presentation_versions FOR INSERT
   TO authenticated
   WITH CHECK (public.can_access_presentation(presentation_id, TRUE));
 
 -- TEMPLATES, FAVOURITES, COPIES
-CREATE POLICY "Public or own templates viewable"
-  ON public.templates FOR SELECT
+DROP POLICY IF EXISTS "Public or own templates viewable" ON public.templates;
+CREATE POLICY "Public or own templates viewable" ON public.templates FOR SELECT
   USING (is_public = TRUE OR creator_id = auth.uid());
 
-CREATE POLICY "Authenticated users create templates"
-  ON public.templates FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users create templates" ON public.templates;
+CREATE POLICY "Authenticated users create templates" ON public.templates FOR INSERT
   TO authenticated
   WITH CHECK (creator_id = auth.uid());
 
-CREATE POLICY "Creators manage own templates"
-  ON public.templates FOR UPDATE
+DROP POLICY IF EXISTS "Creators manage own templates" ON public.templates;
+CREATE POLICY "Creators manage own templates" ON public.templates FOR UPDATE
   TO authenticated
   USING (creator_id = auth.uid());
 
-CREATE POLICY "Creators delete own templates"
-  ON public.templates FOR DELETE
+DROP POLICY IF EXISTS "Creators delete own templates" ON public.templates;
+CREATE POLICY "Creators delete own templates" ON public.templates FOR DELETE
   TO authenticated
   USING (creator_id = auth.uid());
 
-CREATE POLICY "Users manage own template favourites"
-  ON public.template_favourites FOR ALL
+DROP POLICY IF EXISTS "Users manage own template favourites" ON public.template_favourites;
+CREATE POLICY "Users manage own template favourites" ON public.template_favourites FOR ALL
   TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users track own template copies"
-  ON public.template_copies FOR ALL
+DROP POLICY IF EXISTS "Users track own template copies" ON public.template_copies;
+CREATE POLICY "Users track own template copies" ON public.template_copies FOR ALL
   TO authenticated
   USING (copied_by = auth.uid())
   WITH CHECK (copied_by = auth.uid());
 
 -- COLLECTIONS & COLLECTION SONGS
-CREATE POLICY "Public or workspace collections viewable"
-  ON public.collections FOR SELECT
+DROP POLICY IF EXISTS "Public or workspace collections viewable" ON public.collections;
+CREATE POLICY "Public or workspace collections viewable" ON public.collections FOR SELECT
   USING (
     is_public = TRUE
     OR created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Authenticated users manage own or workspace collections"
-  ON public.collections FOR ALL
+DROP POLICY IF EXISTS "Authenticated users manage own or workspace collections" ON public.collections;
+CREATE POLICY "Authenticated users manage own or workspace collections" ON public.collections FOR ALL
   TO authenticated
   USING (
     created_by = auth.uid()
@@ -1067,15 +1062,15 @@ CREATE POLICY "Authenticated users manage own or workspace collections"
     AND (workspace_id IS NULL OR public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "View collection songs if collection accessible"
-  ON public.collection_songs FOR SELECT
+DROP POLICY IF EXISTS "View collection songs if collection accessible" ON public.collection_songs;
+CREATE POLICY "View collection songs if collection accessible" ON public.collection_songs FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.collections c WHERE c.id = collection_songs.collection_id
       AND (c.is_public = TRUE OR c.created_by = auth.uid() OR (c.workspace_id IS NOT NULL AND public.is_workspace_member(c.workspace_id)))
   ));
 
-CREATE POLICY "Manage collection songs if collection editable"
-  ON public.collection_songs FOR ALL
+DROP POLICY IF EXISTS "Manage collection songs if collection editable" ON public.collection_songs;
+CREATE POLICY "Manage collection songs if collection editable" ON public.collection_songs FOR ALL
   TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.collections c WHERE c.id = collection_songs.collection_id
@@ -1087,8 +1082,8 @@ CREATE POLICY "Manage collection songs if collection editable"
   ));
 
 -- SHARED LINKS & INVITATIONS
-CREATE POLICY "Creators manage shared links"
-  ON public.shared_links FOR ALL
+DROP POLICY IF EXISTS "Creators manage shared links" ON public.shared_links;
+CREATE POLICY "Creators manage shared links" ON public.shared_links FOR ALL
   TO authenticated
   USING (created_by = auth.uid())
   WITH CHECK (created_by = auth.uid());
@@ -1119,8 +1114,8 @@ BEGIN
 END;
 $$;
 
-CREATE POLICY "Inviters and invitees view invitations"
-  ON public.invitations FOR SELECT
+DROP POLICY IF EXISTS "Inviters and invitees view invitations" ON public.invitations;
+CREATE POLICY "Inviters and invitees view invitations" ON public.invitations FOR SELECT
   TO authenticated
   USING (
     invited_by = auth.uid()
@@ -1129,8 +1124,8 @@ CREATE POLICY "Inviters and invitees view invitations"
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin']))
   );
 
-CREATE POLICY "Workspace admins or presentation owners create invitations"
-  ON public.invitations FOR INSERT
+DROP POLICY IF EXISTS "Workspace admins or presentation owners create invitations" ON public.invitations;
+CREATE POLICY "Workspace admins or presentation owners create invitations" ON public.invitations FOR INSERT
   TO authenticated
   WITH CHECK (
     invited_by = auth.uid()
@@ -1140,8 +1135,8 @@ CREATE POLICY "Workspace admins or presentation owners create invitations"
     )
   );
 
-CREATE POLICY "Inviters or invitees update invitations"
-  ON public.invitations FOR UPDATE
+DROP POLICY IF EXISTS "Inviters or invitees update invitations" ON public.invitations;
+CREATE POLICY "Inviters or invitees update invitations" ON public.invitations FOR UPDATE
   TO authenticated
   USING (
     invited_by = auth.uid()
@@ -1150,8 +1145,8 @@ CREATE POLICY "Inviters or invitees update invitations"
   );
 
 -- COLLABORATION SESSIONS, COMMENTS, ACTIVITY LOGS, NOTIFICATIONS
-CREATE POLICY "Authenticated users manage collaboration sessions on accessible resources"
-  ON public.collaboration_sessions FOR ALL
+DROP POLICY IF EXISTS "Authenticated users manage collaboration sessions on accessible resources" ON public.collaboration_sessions;
+CREATE POLICY "Authenticated users manage collaboration sessions on accessible resources" ON public.collaboration_sessions FOR ALL
   TO authenticated
   USING (
     user_id = auth.uid()
@@ -1160,8 +1155,8 @@ CREATE POLICY "Authenticated users manage collaboration sessions on accessible r
   )
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "View comments on accessible resources"
-  ON public.comments FOR SELECT
+DROP POLICY IF EXISTS "View comments on accessible resources" ON public.comments;
+CREATE POLICY "View comments on accessible resources" ON public.comments FOR SELECT
   TO authenticated
   USING (
     author_id = auth.uid()
@@ -1170,31 +1165,31 @@ CREATE POLICY "View comments on accessible resources"
     OR resource_type = 'song'
   );
 
-CREATE POLICY "Authenticated users post comments"
-  ON public.comments FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users post comments" ON public.comments;
+CREATE POLICY "Authenticated users post comments" ON public.comments FOR INSERT
   TO authenticated
   WITH CHECK (author_id = auth.uid());
 
-CREATE POLICY "Authors edit or resolve own comments"
-  ON public.comments FOR UPDATE
+DROP POLICY IF EXISTS "Authors edit or resolve own comments" ON public.comments;
+CREATE POLICY "Authors edit or resolve own comments" ON public.comments FOR UPDATE
   TO authenticated
   USING (author_id = auth.uid());
 
-CREATE POLICY "Workspace members view activity logs"
-  ON public.activity_logs FOR SELECT
+DROP POLICY IF EXISTS "Workspace members view activity logs" ON public.activity_logs;
+CREATE POLICY "Workspace members view activity logs" ON public.activity_logs FOR SELECT
   TO authenticated
   USING (
     actor_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Authenticated users insert activity logs"
-  ON public.activity_logs FOR INSERT
+DROP POLICY IF EXISTS "Authenticated users insert activity logs" ON public.activity_logs;
+CREATE POLICY "Authenticated users insert activity logs" ON public.activity_logs FOR INSERT
   TO authenticated
   WITH CHECK (actor_id = auth.uid());
 
-CREATE POLICY "Users manage own notifications"
-  ON public.notifications FOR ALL
+DROP POLICY IF EXISTS "Users manage own notifications" ON public.notifications;
+CREATE POLICY "Users manage own notifications" ON public.notifications FOR ALL
   TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
@@ -1232,12 +1227,9 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 
--- ============================================
--- FILE: 003_storage_buckets.sql
--- ============================================
-
+-- >>> SOURCE: 003_storage_buckets.sql
 -- LyricalChurch Supabase Storage Buckets & Policies
--- Buckets: avatars (public), media-assets (authenticated + public read for builtin), user-fonts (authenticated)
+-- Buckets: avatars (public), media-assets (private, RLS-protected), user-fonts (public read, user-scoped write)
 
 INSERT INTO storage.buckets (id, name, public)
 VALUES
@@ -1247,26 +1239,31 @@ VALUES
 ON CONFLICT (id) DO NOTHING;
 
 -- Avatars policies
+DROP POLICY IF EXISTS "Avatar images are publicly accessible" ON storage.objects;
 CREATE POLICY "Avatar images are publicly accessible"
   ON storage.objects FOR SELECT
   USING (bucket_id = 'avatars');
 
+DROP POLICY IF EXISTS "Users upload own avatar" ON storage.objects;
 CREATE POLICY "Users upload own avatar"
   ON storage.objects FOR INSERT
   TO authenticated
   WITH CHECK (bucket_id = 'avatars' AND (storage.foldername(name))[1] = auth.uid()::text);
 
+DROP POLICY IF EXISTS "Users update own avatar" ON storage.objects;
 CREATE POLICY "Users update own avatar"
   ON storage.objects FOR UPDATE
   TO authenticated
   USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = auth.uid()::text);
 
+DROP POLICY IF EXISTS "Users delete own avatar" ON storage.objects;
 CREATE POLICY "Users delete own avatar"
   ON storage.objects FOR DELETE
   TO authenticated
   USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = auth.uid()::text);
 
 -- Media assets policies (folder structure: <user_id>/... or workspace/<workspace_id>/...)
+DROP POLICY IF EXISTS "Authenticated users read own or workspace media files" ON storage.objects;
 CREATE POLICY "Authenticated users read own or workspace media files"
   ON storage.objects FOR SELECT
   TO authenticated
@@ -1275,12 +1272,17 @@ CREATE POLICY "Authenticated users read own or workspace media files"
     AND (
       (storage.foldername(name))[1] = auth.uid()::text
       OR (
-        (storage.foldername(name))[1] = 'workspace'
-        AND public.is_workspace_member(((storage.foldername(name))[2])::uuid)
+        CASE
+          WHEN (storage.foldername(name))[1] = 'workspace'
+            AND (storage.foldername(name))[2] ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN public.is_workspace_member(((storage.foldername(name))[2])::uuid)
+          ELSE FALSE
+        END
       )
     )
   );
 
+DROP POLICY IF EXISTS "Authenticated users upload own or workspace media files" ON storage.objects;
 CREATE POLICY "Authenticated users upload own or workspace media files"
   ON storage.objects FOR INSERT
   TO authenticated
@@ -1289,12 +1291,17 @@ CREATE POLICY "Authenticated users upload own or workspace media files"
     AND (
       (storage.foldername(name))[1] = auth.uid()::text
       OR (
-        (storage.foldername(name))[1] = 'workspace'
-        AND public.is_workspace_member(((storage.foldername(name))[2])::uuid, ARRAY['owner','admin','editor'])
+        CASE
+          WHEN (storage.foldername(name))[1] = 'workspace'
+            AND (storage.foldername(name))[2] ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN public.is_workspace_member(((storage.foldername(name))[2])::uuid, ARRAY['owner','admin','editor'])
+          ELSE FALSE
+        END
       )
     )
   );
 
+DROP POLICY IF EXISTS "Authenticated users delete own media files" ON storage.objects;
 CREATE POLICY "Authenticated users delete own media files"
   ON storage.objects FOR DELETE
   TO authenticated
@@ -1304,25 +1311,25 @@ CREATE POLICY "Authenticated users delete own media files"
   );
 
 -- User fonts policies
+DROP POLICY IF EXISTS "User fonts are readable" ON storage.objects;
 CREATE POLICY "User fonts are readable"
   ON storage.objects FOR SELECT
   USING (bucket_id = 'user-fonts');
 
+DROP POLICY IF EXISTS "Users upload own fonts" ON storage.objects;
 CREATE POLICY "Users upload own fonts"
   ON storage.objects FOR INSERT
   TO authenticated
   WITH CHECK (bucket_id = 'user-fonts' AND (storage.foldername(name))[1] = auth.uid()::text);
 
+DROP POLICY IF EXISTS "Users delete own fonts" ON storage.objects;
 CREATE POLICY "Users delete own fonts"
   ON storage.objects FOR DELETE
   TO authenticated
   USING (bucket_id = 'user-fonts' AND (storage.foldername(name))[1] = auth.uid()::text);
 
 
--- ============================================
--- FILE: 004_seed_songs.sql
--- ============================================
-
+-- >>> SOURCE: 004_seed_songs.sql
 -- LyricalChurch Initial Song Catalogue Seed (50 English Christian Worship Songs)
 -- Strictly respects copyright: contemporary worship songs are seeded with metadata ONLY.
 -- Verified 19th-century public-domain hymns include public-domain lyrics for immediate testing.
@@ -1454,10 +1461,13 @@ BEGIN
   END IF;
 END $$;
 
--- Seed a few public starter templates (gradient / typography layouts)
+-- Seed a few public starter templates (idempotent by title for built-in starter templates)
 INSERT INTO public.templates (
   title, description, category, slide_count, tags, template_type, is_public, is_featured, payload
-) VALUES
+)
+SELECT v.title, v.description, v.category, v.slide_count, v.tags, v.template_type, v.is_public, v.is_featured, v.payload
+FROM (
+  VALUES
   (
     'Sanctuary Deep Violet',
     'Clean 16:9 widescreen worship lyric layout with soft violet aura and crisp serif title.',
@@ -1502,13 +1512,14 @@ INSERT INTO public.templates (
     TRUE,
     '{"aspectRatio":"a4_portrait","width":1240,"height":1754,"slides":[{"label":"Order of Service","background":{"type":"solid","value":"#F7F6FA"},"elements":[{"type":"text","content":"Sunday Eucharistic Celebration","fontFamily":"Lora","fontSize":56,"color":"#191920"}]}]}'::jsonb
   )
-ON CONFLICT DO NOTHING;
+) AS v(title, description, category, slide_count, tags, template_type, is_public, is_featured, payload)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.templates t
+  WHERE t.title = v.title AND t.creator_id IS NULL
+);
 
 
--- ============================================
--- FILE: 005_expansion_schema.sql
--- ============================================
-
+-- >>> SOURCE: 005_expansion_schema.sql
 -- LyricalChurch Feature Expansion Schema (Additive Migration)
 -- Adds: Complete 66-book Bible structure, translations, bookmarks, highlights,
 -- cross-references, reading plans/history, personal Bible journal, expanded
@@ -1609,8 +1620,8 @@ CREATE TABLE IF NOT EXISTS public.bible_journal_entries (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_bible_journal_updated_at
-  BEFORE UPDATE ON public.bible_journal_entries
+DROP TRIGGER IF EXISTS trg_bible_journal_updated_at ON public.bible_journal_entries;
+CREATE TRIGGER trg_bible_journal_updated_at BEFORE UPDATE ON public.bible_journal_entries
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.bible_reading_plans (
@@ -1698,8 +1709,8 @@ CREATE TABLE IF NOT EXISTS public.service_plans (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_service_plans_updated_at
-  BEFORE UPDATE ON public.service_plans
+DROP TRIGGER IF EXISTS trg_service_plans_updated_at ON public.service_plans;
+CREATE TRIGGER trg_service_plans_updated_at BEFORE UPDATE ON public.service_plans
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.service_plan_items (
@@ -1737,8 +1748,8 @@ CREATE TABLE IF NOT EXISTS public.live_presentation_sessions (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_live_sessions_updated_at
-  BEFORE UPDATE ON public.live_presentation_sessions
+DROP TRIGGER IF EXISTS trg_live_sessions_updated_at ON public.live_presentation_sessions;
+CREATE TRIGGER trg_live_sessions_updated_at BEFORE UPDATE ON public.live_presentation_sessions
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 6. SEED ALL 66 BOOKS OF THE BIBLE + KJV & WEB TRANSLATION METADATA
@@ -1819,10 +1830,7 @@ INSERT INTO public.bible_books (id, testament, name, slug, abbreviation, chapter
 ON CONFLICT (id) DO NOTHING;
 
 
--- ============================================
--- FILE: 006_expansion_rls.sql
--- ============================================
-
+-- >>> SOURCE: 006_expansion_rls.sql
 -- LyricalChurch Feature Expansion RLS Policies
 
 ALTER TABLE public.bible_translations ENABLE ROW LEVEL SECURITY;
@@ -1842,60 +1850,60 @@ ALTER TABLE public.service_plan_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.live_presentation_sessions ENABLE ROW LEVEL SECURITY;
 
 -- Public scripture metadata & verses
-CREATE POLICY "Anyone can view bible translations"
-  ON public.bible_translations FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view bible translations" ON public.bible_translations;
+CREATE POLICY "Anyone can view bible translations" ON public.bible_translations FOR SELECT USING (TRUE);
 
-CREATE POLICY "Anyone can view bible books"
-  ON public.bible_books FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view bible books" ON public.bible_books;
+CREATE POLICY "Anyone can view bible books" ON public.bible_books FOR SELECT USING (TRUE);
 
-CREATE POLICY "Anyone can view bible verses"
-  ON public.bible_verses FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view bible verses" ON public.bible_verses;
+CREATE POLICY "Anyone can view bible verses" ON public.bible_verses FOR SELECT USING (TRUE);
 
-CREATE POLICY "Anyone can view cross references"
-  ON public.bible_cross_references FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view cross references" ON public.bible_cross_references;
+CREATE POLICY "Anyone can view cross references" ON public.bible_cross_references FOR SELECT USING (TRUE);
 
-CREATE POLICY "Anyone can view reading plans"
-  ON public.bible_reading_plans FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view reading plans" ON public.bible_reading_plans;
+CREATE POLICY "Anyone can view reading plans" ON public.bible_reading_plans FOR SELECT USING (TRUE);
 
 -- Strict user privacy for personal bookmarks, highlights, journal, reading progress & collections
-CREATE POLICY "Users manage own bookmarks"
-  ON public.bible_bookmarks FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own bookmarks" ON public.bible_bookmarks;
+CREATE POLICY "Users manage own bookmarks" ON public.bible_bookmarks FOR ALL TO authenticated
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users manage own highlights"
-  ON public.bible_highlights FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own highlights" ON public.bible_highlights;
+CREATE POLICY "Users manage own highlights" ON public.bible_highlights FOR ALL TO authenticated
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users view own or explicitly shared journal entries"
-  ON public.bible_journal_entries FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "Users view own or explicitly shared journal entries" ON public.bible_journal_entries;
+CREATE POLICY "Users view own or explicitly shared journal entries" ON public.bible_journal_entries FOR SELECT TO authenticated
   USING (user_id = auth.uid() OR is_private = FALSE);
 
-CREATE POLICY "Users manage own journal entries"
-  ON public.bible_journal_entries FOR INSERT TO authenticated
+DROP POLICY IF EXISTS "Users manage own journal entries" ON public.bible_journal_entries;
+CREATE POLICY "Users manage own journal entries" ON public.bible_journal_entries FOR INSERT TO authenticated
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users update own journal entries"
-  ON public.bible_journal_entries FOR UPDATE TO authenticated
+DROP POLICY IF EXISTS "Users update own journal entries" ON public.bible_journal_entries;
+CREATE POLICY "Users update own journal entries" ON public.bible_journal_entries FOR UPDATE TO authenticated
   USING (user_id = auth.uid());
 
-CREATE POLICY "Users delete own journal entries"
-  ON public.bible_journal_entries FOR DELETE TO authenticated
+DROP POLICY IF EXISTS "Users delete own journal entries" ON public.bible_journal_entries;
+CREATE POLICY "Users delete own journal entries" ON public.bible_journal_entries FOR DELETE TO authenticated
   USING (user_id = auth.uid());
 
-CREATE POLICY "Users manage own reading progress"
-  ON public.bible_reading_progress FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own reading progress" ON public.bible_reading_progress;
+CREATE POLICY "Users manage own reading progress" ON public.bible_reading_progress FOR ALL TO authenticated
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users manage own reading history"
-  ON public.bible_reading_history FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own reading history" ON public.bible_reading_history;
+CREATE POLICY "Users manage own reading history" ON public.bible_reading_history FOR ALL TO authenticated
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users manage own verse collections"
-  ON public.bible_verse_collections FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own verse collections" ON public.bible_verse_collections;
+CREATE POLICY "Users manage own verse collections" ON public.bible_verse_collections FOR ALL TO authenticated
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users manage own verse collection items"
-  ON public.bible_verse_collection_items FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own verse collection items" ON public.bible_verse_collection_items;
+CREATE POLICY "Users manage own verse collection items" ON public.bible_verse_collection_items FOR ALL TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.bible_verse_collections c
     WHERE c.id = bible_verse_collection_items.collection_id AND c.user_id = auth.uid()
@@ -1906,15 +1914,15 @@ CREATE POLICY "Users manage own verse collection items"
   ));
 
 -- Service Plans
-CREATE POLICY "View own or workspace service plans"
-  ON public.service_plans FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "View own or workspace service plans" ON public.service_plans;
+CREATE POLICY "View own or workspace service plans" ON public.service_plans FOR SELECT TO authenticated
   USING (
     created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Manage own or workspace service plans"
-  ON public.service_plans FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Manage own or workspace service plans" ON public.service_plans;
+CREATE POLICY "Manage own or workspace service plans" ON public.service_plans FOR ALL TO authenticated
   USING (
     created_by = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
@@ -1924,16 +1932,16 @@ CREATE POLICY "Manage own or workspace service plans"
     AND (workspace_id IS NULL OR public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "View service plan items"
-  ON public.service_plan_items FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "View service plan items" ON public.service_plan_items;
+CREATE POLICY "View service plan items" ON public.service_plan_items FOR SELECT TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.service_plans sp
     WHERE sp.id = service_plan_items.service_plan_id
       AND (sp.created_by = auth.uid() OR (sp.workspace_id IS NOT NULL AND public.is_workspace_member(sp.workspace_id)))
   ));
 
-CREATE POLICY "Manage service plan items"
-  ON public.service_plan_items FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Manage service plan items" ON public.service_plan_items;
+CREATE POLICY "Manage service plan items" ON public.service_plan_items FOR ALL TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.service_plans sp
     WHERE sp.id = service_plan_items.service_plan_id
@@ -1946,12 +1954,12 @@ CREATE POLICY "Manage service plan items"
   ));
 
 -- Live Presentation Remote Sessions
-CREATE POLICY "View active live presentation sessions"
-  ON public.live_presentation_sessions FOR SELECT
+DROP POLICY IF EXISTS "View active live presentation sessions" ON public.live_presentation_sessions;
+CREATE POLICY "View active live presentation sessions" ON public.live_presentation_sessions FOR SELECT
   USING (is_active = TRUE AND public.can_access_presentation(presentation_id, FALSE));
 
-CREATE POLICY "Host manages live presentation sessions"
-  ON public.live_presentation_sessions FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Host manages live presentation sessions" ON public.live_presentation_sessions;
+CREATE POLICY "Host manages live presentation sessions" ON public.live_presentation_sessions FOR ALL TO authenticated
   USING (host_user_id = auth.uid() OR public.can_access_presentation(presentation_id, TRUE))
   WITH CHECK (host_user_id = auth.uid() AND public.can_access_presentation(presentation_id, TRUE));
 
@@ -1962,10 +1970,7 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 
--- ============================================
--- FILE: 007_v2_extensions.sql
--- ============================================
-
+-- >>> SOURCE: 007_v2_extensions.sql
 -- LyricalChurch Version 2 Extensions (Additive & Reversible Migration)
 -- Adds: bible_chapters, bible_notes, journal_categories, christian_quotes,
 -- master_slide_templates, presentation_animations, background_assets
@@ -1997,8 +2002,8 @@ CREATE TABLE IF NOT EXISTS public.bible_notes (
 
 CREATE INDEX IF NOT EXISTS idx_bible_notes_user ON public.bible_notes(user_id, book_id, chapter);
 
-CREATE TRIGGER trg_bible_notes_updated_at
-  BEFORE UPDATE ON public.bible_notes
+DROP TRIGGER IF EXISTS trg_bible_notes_updated_at ON public.bible_notes;
+CREATE TRIGGER trg_bible_notes_updated_at BEFORE UPDATE ON public.bible_notes
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- 2. JOURNAL CATEGORIES
@@ -2041,8 +2046,8 @@ CREATE TABLE IF NOT EXISTS public.master_slide_templates (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TRIGGER trg_master_slides_updated_at
-  BEFORE UPDATE ON public.master_slide_templates
+DROP TRIGGER IF EXISTS trg_master_slides_updated_at ON public.master_slide_templates;
+CREATE TRIGGER trg_master_slides_updated_at BEFORE UPDATE ON public.master_slide_templates
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 CREATE TABLE IF NOT EXISTS public.presentation_animations (
@@ -2071,11 +2076,13 @@ CREATE TABLE IF NOT EXISTS public.background_assets (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Add BBE (Bible in Basic English - Public Domain) translation metadata
+-- Add BBE (Bible in Basic English - US Public Domain due to 1965 notice omission) translation metadata
 INSERT INTO public.bible_translations (code, name, language, license_type, copyright_attribution, is_public_domain)
 VALUES
-  ('BBE', 'Bible in Basic English (1949/1965)', 'English', 'Public Domain', 'Public Domain (Worldwide)', TRUE)
-ON CONFLICT (code) DO NOTHING;
+  ('BBE', 'Bible in Basic English (1949/1965)', 'English', 'Public Domain (US)', 'Public Domain in the United States (1965 notice omission); verify local copyright outside the US', TRUE)
+ON CONFLICT (code) DO UPDATE SET
+  license_type = EXCLUDED.license_type,
+  copyright_attribution = EXCLUDED.copyright_attribution;
 
 -- Seed default Reading Plans
 INSERT INTO public.bible_reading_plans (slug, title, description, duration_days, schedule)
@@ -2087,10 +2094,7 @@ VALUES
 ON CONFLICT (slug) DO NOTHING;
 
 
--- ============================================
--- FILE: 008_v2_rls.sql
--- ============================================
-
+-- >>> SOURCE: 008_v2_rls.sql
 -- LyricalChurch Version 2 RLS Policies
 
 ALTER TABLE public.bible_chapters ENABLE ROW LEVEL SECURITY;
@@ -2101,38 +2105,38 @@ ALTER TABLE public.master_slide_templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.presentation_animations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.background_assets ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Anyone can view bible chapters"
-  ON public.bible_chapters FOR SELECT USING (TRUE);
+DROP POLICY IF EXISTS "Anyone can view bible chapters" ON public.bible_chapters;
+CREATE POLICY "Anyone can view bible chapters" ON public.bible_chapters FOR SELECT USING (TRUE);
 
-CREATE POLICY "Users manage own bible notes"
-  ON public.bible_notes FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own bible notes" ON public.bible_notes;
+CREATE POLICY "Users manage own bible notes" ON public.bible_notes FOR ALL TO authenticated
   USING (user_id = auth.uid() OR is_private = FALSE)
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Users manage own journal categories"
-  ON public.journal_categories FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Users manage own journal categories" ON public.journal_categories;
+CREATE POLICY "Users manage own journal categories" ON public.journal_categories FOR ALL TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
 
-CREATE POLICY "Public or own christian quotes viewable"
-  ON public.christian_quotes FOR SELECT
+DROP POLICY IF EXISTS "Public or own christian quotes viewable" ON public.christian_quotes;
+CREATE POLICY "Public or own christian quotes viewable" ON public.christian_quotes FOR SELECT
   USING (is_public = TRUE OR created_by = auth.uid());
 
-CREATE POLICY "Authenticated users manage own christian quotes"
-  ON public.christian_quotes FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Authenticated users manage own christian quotes" ON public.christian_quotes;
+CREATE POLICY "Authenticated users manage own christian quotes" ON public.christian_quotes FOR ALL TO authenticated
   USING (created_by = auth.uid())
   WITH CHECK (created_by = auth.uid());
 
-CREATE POLICY "View public, own, or workspace master slide templates"
-  ON public.master_slide_templates FOR SELECT
+DROP POLICY IF EXISTS "View public, own, or workspace master slide templates" ON public.master_slide_templates;
+CREATE POLICY "View public, own, or workspace master slide templates" ON public.master_slide_templates FOR SELECT
   USING (
     is_public = TRUE
     OR owner_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Manage own or workspace master slide templates"
-  ON public.master_slide_templates FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Manage own or workspace master slide templates" ON public.master_slide_templates;
+CREATE POLICY "Manage own or workspace master slide templates" ON public.master_slide_templates FOR ALL TO authenticated
   USING (
     owner_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
@@ -2142,15 +2146,15 @@ CREATE POLICY "Manage own or workspace master slide templates"
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
   );
 
-CREATE POLICY "View presentation animations"
-  ON public.presentation_animations FOR SELECT
+DROP POLICY IF EXISTS "View presentation animations" ON public.presentation_animations;
+CREATE POLICY "View presentation animations" ON public.presentation_animations FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM public.presentation_slides s
     WHERE s.id = presentation_animations.slide_id AND public.can_access_presentation(s.presentation_id, FALSE)
   ));
 
-CREATE POLICY "Edit presentation animations"
-  ON public.presentation_animations FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Edit presentation animations" ON public.presentation_animations;
+CREATE POLICY "Edit presentation animations" ON public.presentation_animations FOR ALL TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.presentation_slides s
     WHERE s.id = presentation_animations.slide_id AND public.can_access_presentation(s.presentation_id, TRUE)
@@ -2160,16 +2164,16 @@ CREATE POLICY "Edit presentation animations"
     WHERE s.id = presentation_animations.slide_id AND public.can_access_presentation(s.presentation_id, TRUE)
   ));
 
-CREATE POLICY "View builtin, own, or workspace background assets"
-  ON public.background_assets FOR SELECT
+DROP POLICY IF EXISTS "View builtin, own, or workspace background assets" ON public.background_assets;
+CREATE POLICY "View builtin, own, or workspace background assets" ON public.background_assets FOR SELECT
   USING (
     is_builtin = TRUE
     OR owner_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id))
   );
 
-CREATE POLICY "Manage own or workspace background assets"
-  ON public.background_assets FOR ALL TO authenticated
+DROP POLICY IF EXISTS "Manage own or workspace background assets" ON public.background_assets;
+CREATE POLICY "Manage own or workspace background assets" ON public.background_assets FOR ALL TO authenticated
   USING (
     owner_id = auth.uid()
     OR (workspace_id IS NOT NULL AND public.is_workspace_member(workspace_id, ARRAY['owner','admin','editor']))
@@ -2180,10 +2184,7 @@ CREATE POLICY "Manage own or workspace background assets"
   );
 
 
--- ============================================
--- FILE: 009_seed_hymns_hindi_quotes.sql
--- ============================================
-
+-- >>> SOURCE: 009_seed_hymns_hindi_quotes.sql
 -- LyricalChurch Seed Extension: Verified Public-Domain Hymns, Hindi Worship Metadata,
 -- Historical Public-Domain Christian Quotations, and Built-in Background Presets.
 
@@ -2278,8 +2279,11 @@ BEGIN
   END IF;
 END $$;
 
--- 2. Verified Historical Public-Domain Christian Quotations
-INSERT INTO public.christian_quotes (quote_text, author, source, category, language, tags, is_public) VALUES
+-- 2. Verified Historical Public-Domain Christian Quotations (idempotent by quote_text + author)
+INSERT INTO public.christian_quotes (quote_text, author, source, category, language, tags, is_public)
+SELECT v.quote_text, v.author, v.source, v.category, v.language, v.tags, v.is_public
+FROM (
+  VALUES
   ('Thou hast made us for Thyself, O Lord, and our heart is restless until it finds its rest in Thee.', 'Augustine of Hippo', 'Confessions (c. 397 AD)', 'Prayer & Adoration', 'English', ARRAY['rest', 'adoration', 'classic'], TRUE),
   ('He who sings prays twice.', 'Traditional Christian Maxim (attributed to Augustine)', 'Early Church Tradition', 'Worship & Music', 'English', ARRAY['singing', 'worship', 'music'], TRUE),
   ('Next to the Word of God, the noble art of music is the greatest treasure in the world.', 'Martin Luther', 'Preface to Georg Rhau''s Symphoniae Iucundae (1538)', 'Worship & Music', 'English', ARRAY['music', 'worship', 'reformation'], TRUE),
@@ -2288,10 +2292,17 @@ INSERT INTO public.christian_quotes (quote_text, author, source, category, langu
   ('Begin your day with God; kneel down in prayer and seek His face before speaking to any other.', 'Charles H. Spurgeon', 'Morning by Morning (1865)', 'Prayer & Adoration', 'English', ARRAY['prayer', 'morning', 'devotion'], TRUE),
   ('You can give without loving, but you cannot love without giving.', 'Amy Carmichael', 'If (early 20th century)', 'Love & Discipleship', 'English', ARRAY['love', 'service'], TRUE),
   ('The will of God will never take you where the grace of God cannot keep you.', 'Traditional Christian Proverb', 'Christian Heritage', 'Faith & Grace', 'English', ARRAY['grace', 'encouragement'], TRUE)
-ON CONFLICT DO NOTHING;
+) AS v(quote_text, author, source, category, language, tags, is_public)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.christian_quotes q
+  WHERE q.quote_text = v.quote_text AND q.author = v.author
+);
 
--- 3. Built-in Worship Background Generator Assets
-INSERT INTO public.background_assets (title, category, config, is_builtin) VALUES
+-- 3. Built-in Worship Background Generator Assets (idempotent by title for built-ins)
+INSERT INTO public.background_assets (title, category, config, is_builtin)
+SELECT v.title, v.category, v.config, v.is_builtin
+FROM (
+  VALUES
   ('Sanctuary Violet Aura', 'Sanctuary', '{"type":"gradient","value":"radial-gradient(circle at 22% 18%, #7041A5 0%, #24163b 45%, #101014 100%)","overlayOpacity":0.25}'::jsonb, TRUE),
   ('Midnight Cathedral Glow', 'Light Effects', '{"type":"gradient","value":"linear-gradient(135deg, #101014 0%, #2D184E 50%, #191920 100%)","overlayOpacity":0.2}'::jsonb, TRUE),
   ('Dawn Over Mountains', 'Mountains', '{"type":"gradient","value":"linear-gradient(180deg, #1E1B4B 0%, #5B21B6 48%, #31102F 100%)","overlayOpacity":0.3}'::jsonb, TRUE),
@@ -2299,5 +2310,9 @@ INSERT INTO public.background_assets (title, category, config, is_builtin) VALUE
   ('Heavenly Sky Clouds', 'Sky', '{"type":"gradient","value":"radial-gradient(ellipse at top, #8B5CF6 0%, #312E81 45%, #0F1016 100%)","overlayOpacity":0.25}'::jsonb, TRUE),
   ('Warm Candlelight Gold', 'Adoration', '{"type":"gradient","value":"radial-gradient(circle at 50% 35%, #78350F 0%, #271711 55%, #101014 100%)","overlayOpacity":0.3}'::jsonb, TRUE),
   ('Parchment Liturgy Light', 'Print & Light', '{"type":"solid","value":"#F7F6FA","overlayOpacity":0}'::jsonb, TRUE)
-ON CONFLICT DO NOTHING;
+) AS v(title, category, config, is_builtin)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.background_assets b
+  WHERE b.title = v.title AND b.is_builtin = TRUE
+);
 

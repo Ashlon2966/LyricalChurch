@@ -5,11 +5,9 @@ import { slugify } from '../lib/utils.ts'
 import type { Collection, LyricSection, Song, Template } from '../types/database.ts'
 import { getBibleLocalKV, setBibleLocalKV } from './localCache.ts'
 
-const LOCAL_SONGS_KEY = 'lyricalchurch:local_songs'
-const LOCAL_LYRICS_KEY = 'lyricalchurch:local_lyrics'
-const LOCAL_CHORDS_KEY = 'lyricalchurch:local_chords'
-const LOCAL_FAVS_KEY = 'lyricalchurch:local_favs'
-const LOCAL_COLLECTIONS_KEY = 'lyricalchurch:local_collections'
+function userScopedKey(userId: string | null | undefined, name: string) {
+  return userId ? `lyricalchurch:${userId}:${name}` : null
+}
 
 export interface NewSongPayload {
   title: string
@@ -29,8 +27,9 @@ export interface NewSongPayload {
   copyright_info?: string
 }
 
-export async function listSongsUnified(): Promise<Song[]> {
-  const localAdded = (await getBibleLocalKV<Song[]>(LOCAL_SONGS_KEY)) ?? []
+export async function listSongsUnified(userId?: string | null): Promise<Song[]> {
+  const localKey = userScopedKey(userId, 'local_songs')
+  const localAdded = localKey ? ((await getBibleLocalKV<Song[]>(localKey)) ?? []) : []
   let cloudSongs: Song[] = []
 
   if (supabase) {
@@ -42,7 +41,7 @@ export async function listSongsUnified(): Promise<Song[]> {
         .limit(120)
       if (!error && data) cloudSongs = data as Song[]
     } catch {
-      // Fallback cleanly to local + seed songs when tables are not migrated yet
+      // Fallback cleanly to public seed + user-scoped local songs
     }
   }
 
@@ -54,13 +53,16 @@ export async function listSongsUnified(): Promise<Song[]> {
   return Array.from(bySlug.values()).sort((a, b) => b.popularity_score - a.popularity_score)
 }
 
-export async function getSongDetailUnified(idOrSlug: string): Promise<{
+export async function getSongDetailUnified(
+  idOrSlug: string,
+  userId?: string | null
+): Promise<{
   song: Song | null
   sections: LyricSection[]
   chordPro: string
   chordKey: string
 }> {
-  const all = await listSongsUnified()
+  const all = await listSongsUnified(userId)
   const song = all.find((s) => s.id === idOrSlug || s.slug === idOrSlug) ?? null
 
   if (!song && supabase) {
@@ -68,7 +70,7 @@ export async function getSongDetailUnified(idOrSlug: string): Promise<{
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(idOrSlug)
       const { data } = await supabase.from('songs').select('*').eq(isUuid ? 'id' : 'slug', idOrSlug).maybeSingle()
       if (data) {
-        return getSongDetailUnified((data as Song).slug)
+        return getSongDetailUnified((data as Song).slug, userId)
       }
     } catch {
       // ignore
@@ -77,9 +79,12 @@ export async function getSongDetailUnified(idOrSlug: string): Promise<{
 
   if (!song) return { song: null, sections: [], chordPro: '', chordKey: 'C' }
 
-  // 1. Try local overrides first, then Supabase, then verified public-domain seed
-  const localLyricsMap = (await getBibleLocalKV<Record<string, LyricSection[]>>(LOCAL_LYRICS_KEY)) ?? {}
-  const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(LOCAL_CHORDS_KEY)) ?? {}
+  const lyrKey = userScopedKey(userId, 'local_lyrics')
+  const chKey = userScopedKey(userId, 'local_chords')
+  const localLyricsMap = lyrKey ? ((await getBibleLocalKV<Record<string, LyricSection[]>>(lyrKey)) ?? {}) : {}
+  const localChordsMap = chKey
+    ? ((await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(chKey)) ?? {})
+    : {}
 
   let sections = localLyricsMap[song.id] ?? localLyricsMap[song.slug] ?? []
   let chordPro = localChordsMap[song.id]?.chordPro ?? localChordsMap[song.slug]?.chordPro ?? ''
@@ -127,6 +132,7 @@ export async function createSongUnified(
   payload: NewSongPayload,
   userId?: string | null
 ): Promise<Song> {
+  if (!userId) throw new Error('Authentication required to create songs.')
   const now = new Date().toISOString()
   const id = crypto.randomUUID()
   const slug = `${slugify(payload.title)}-${Date.now().toString(36)}`
@@ -164,14 +170,14 @@ export async function createSongUnified(
     is_public: true,
     popularity_score: 75,
     workspace_id: null,
-    created_by: userId ?? null,
+    created_by: userId,
     created_at: now,
     updated_at: now,
   }
 
-  // Save locally first so it works offline & even before Supabase migrations run
-  const existingLocal = (await getBibleLocalKV<Song[]>(LOCAL_SONGS_KEY)) ?? []
-  await setBibleLocalKV(LOCAL_SONGS_KEY, [newSong, ...existingLocal])
+  const localKey = userScopedKey(userId, 'local_songs')!
+  const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
+  await setBibleLocalKV(localKey, [newSong, ...existingLocal])
 
   if (hasLyrics && payload.lyricsText) {
     const blocks = parseLyricsToBlocks(payload.lyricsText)
@@ -190,19 +196,20 @@ export async function createSongUnified(
       created_at: now,
       updated_at: now,
     }))
-    const localLyricsMap = (await getBibleLocalKV<Record<string, LyricSection[]>>(LOCAL_LYRICS_KEY)) ?? {}
+    const lyrKey = userScopedKey(userId, 'local_lyrics')!
+    const localLyricsMap = (await getBibleLocalKV<Record<string, LyricSection[]>>(lyrKey)) ?? {}
     localLyricsMap[id] = sections
-    await setBibleLocalKV(LOCAL_LYRICS_KEY, localLyricsMap)
+    await setBibleLocalKV(lyrKey, localLyricsMap)
   }
 
   if (hasChords && payload.chordProText) {
-    const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(LOCAL_CHORDS_KEY)) ?? {}
+    const chKey = userScopedKey(userId, 'local_chords')!
+    const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(chKey)) ?? {}
     localChordsMap[id] = { key: newSong.original_key, chordPro: payload.chordProText }
-    await setBibleLocalKV(LOCAL_CHORDS_KEY, localChordsMap)
+    await setBibleLocalKV(chKey, localChordsMap)
   }
 
-  // Sync to Supabase if signed in & tables are available
-  if (supabase && userId) {
+  if (supabase) {
     try {
       const { data: inserted } = await supabase
         .from('songs')
@@ -259,46 +266,63 @@ export async function createSongUnified(
         })
       }
     } catch {
-      // Local copy safely preserved
+      // User-scoped local copy preserved
     }
   }
 
   return newSong
 }
 
-export async function saveLocalSongSections(songId: string, sections: LyricSection[]) {
-  const localLyricsMap = (await getBibleLocalKV<Record<string, LyricSection[]>>(LOCAL_LYRICS_KEY)) ?? {}
+export async function saveLocalSongSections(songId: string, sections: LyricSection[], userId?: string | null) {
+  if (!userId) return
+  const lyrKey = userScopedKey(userId, 'local_lyrics')!
+  const localLyricsMap = (await getBibleLocalKV<Record<string, LyricSection[]>>(lyrKey)) ?? {}
   localLyricsMap[songId] = sections
-  await setBibleLocalKV(LOCAL_LYRICS_KEY, localLyricsMap)
+  await setBibleLocalKV(lyrKey, localLyricsMap)
 
-  const existingLocal = (await getBibleLocalKV<Song[]>(LOCAL_SONGS_KEY)) ?? []
+  const localKey = userScopedKey(userId, 'local_songs')!
+  const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
   const idx = existingLocal.findIndex((s) => s.id === songId)
   if (idx >= 0) {
     existingLocal[idx] = { ...existingLocal[idx], has_lyrics: sections.length > 0, updated_at: new Date().toISOString() }
-    await setBibleLocalKV(LOCAL_SONGS_KEY, existingLocal)
+    await setBibleLocalKV(localKey, existingLocal)
   }
 }
 
-export async function saveLocalSongChords(songId: string, key: string, chordPro: string) {
-  const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(LOCAL_CHORDS_KEY)) ?? {}
+export async function saveLocalSongChords(songId: string, key: string, chordPro: string, userId?: string | null) {
+  if (!userId) return
+  const chKey = userScopedKey(userId, 'local_chords')!
+  const localChordsMap = (await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(chKey)) ?? {}
   localChordsMap[songId] = { key, chordPro }
-  await setBibleLocalKV(LOCAL_CHORDS_KEY, localChordsMap)
+  await setBibleLocalKV(chKey, localChordsMap)
 
-  const existingLocal = (await getBibleLocalKV<Song[]>(LOCAL_SONGS_KEY)) ?? []
+  const localKey = userScopedKey(userId, 'local_songs')!
+  const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
   const idx = existingLocal.findIndex((s) => s.id === songId)
   if (idx >= 0) {
-    existingLocal[idx] = { ...existingLocal[idx], original_key: key, has_chords: Boolean(chordPro.trim()), updated_at: new Date().toISOString() }
-    await setBibleLocalKV(LOCAL_SONGS_KEY, existingLocal)
+    existingLocal[idx] = {
+      ...existingLocal[idx],
+      original_key: key,
+      has_chords: Boolean(chordPro.trim()),
+      updated_at: new Date().toISOString(),
+    }
+    await setBibleLocalKV(localKey, existingLocal)
   }
 }
 
-export async function updateSongDetailsUnified(song: Song, patch: Partial<Song>): Promise<Song> {
+export async function updateSongDetailsUnified(
+  song: Song,
+  patch: Partial<Song>,
+  userId?: string | null
+): Promise<Song> {
+  if (!userId) throw new Error('Authentication required to edit songs.')
   const updated: Song = { ...song, ...patch, updated_at: new Date().toISOString() }
-  const existingLocal = (await getBibleLocalKV<Song[]>(LOCAL_SONGS_KEY)) ?? []
+  const localKey = userScopedKey(userId, 'local_songs')!
+  const existingLocal = (await getBibleLocalKV<Song[]>(localKey)) ?? []
   const idx = existingLocal.findIndex((s) => s.id === song.id || s.slug === song.slug)
   if (idx >= 0) existingLocal[idx] = updated
   else existingLocal.unshift(updated)
-  await setBibleLocalKV(LOCAL_SONGS_KEY, existingLocal)
+  await setBibleLocalKV(localKey, existingLocal)
 
   if (supabase) {
     try {
@@ -311,7 +335,8 @@ export async function updateSongDetailsUnified(song: Song, patch: Partial<Song>)
 }
 
 export async function getFavouriteSongIds(userId?: string | null): Promise<Set<string>> {
-  const local = new Set((await getBibleLocalKV<string[]>(LOCAL_FAVS_KEY)) ?? [])
+  const favKey = userScopedKey(userId, 'local_favs')
+  const local = favKey ? new Set((await getBibleLocalKV<string[]>(favKey)) ?? []) : new Set<string>()
   if (supabase && userId) {
     try {
       const { data } = await supabase.from('song_favourites').select('song_id').eq('user_id', userId)
@@ -324,13 +349,14 @@ export async function getFavouriteSongIds(userId?: string | null): Promise<Set<s
 }
 
 export async function toggleFavouriteSongUnified(songId: string, userId?: string | null): Promise<boolean> {
+  if (!userId) return false
   const favs = await getFavouriteSongIds(userId)
   const willAdd = !favs.has(songId)
   if (willAdd) favs.add(songId)
   else favs.delete(songId)
-  await setBibleLocalKV(LOCAL_FAVS_KEY, Array.from(favs))
+  await setBibleLocalKV(userScopedKey(userId, 'local_favs')!, Array.from(favs))
 
-  if (supabase && userId) {
+  if (supabase) {
     try {
       if (willAdd) await supabase.from('song_favourites').insert({ user_id: userId, song_id: songId })
       else await supabase.from('song_favourites').delete().eq('user_id', userId).eq('song_id', songId)
@@ -359,8 +385,10 @@ export async function listTemplatesUnified(): Promise<Template[]> {
 }
 
 export async function listCollectionsUnified(userId?: string | null): Promise<Collection[]> {
-  const local = (await getBibleLocalKV<Collection[]>(LOCAL_COLLECTIONS_KEY)) ?? []
-  if (supabase && userId) {
+  if (!userId) return []
+  const colKey = userScopedKey(userId, 'local_collections')!
+  const local = (await getBibleLocalKV<Collection[]>(colKey)) ?? []
+  if (supabase) {
     try {
       const { data } = await supabase.from('collections').select('*').order('created_at', { ascending: false })
       if (data && data.length > 0) return data as Collection[]
@@ -371,7 +399,12 @@ export async function listCollectionsUnified(userId?: string | null): Promise<Co
   return local
 }
 
-export async function createLocalOrCloudCollection(title: string, occasion: string, userId?: string | null): Promise<Collection> {
+export async function createLocalOrCloudCollection(
+  title: string,
+  occasion: string,
+  userId?: string | null
+): Promise<Collection> {
+  if (!userId) throw new Error('Authentication required to create collections.')
   const col: Collection = {
     id: crypto.randomUUID(),
     title: title.trim(),
@@ -383,13 +416,14 @@ export async function createLocalOrCloudCollection(title: string, occasion: stri
     event_date: null,
     cover_url: '',
     is_public: false,
-    created_by: userId || 'local',
+    created_by: userId,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   }
-  const existing = (await getBibleLocalKV<Collection[]>(LOCAL_COLLECTIONS_KEY)) ?? []
-  await setBibleLocalKV(LOCAL_COLLECTIONS_KEY, [col, ...existing])
-  if (supabase && userId) {
+  const colKey = userScopedKey(userId, 'local_collections')!
+  const existing = (await getBibleLocalKV<Collection[]>(colKey)) ?? []
+  await setBibleLocalKV(colKey, [col, ...existing])
+  if (supabase) {
     try {
       await supabase.from('collections').insert({ id: col.id, title: col.title, occasion, created_by: userId })
     } catch {

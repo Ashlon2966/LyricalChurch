@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { Loader2, PlayCircle, Plus, Trash2 } from 'lucide-react'
+import { useAuth } from '../../contexts/AuthContext'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
 import { getYouTubeEmbedUrl } from '../../lib/youtube'
 import { getBibleLocalKV, setBibleLocalKV } from '../../services/localCache'
@@ -25,6 +26,7 @@ export function YouTubeIntegration({
   canEdit: boolean
   onUpdated: (primaryUrl: string, videos: YoutubeVideoRef[]) => void
 }) {
+  const { user } = useAuth()
   const combinedVideos: YoutubeVideoRef[] =
     videos.length > 0
       ? videos
@@ -46,9 +48,12 @@ export function YouTubeIntegration({
     setError(null)
     try {
       const nextPrimary = nextVideos[0]?.url || ''
-      const localYts = (await getBibleLocalKV<Record<string, YoutubeVideoRef[]>>('lyricalchurch:local_yt')) ?? {}
-      localYts[songId] = nextVideos
-      await setBibleLocalKV('lyricalchurch:local_yt', localYts)
+      if (user?.id) {
+        const ytKey = `lyricalchurch:${user.id}:local_yt`
+        const localYts = (await getBibleLocalKV<Record<string, YoutubeVideoRef[]>>(ytKey)) ?? {}
+        localYts[songId] = nextVideos
+        await setBibleLocalKV(ytKey, localYts)
+      }
 
       if (supabase) {
         try {

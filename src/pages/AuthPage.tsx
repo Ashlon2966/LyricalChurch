@@ -1,16 +1,30 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { CheckCircle2, KeyRound, Loader2, LogIn, Mail, Sparkles, UserPlus } from 'lucide-react'
+import { CheckCircle2, KeyRound, Loader2, LogIn, Mail, Sparkles, UserPlus, WifiOff } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 
 type AuthMode = 'signin' | 'signup' | 'forgot' | 'reset'
 
 export function AuthPage() {
-  const { user, signIn, signUp, signInWithGoogle, sendPasswordReset, updatePassword, isConfigured } = useAuth()
+  const {
+    user,
+    isOnline,
+    isPasswordRecovery,
+    providersEnabled,
+    signIn,
+    signUp,
+    signInWithProvider,
+    sendPasswordReset,
+    updatePassword,
+    isConfigured,
+  } = useAuth()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
 
-  const initialMode = (searchParams.get('mode') as AuthMode) || 'signin'
+  const redirectTo = searchParams.get('redirect') || '/workspaces'
+  const initialMode = isPasswordRecovery
+    ? 'reset'
+    : ((searchParams.get('mode') as AuthMode) || 'signin')
   const [mode, setMode] = useState<AuthMode>(initialMode)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -21,17 +35,21 @@ export function AuthPage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
 
   useEffect(() => {
+    if (isPasswordRecovery) {
+      setMode('reset')
+      return
+    }
     const paramMode = searchParams.get('mode') as AuthMode | null
     if (paramMode && ['signin', 'signup', 'forgot', 'reset'].includes(paramMode)) {
       setMode(paramMode)
     }
-  }, [searchParams])
+  }, [searchParams, isPasswordRecovery])
 
   useEffect(() => {
-    if (user && mode !== 'reset') {
-      navigate('/workspaces', { replace: true })
+    if (user && mode !== 'reset' && !isPasswordRecovery) {
+      navigate(redirectTo.startsWith('/') ? redirectTo : '/workspaces', { replace: true })
     }
-  }, [user, mode, navigate])
+  }, [user, mode, isPasswordRecovery, navigate, redirectTo])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -52,7 +70,7 @@ export function AuthPage() {
             'Account created! Please check your email inbox and click the verification link before signing in.'
           )
         } else {
-          navigate('/workspaces')
+          navigate(redirectTo.startsWith('/') ? redirectTo : '/workspaces')
         }
       } else if (mode === 'forgot') {
         const res = await sendPasswordReset(email.trim())
@@ -71,10 +89,10 @@ export function AuthPage() {
     }
   }
 
-  const handleGoogle = async () => {
+  const handleOAuth = async (provider: 'google' | 'azure' | 'apple') => {
     setError(null)
     setBusy(true)
-    const res = await signInWithGoogle()
+    const res = await signInWithProvider(provider)
     if (res.error) {
       setError(res.error)
       setBusy(false)
@@ -89,18 +107,27 @@ export function AuthPage() {
             <Sparkles className="h-6 w-6" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight">
-            {mode === 'signin' && 'Welcome back to LyricalChurch'}
+            {mode === 'signin' && 'Sign in to LyricalChurch'}
             {mode === 'signup' && 'Create your LyricalChurch account'}
             {mode === 'forgot' && 'Reset your password'}
             {mode === 'reset' && 'Set a new password'}
           </h1>
           <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-            {mode === 'signin' && 'Sign in to access your church workspaces, presentations, and collaborations.'}
+            {mode === 'signin' && 'An authenticated account is required to access workspaces, songs, Bible tools, and presentations.'}
             {mode === 'signup' && 'Free forever for worship teams, churches, and Christian ministries.'}
             {mode === 'forgot' && 'Enter your account email and we will send a password reset link.'}
             {mode === 'reset' && 'Choose a strong new password for your account.'}
           </p>
         </div>
+
+        {!isOnline ? (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-300 flex items-center gap-2">
+            <WifiOff className="h-4 w-4 shrink-0" />
+            <span>
+              You are offline. New signup, password reset, and OAuth sign-in require an internet connection.
+            </span>
+          </div>
+        ) : null}
 
         {/* Mode Tabs */}
         {mode === 'signin' || mode === 'signup' ? (
@@ -233,7 +260,7 @@ export function AuthPage() {
 
           <button
             type="submit"
-            disabled={busy || !isConfigured}
+            disabled={busy || !isConfigured || (!isOnline && mode !== 'reset')}
             className="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-3 text-sm font-semibold shadow-lg shadow-[#7041A5]/25 hover:brightness-110 disabled:opacity-50 transition"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
@@ -265,22 +292,52 @@ export function AuthPage() {
         </form>
 
         {(mode === 'signin' || mode === 'signup') && (
-          <>
+          <div className="space-y-2.5">
             <div className="relative flex items-center py-1">
               <div className="flex-grow border-t border-[var(--lc-border)]" />
-              <span className="mx-3 text-[11px] uppercase text-[var(--lc-text-muted)]">or</span>
+              <span className="mx-3 text-[11px] uppercase text-[var(--lc-text-muted)]">or continue with</span>
               <div className="flex-grow border-t border-[var(--lc-border)]" />
             </div>
 
             <button
               type="button"
-              onClick={handleGoogle}
-              disabled={busy || !isConfigured}
-              className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] py-2.5 text-xs font-semibold transition disabled:opacity-50"
+              onClick={() => handleOAuth('google')}
+              disabled={busy || !isConfigured || !isOnline || !providersEnabled.google}
+              title={
+                providersEnabled.google
+                  ? 'Sign in with Google'
+                  : 'Enable Google OAuth in Supabase Auth Providers to activate'
+              }
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] py-2.5 text-xs font-semibold transition disabled:opacity-45"
             >
-              <span>Continue with Google (if enabled in Supabase)</span>
+              <span>
+                {providersEnabled.google
+                  ? 'Continue with Google'
+                  : 'Google Sign-In (Enable in Supabase Dashboard)'}
+              </span>
             </button>
-          </>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleOAuth('azure')}
+                disabled={busy || !isConfigured || !isOnline || !providersEnabled.azure}
+                title={providersEnabled.azure ? 'Continue with Microsoft' : 'Microsoft OAuth prepared (not enabled in Supabase)'}
+                className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] py-2 text-[11px] font-medium disabled:opacity-40"
+              >
+                Microsoft {providersEnabled.azure ? '' : '(Soon)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOAuth('apple')}
+                disabled={busy || !isConfigured || !isOnline || !providersEnabled.apple}
+                title={providersEnabled.apple ? 'Continue with Apple' : 'Apple OAuth prepared (not enabled in Supabase)'}
+                className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] py-2 text-[11px] font-medium disabled:opacity-40"
+              >
+                Apple {providersEnabled.apple ? '' : '(Soon)'}
+              </button>
+            </div>
+          </div>
         )}
 
         {(mode === 'forgot' || mode === 'reset') && (
@@ -293,6 +350,56 @@ export function AuthPage() {
           </button>
         )}
       </div>
+    </div>
+  )
+}
+
+export function AuthCallbackPage() {
+  const { user, loading } = useAuth()
+  const [searchParams] = useSearchParams()
+  const navigate = useNavigate()
+  const oauthError = searchParams.get('error_description') || searchParams.get('error')
+
+  useEffect(() => {
+    if (!loading && user) {
+      navigate('/workspaces', { replace: true })
+    }
+  }, [loading, user, navigate])
+
+  if (oauthError) {
+    return (
+      <div className="max-w-md mx-auto my-10 lc-card p-6 text-center space-y-4">
+        <h1 className="text-lg font-bold">Sign-In Could Not Complete</h1>
+        <p className="text-xs text-red-400">{oauthError}</p>
+        <button
+          type="button"
+          onClick={() => navigate('/auth', { replace: true })}
+          className="rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold"
+        >
+          Back to Sign In
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="max-w-md mx-auto my-12 lc-card p-8 text-center space-y-3">
+      <Loader2 className="h-7 w-7 animate-spin text-[#C4A5FF] mx-auto" />
+      <h1 className="text-base font-bold">Completing authentication...</h1>
+      <p className="text-xs text-[var(--lc-text-muted)]">
+        {loading
+          ? 'Verifying your Supabase session securely.'
+          : 'If not redirected automatically, return to the sign-in page.'}
+      </p>
+      {!loading && !user ? (
+        <button
+          type="button"
+          onClick={() => navigate('/auth', { replace: true })}
+          className="rounded-xl border border-[var(--lc-border)] px-4 py-2 text-xs font-semibold"
+        >
+          Return to Sign In
+        </button>
+      ) : null}
     </div>
   )
 }

@@ -129,10 +129,13 @@ BEGIN
   END IF;
 END $$;
 
--- Seed a few public starter templates (gradient / typography layouts)
+-- Seed a few public starter templates (idempotent by title for built-in starter templates)
 INSERT INTO public.templates (
   title, description, category, slide_count, tags, template_type, is_public, is_featured, payload
-) VALUES
+)
+SELECT v.title, v.description, v.category, v.slide_count, v.tags, v.template_type, v.is_public, v.is_featured, v.payload
+FROM (
+  VALUES
   (
     'Sanctuary Deep Violet',
     'Clean 16:9 widescreen worship lyric layout with soft violet aura and crisp serif title.',
@@ -177,4 +180,8 @@ INSERT INTO public.templates (
     TRUE,
     '{"aspectRatio":"a4_portrait","width":1240,"height":1754,"slides":[{"label":"Order of Service","background":{"type":"solid","value":"#F7F6FA"},"elements":[{"type":"text","content":"Sunday Eucharistic Celebration","fontFamily":"Lora","fontSize":56,"color":"#191920"}]}]}'::jsonb
   )
-ON CONFLICT DO NOTHING;
+) AS v(title, description, category, slide_count, tags, template_type, is_public, is_featured, payload)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.templates t
+  WHERE t.title = v.title AND t.creator_id IS NULL
+);

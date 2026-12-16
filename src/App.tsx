@@ -1,9 +1,10 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { RequireAuth } from './components/auth/RequireAuth'
 import { AppShell } from './components/layout/AppShell'
 import { AuthProvider } from './contexts/AuthContext'
 import { ThemeProvider } from './contexts/ThemeContext'
 import { AccountPage } from './pages/AccountPage'
-import { AuthPage } from './pages/AuthPage'
+import { AuthCallbackPage, AuthPage } from './pages/AuthPage'
 import { BiblePage } from './pages/BiblePage'
 import { JournalPage } from './pages/JournalPage'
 import { LandingHomePage } from './pages/LandingHomePage'
@@ -28,7 +29,7 @@ export function App() {
       <AuthProvider>
         <BrowserRouter>
           <Routes>
-            {/* Distraction-free full-screen presentation & stage routes */}
+            {/* Public / RLS-enforced live presentation & stage routes */}
             <Route path="/present/:id" element={<LivePresenterPage />} />
             <Route path="/stage/:id" element={<StageDisplayPage />} />
 
@@ -38,23 +39,27 @@ export function App() {
               element={
                 <AppShell>
                   <Routes>
+                    {/* Public Visitor / Auth / OAuth Callback / Explicit Share & Remote Routes */}
                     <Route path="/" element={<LandingHomePage />} />
-                    <Route path="/discover" element={<DiscoverPage />} />
-                    <Route path="/songs" element={<SongsLibraryPage />} />
-                    <Route path="/songs/:id" element={<SongDetailPage />} />
-                    <Route path="/bible" element={<BiblePage />} />
-                    <Route path="/studio" element={<PresentationStudioPage />} />
-                    <Route path="/service-planner" element={<ServicePlannerPage />} />
-                    <Route path="/workspaces" element={<WorkspacesPage />} />
-                    <Route path="/templates" element={<TemplatesPage />} />
-                    <Route path="/ministries" element={<MinistriesPage />} />
-                    <Route path="/quotes" element={<QuotesLibraryPage />} />
-                    <Route path="/journal" element={<JournalPage />} />
-                    <Route path="/collaboration" element={<CollaborationPage />} />
-                    <Route path="/remote/:code" element={<RemoteControlPage />} />
-                    <Route path="/share/:token" element={<SharedResourcePage />} />
-                    <Route path="/account" element={<AccountPage />} />
                     <Route path="/auth" element={<AuthPage />} />
+                    <Route path="/auth/callback" element={<AuthCallbackPage />} />
+                    <Route path="/share/:token" element={<SharedResourcePage />} />
+                    <Route path="/remote/:code" element={<RemoteControlPage />} />
+
+                    {/* Mandatory Authentication Required for All Private & App Routes */}
+                    <Route path="/discover" element={<RequireAuth><DiscoverPage /></RequireAuth>} />
+                    <Route path="/songs" element={<RequireAuth><SongsLibraryPage /></RequireAuth>} />
+                    <Route path="/songs/:id" element={<RequireAuth><SongDetailPage /></RequireAuth>} />
+                    <Route path="/bible" element={<RequireAuth><BiblePage /></RequireAuth>} />
+                    <Route path="/studio" element={<RequireAuth><PresentationStudioPage /></RequireAuth>} />
+                    <Route path="/service-planner" element={<RequireAuth><ServicePlannerPage /></RequireAuth>} />
+                    <Route path="/workspaces" element={<RequireAuth><WorkspacesPage /></RequireAuth>} />
+                    <Route path="/templates" element={<RequireAuth><TemplatesPage /></RequireAuth>} />
+                    <Route path="/ministries" element={<RequireAuth><MinistriesPage /></RequireAuth>} />
+                    <Route path="/quotes" element={<RequireAuth><QuotesLibraryPage /></RequireAuth>} />
+                    <Route path="/journal" element={<RequireAuth><JournalPage /></RequireAuth>} />
+                    <Route path="/collaboration" element={<RequireAuth><CollaborationPage /></RequireAuth>} />
+                    <Route path="/account" element={<RequireAuth><AccountPage /></RequireAuth>} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
                 </AppShell>

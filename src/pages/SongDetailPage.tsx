@@ -97,7 +97,7 @@ export function SongDetailPage() {
     setLoading(true)
     setError(null)
     try {
-      const detail = await getSongDetailUnified(id)
+      const detail = await getSongDetailUnified(id, user?.id)
       if (!detail.song) {
         setSong(null)
         setLoading(false)
@@ -171,7 +171,7 @@ export function SongDetailPage() {
         description: metaDraft.description.trim(),
         credits: metaDraft.credits.trim(),
         copyright_info: metaDraft.copyright_info.trim(),
-      })
+      }, user?.id)
       setSong(updated)
       setDisplayKey(updated.original_key || 'C')
       setEditMetaModal(false)

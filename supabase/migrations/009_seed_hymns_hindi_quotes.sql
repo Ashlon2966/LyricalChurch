@@ -92,8 +92,11 @@ BEGIN
   END IF;
 END $$;
 
--- 2. Verified Historical Public-Domain Christian Quotations
-INSERT INTO public.christian_quotes (quote_text, author, source, category, language, tags, is_public) VALUES
+-- 2. Verified Historical Public-Domain Christian Quotations (idempotent by quote_text + author)
+INSERT INTO public.christian_quotes (quote_text, author, source, category, language, tags, is_public)
+SELECT v.quote_text, v.author, v.source, v.category, v.language, v.tags, v.is_public
+FROM (
+  VALUES
   ('Thou hast made us for Thyself, O Lord, and our heart is restless until it finds its rest in Thee.', 'Augustine of Hippo', 'Confessions (c. 397 AD)', 'Prayer & Adoration', 'English', ARRAY['rest', 'adoration', 'classic'], TRUE),
   ('He who sings prays twice.', 'Traditional Christian Maxim (attributed to Augustine)', 'Early Church Tradition', 'Worship & Music', 'English', ARRAY['singing', 'worship', 'music'], TRUE),
   ('Next to the Word of God, the noble art of music is the greatest treasure in the world.', 'Martin Luther', 'Preface to Georg Rhau''s Symphoniae Iucundae (1538)', 'Worship & Music', 'English', ARRAY['music', 'worship', 'reformation'], TRUE),
@@ -102,10 +105,17 @@ INSERT INTO public.christian_quotes (quote_text, author, source, category, langu
   ('Begin your day with God; kneel down in prayer and seek His face before speaking to any other.', 'Charles H. Spurgeon', 'Morning by Morning (1865)', 'Prayer & Adoration', 'English', ARRAY['prayer', 'morning', 'devotion'], TRUE),
   ('You can give without loving, but you cannot love without giving.', 'Amy Carmichael', 'If (early 20th century)', 'Love & Discipleship', 'English', ARRAY['love', 'service'], TRUE),
   ('The will of God will never take you where the grace of God cannot keep you.', 'Traditional Christian Proverb', 'Christian Heritage', 'Faith & Grace', 'English', ARRAY['grace', 'encouragement'], TRUE)
-ON CONFLICT DO NOTHING;
+) AS v(quote_text, author, source, category, language, tags, is_public)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.christian_quotes q
+  WHERE q.quote_text = v.quote_text AND q.author = v.author
+);
 
--- 3. Built-in Worship Background Generator Assets
-INSERT INTO public.background_assets (title, category, config, is_builtin) VALUES
+-- 3. Built-in Worship Background Generator Assets (idempotent by title for built-ins)
+INSERT INTO public.background_assets (title, category, config, is_builtin)
+SELECT v.title, v.category, v.config, v.is_builtin
+FROM (
+  VALUES
   ('Sanctuary Violet Aura', 'Sanctuary', '{"type":"gradient","value":"radial-gradient(circle at 22% 18%, #7041A5 0%, #24163b 45%, #101014 100%)","overlayOpacity":0.25}'::jsonb, TRUE),
   ('Midnight Cathedral Glow', 'Light Effects', '{"type":"gradient","value":"linear-gradient(135deg, #101014 0%, #2D184E 50%, #191920 100%)","overlayOpacity":0.2}'::jsonb, TRUE),
   ('Dawn Over Mountains', 'Mountains', '{"type":"gradient","value":"linear-gradient(180deg, #1E1B4B 0%, #5B21B6 48%, #31102F 100%)","overlayOpacity":0.3}'::jsonb, TRUE),
@@ -113,4 +123,8 @@ INSERT INTO public.background_assets (title, category, config, is_builtin) VALUE
   ('Heavenly Sky Clouds', 'Sky', '{"type":"gradient","value":"radial-gradient(ellipse at top, #8B5CF6 0%, #312E81 45%, #0F1016 100%)","overlayOpacity":0.25}'::jsonb, TRUE),
   ('Warm Candlelight Gold', 'Adoration', '{"type":"gradient","value":"radial-gradient(circle at 50% 35%, #78350F 0%, #271711 55%, #101014 100%)","overlayOpacity":0.3}'::jsonb, TRUE),
   ('Parchment Liturgy Light', 'Print & Light', '{"type":"solid","value":"#F7F6FA","overlayOpacity":0}'::jsonb, TRUE)
-ON CONFLICT DO NOTHING;
+) AS v(title, category, config, is_builtin)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.background_assets b
+  WHERE b.title = v.title AND b.is_builtin = TRUE
+);

@@ -71,8 +71,9 @@ export function PdfBookReader({
         if (cancelled) return
         setPdfDoc(doc)
         setNumPages(doc.numPages)
-        const savedPage = await getBibleLocalKV<number>(`pdf_last_page:${editionId}`)
-        const savedBm = await getBibleLocalKV<number[]>(`pdf_bookmarks:${editionId}`)
+        const scope = user?.id ? `${editionId}:${user.id}` : editionId
+        const savedPage = await getBibleLocalKV<number>(`pdf_last_page:${scope}`)
+        const savedBm = await getBibleLocalKV<number[]>(`pdf_bookmarks:${scope}`)
         if (savedBm) setBookmarks(savedBm)
         if (savedPage && savedPage >= 1 && savedPage <= doc.numPages) {
           setPageNum(savedPage)
@@ -95,13 +96,14 @@ export function PdfBookReader({
       cancelled = true
       void task.destroy()
     }
-  }, [pdfUrl, editionId])
+  }, [pdfUrl, editionId, user?.id])
 
   useEffect(() => {
     if (!pdfDoc) return
     let cancelled = false
     setRendering(true)
-    void setBibleLocalKV(`pdf_last_page:${editionId}`, pageNum)
+    const scope = user?.id ? `${editionId}:${user.id}` : editionId
+    void setBibleLocalKV(`pdf_last_page:${scope}`, pageNum)
 
     const renderPageToCanvas = async (targetPage: number, canvas: HTMLCanvasElement | null) => {
       if (!canvas || targetPage < 1 || targetPage > pdfDoc.numPages) {
@@ -145,7 +147,7 @@ export function PdfBookReader({
     return () => {
       cancelled = true
     }
-  }, [pdfDoc, pageNum, zoom, mode, editionId])
+  }, [pdfDoc, pageNum, zoom, mode, editionId, user?.id])
 
   const step = mode === 'book' ? 2 : 1
 
@@ -179,10 +181,11 @@ export function PdfBookReader({
   }
 
   const toggleBookmark = async () => {
+    const scope = user?.id ? `${editionId}:${user.id}` : editionId
     const exists = bookmarks.includes(pageNum)
     const next = exists ? bookmarks.filter((p) => p !== pageNum) : [...bookmarks, pageNum].sort((a, b) => a - b)
     setBookmarks(next)
-    await setBibleLocalKV(`pdf_bookmarks:${editionId}`, next)
+    await setBibleLocalKV(`pdf_bookmarks:${scope}`, next)
   }
 
   const sendToPresentation = async () => {

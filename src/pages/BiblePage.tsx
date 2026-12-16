@@ -76,7 +76,9 @@ export function BiblePage() {
   const navigate = useNavigate()
 
   const [translation, setTranslation] = useState<'KJV' | 'BBE'>('KJV')
-  const [pdfEdition, setPdfEdition] = useState<'none' | 'povitr' | 'holy_bible'>('none')
+  const [pdfEdition, setPdfEdition] = useState<'none' | 'povitr' | 'holy_bible' | 'custom'>('none')
+  const [customPdfUrl, setCustomPdfUrl] = useState<string>('')
+  const [customPdfName, setCustomPdfName] = useState<string>('')
   const [parallelMode, setParallelMode] = useState(false)
   const [booksData, setBooksData] = useState<BibleBookData[] | null>(null)
   const [parallelData, setParallelData] = useState<BibleBookData[] | null>(null)
@@ -143,9 +145,10 @@ export function BiblePage() {
     loadBibleTranslation(other).then((d) => setParallelData(d))
   }, [parallelMode, translation])
 
-  // Load personal state from IndexedDB
+  // Load personal state from IndexedDB (strictly scoped to authenticated user)
   useEffect(() => {
-    const scope = user?.id || 'guest'
+    if (!user?.id) return
+    const scope = user.id
     Promise.all([
       getBibleLocalKV<string[]>(`bookmarks:${scope}`),
       getBibleLocalKV<Record<string, string>>(`highlights:${scope}`),
@@ -179,9 +182,10 @@ export function BiblePage() {
     return book?.chapters?.[chapter - 1] ?? []
   }, [parallelData, bookId, chapter])
 
-  // Track reading history
+  // Track reading history (strictly scoped to authenticated user)
   useEffect(() => {
-    const scope = user?.id || 'guest'
+    if (!user?.id) return
+    const scope = user.id
     const entry: ReadingHistoryItem = {
       bookId,
       bookName: currentBookMeta.name,
@@ -240,8 +244,9 @@ export function BiblePage() {
   }
 
   const toggleBookmark = async (v: number) => {
+    if (!user?.id) return
     const key = `${bookId}:${chapter}:${v}`
-    const scope = user?.id || 'guest'
+    const scope = user.id
     const exists = bookmarks.includes(key)
     const next = exists ? bookmarks.filter((b) => b !== key) : [...bookmarks, key]
     setBookmarks(next)
@@ -270,8 +275,9 @@ export function BiblePage() {
   }
 
   const applyHighlight = async (v: number, hex: string | null) => {
+    if (!user?.id) return
     const key = `${bookId}:${chapter}:${v}`
-    const scope = user?.id || 'guest'
+    const scope = user.id
     const next = { ...highlights }
     if (!hex) delete next[key]
     else next[key] = hex
@@ -302,8 +308,8 @@ export function BiblePage() {
 
   const handleSaveNote = async (e: FormEvent) => {
     e.preventDefault()
-    if (!noteInput.trim()) return
-    const scope = user?.id || 'guest'
+    if (!noteInput.trim() || !user?.id) return
+    const scope = user.id
     const item: BibleNoteItem = {
       id: crypto.randomUUID(),
       refKey: `${bookId}:${chapter}:${noteVerseTarget}`,
@@ -330,8 +336,9 @@ export function BiblePage() {
   }
 
   const toggleChapterComplete = async (bId: number, chap: number) => {
+    if (!user?.id) return
     const key = `${bId}:${chap}`
-    const scope = user?.id || 'guest'
+    const scope = user.id
     const next = completedChapters.includes(key)
       ? completedChapters.filter((k) => k !== key)
       : [...completedChapters, key]
@@ -526,11 +533,11 @@ export function BiblePage() {
             </div>
           </div>
 
-          {/* Edition Quick Switcher (includes Povitr Pustok Konkani & Holy Bible PDF) */}
+          {/* Edition Quick Switcher (includes Povitr Pustok Konkani, Holy Bible PDF & local PDF loader) */}
           <div className="flex flex-wrap items-center gap-2">
             {[
               { id: 'kjv', label: 'KJV (English Text)', active: pdfEdition === 'none' && translation === 'KJV', onClick: () => { setPdfEdition('none'); setTranslation('KJV') } },
-              { id: 'bbe', label: 'BBE (Basic English)', active: pdfEdition === 'none' && translation === 'BBE', onClick: () => { setPdfEdition('none'); setTranslation('BBE') } },
+              { id: 'bbe', label: 'BBE (US Public Domain)', active: pdfEdition === 'none' && translation === 'BBE', onClick: () => { setPdfEdition('none'); setTranslation('BBE') } },
               { id: 'povitr', label: 'Povitr Pustok (Konkani PDF)', active: pdfEdition === 'povitr', onClick: () => setPdfEdition('povitr') },
               { id: 'holy_pdf', label: 'The Holy Bible (PDF)', active: pdfEdition === 'holy_bible', onClick: () => setPdfEdition('holy_bible') },
             ].map((ed) => (
@@ -547,7 +554,28 @@ export function BiblePage() {
                 {ed.label}
               </button>
             ))}
+            <label className="rounded-xl px-3.5 py-2 text-xs font-semibold border border-[var(--lc-border)] bg-[var(--lc-surface)] hover:border-[#8B5CF6] cursor-pointer">
+              Open Local Bible PDF
+              <input
+                type="file"
+                accept=".pdf"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (!file) return
+                  if (customPdfUrl) URL.revokeObjectURL(customPdfUrl)
+                  setCustomPdfUrl(URL.createObjectURL(file))
+                  setCustomPdfName(file.name.replace(/\.pdf$/i, ''))
+                  setPdfEdition('custom')
+                }}
+              />
+            </label>
           </div>
+          {pdfEdition === 'povitr' ? (
+            <p className="text-[11px] text-amber-300/90">
+              Licensing Notice: <strong>Povitr Pustok</strong> (Roman-script Konkani) copyright belongs to the Archdiocese of Goa / Diocesan Centre for Biblical Apostolate (DCBA). Use locally/for personal study; obtain DCBA permission before public web redistribution.
+            </p>
+          ) : null}
 
           {/* Verse of the Day */}
           {votd.text ? (
@@ -674,10 +702,22 @@ export function BiblePage() {
       {/* Main Layout: Reader + Study Tools */}
       {pdfEdition !== 'none' ? (
         <PdfBookReader
-          pdfUrl={pdfEdition === 'povitr' ? '/bible/pdfs/povitr-pustok.pdf' : '/bible/pdfs/the-holy-bible.pdf'}
-          editionId={pdfEdition}
-          title={pdfEdition === 'povitr' ? 'Povitr Pustok' : 'The Holy Bible'}
-          languageLabel={pdfEdition === 'povitr' ? 'Konkani' : 'English PDF'}
+          pdfUrl={
+            pdfEdition === 'custom'
+              ? customPdfUrl
+              : pdfEdition === 'povitr'
+                ? '/bible/pdfs/povitr-pustok.pdf'
+                : '/bible/pdfs/the-holy-bible.pdf'
+          }
+          editionId={pdfEdition === 'custom' ? `custom:${customPdfName}` : pdfEdition}
+          title={
+            pdfEdition === 'custom'
+              ? customPdfName || 'Local Bible PDF'
+              : pdfEdition === 'povitr'
+                ? 'Povitr Pustok'
+                : 'The Holy Bible'
+          }
+          languageLabel={pdfEdition === 'povitr' ? 'Konkani' : pdfEdition === 'custom' ? 'Local File' : 'English PDF'}
           mode={readingMode}
         />
       ) : (

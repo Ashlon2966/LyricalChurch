@@ -269,7 +269,7 @@ export function PresentationStudioPage() {
 
     const init = async () => {
       if (deckIdParam) {
-        const found = await fetchDeckById(deckIdParam)
+        const found = await fetchDeckById(deckIdParam, user?.id)
         if (found && found.slides.length > 0) {
           setDeck(found)
           setActiveSlideIdx(0)
@@ -278,7 +278,7 @@ export function PresentationStudioPage() {
       }
 
       if (songIdParam) {
-        const detail = await getSongDetailUnified(songIdParam)
+        const detail = await getSongDetailUnified(songIdParam, user?.id)
         if (detail.song) {
           const song = detail.song
           const titleSlide = createDefaultSlide(
@@ -364,9 +364,9 @@ export function PresentationStudioPage() {
         }
       }
 
-      const lastId = getActiveDeckId()
+      const lastId = getActiveDeckId(user?.id)
       if (lastId) {
-        const prev = await fetchDeckById(lastId)
+        const prev = await fetchDeckById(lastId, user?.id)
         if (prev && prev.slides.length > 0) setDeck(prev)
       }
     }
@@ -741,7 +741,7 @@ export function PresentationStudioPage() {
           <button
             type="button"
             onClick={async () => {
-              setRecentDecks(await listAllDecks())
+              setRecentDecks(await listAllDecks(user?.id))
               setDecksDrawerOpen(true)
             }}
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 text-xs font-medium hover:border-[#8B5CF6]"

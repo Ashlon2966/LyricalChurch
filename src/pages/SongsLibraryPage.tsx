@@ -45,7 +45,7 @@ export function SongsLibraryPage() {
     setLoading(true)
     setError(null)
     try {
-      const list = await listSongsUnified()
+      const list = await listSongsUnified(user?.id)
       if (sort === 'recent') {
         list.sort((a, b) => b.created_at.localeCompare(a.created_at))
       }
@@ -55,7 +55,7 @@ export function SongsLibraryPage() {
     } finally {
       setLoading(false)
     }
-  }, [sort])
+  }, [sort, user?.id])
 
   useEffect(() => {
     void fetchSongs()
