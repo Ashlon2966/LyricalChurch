@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { BookFlipReader } from '../components/bible/BookFlipReader'
+import { BibleProgressSection } from '../components/bible/BibleProgressSection'
 import { PdfBookReader } from '../components/bible/PdfBookReader'
 import { ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
@@ -37,7 +38,11 @@ import {
   type BibleBookData,
   type BibleSearchHit,
 } from '../lib/bible'
-import { loadSavedBibleProgress, saveBibleProgress } from '../lib/bibleProgress'
+import {
+  buildBibleProfileSummary,
+  loadSavedBibleProgress,
+  saveBibleProgress,
+} from '../lib/bibleProgress'
 import { supabase } from '../lib/supabase'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
 import { appSyncCoordinator } from '../services/syncEngine'
@@ -320,12 +325,14 @@ export function BiblePage() {
       let mergedBm = bm ?? []
       let mergedHl = hl ?? {}
       let mergedNt = nt ?? []
+      let mergedCompleted = pl ?? []
+      let mergedHist = hist ?? []
       if (pl) setCompletedChapters(pl)
       if (hist) setHistory(hist)
 
       if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
         try {
-          const [bmRes, hlRes, ntRes] = await Promise.all([
+          const [bmRes, hlRes, ntRes, progRes, histRes] = await Promise.all([
             supabase.from('bible_bookmarks').select('book_id, chapter, verse').eq('user_id', scope),
             supabase.from('bible_highlights').select('book_id, chapter, verse, color').eq('user_id', scope),
             supabase
@@ -333,7 +340,48 @@ export function BiblePage() {
               .select('id, translation_code, book_id, chapter, verse_start, note_text, created_at')
               .eq('user_id', scope)
               .order('created_at', { ascending: false }),
+            supabase.from('bible_reading_progress').select('book_id, chapter').eq('user_id', scope),
+            supabase
+              .from('bible_reading_history')
+              .select('translation_code, book_id, chapter, visited_at')
+              .eq('user_id', scope)
+              .order('visited_at', { ascending: false })
+              .limit(20),
           ])
+
+          if (progRes.data && progRes.data.length > 0) {
+            const progSet = new Set(mergedCompleted)
+            for (const r of progRes.data) {
+              progSet.add(`${r.book_id}:${r.chapter}`)
+            }
+            mergedCompleted = Array.from(progSet)
+            setCompletedChapters(mergedCompleted)
+            await setBibleLocalKV(`plans:${scope}`, mergedCompleted)
+          }
+
+          if (histRes.data && histRes.data.length > 0) {
+            const cloudHist: ReadingHistoryItem[] = histRes.data.map((r) => {
+              const meta = BIBLE_BOOKS.find((b) => b.id === Number(r.book_id))
+              return {
+                bookId: Number(r.book_id),
+                bookName: meta?.name || 'Book',
+                chapter: Number(r.chapter),
+                translation: (r.translation_code as string) || 'KJV',
+                visitedAt: r.visited_at as string,
+              }
+            })
+            const seen = new Set<string>()
+            const combined: ReadingHistoryItem[] = []
+            for (const h of [...mergedHist, ...cloudHist]) {
+              const k = `${h.bookId}:${h.chapter}:${h.translation}`
+              if (seen.has(k)) continue
+              seen.add(k)
+              combined.push(h)
+            }
+            mergedHist = combined.sort((a, b) => b.visitedAt.localeCompare(a.visitedAt)).slice(0, 20)
+            setHistory(mergedHist)
+            await setBibleLocalKV(`history:${scope}`, mergedHist)
+          }
 
           if (bmRes.data) {
             const bmSet = new Set(bmRes.data.map((r) => `${r.book_id}:${r.chapter}:${r.verse}`))
@@ -441,8 +489,19 @@ export function BiblePage() {
       void setBibleLocalKV(`history:${scope}`, next)
       return next
     })
+    if (supabase && typeof navigator !== 'undefined' && navigator.onLine && progressReady) {
+      void supabase
+        .from('bible_reading_history')
+        .insert({
+          user_id: scope,
+          translation_code: translation,
+          book_id: bookId,
+          chapter,
+        })
+        .then(() => {}, () => {})
+    }
     setSelectedVerses(new Set())
-  }, [bookId, chapter, translation, currentBookMeta.name, user])
+  }, [bookId, chapter, translation, currentBookMeta.name, user, progressReady])
 
   const votd = useMemo(() => {
     const ref = getVerseOfTheDayRef()
@@ -569,11 +628,56 @@ export function BiblePage() {
     if (!user?.id) return
     const key = `${bId}:${chap}`
     const scope = user.id
-    const next = completedChapters.includes(key)
+    const alreadyDone = completedChapters.includes(key)
+    const next = alreadyDone
       ? completedChapters.filter((k) => k !== key)
       : [...completedChapters, key]
     setCompletedChapters(next)
     await setBibleLocalKV(`plans:${scope}`, next)
+
+    const bookMeta = BIBLE_BOOKS.find((b) => b.id === bId)
+    if (bookMeta) {
+      const countInBook = next.filter((k) => k.startsWith(`${bId}:`)).length
+      showToast(
+        alreadyDone
+          ? `Unmarked ${bookMeta.name} ${chap} as read.`
+          : `Marked ${bookMeta.name} ${chap} as read (${countInBook}/${bookMeta.chaptersCount} chapters).`,
+        'success'
+      )
+    }
+
+    if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        if (alreadyDone) {
+          await supabase
+            .from('bible_reading_progress')
+            .delete()
+            .eq('user_id', scope)
+            .eq('book_id', bId)
+            .eq('chapter', chap)
+            .is('plan_id', null)
+        } else {
+          const { data: existing } = await supabase
+            .from('bible_reading_progress')
+            .select('id')
+            .eq('user_id', scope)
+            .eq('book_id', bId)
+            .eq('chapter', chap)
+            .is('plan_id', null)
+            .maybeSingle()
+          if (!existing) {
+            await supabase.from('bible_reading_progress').insert({
+              user_id: scope,
+              plan_id: null,
+              book_id: bId,
+              chapter: chap,
+            })
+          }
+        }
+      } catch {
+        // Keep IndexedDB progress intact offline
+      }
+    }
   }
 
   const toggleReadAloud = () => {
@@ -896,6 +1000,19 @@ export function BiblePage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => void toggleChapterComplete(bookId, chapter)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+              completedChapters.includes(`${bookId}:${chapter}`)
+                ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
+                : 'border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 text-[#C4A5FF]'
+            }`}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {completedChapters.includes(`${bookId}:${chapter}`) ? 'Chapter Read ✓' : 'Mark as Read'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setParallelMode((p) => !p)}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
               parallelMode ? 'border-[#8B5CF6] bg-[#7041A5]/20 text-[#C4A5FF]' : 'border-[var(--lc-border)]'
@@ -1156,6 +1273,18 @@ export function BiblePage() {
                           ) : null}
                           <button
                             type="button"
+                            onClick={() =>
+                              navigate(
+                                `/journal?ref=${encodeURIComponent(`${currentBookMeta.name} ${chapter}:${v.verse}`)}&excerpt=${encodeURIComponent(v.text)}`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-current/20 px-2 py-0.5 text-[11px] hover:border-[#8B5CF6]"
+                          >
+                            <PenLine className="h-3 w-3" />
+                            Journal
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => toggleBookmark(v.verse)}
                             className="ml-auto inline-flex items-center gap-1 rounded-lg border border-current/20 px-2 py-0.5 text-[11px]"
                           >
@@ -1169,7 +1298,7 @@ export function BiblePage() {
                 })}
               </div>
 
-              <div className="pt-4 border-t border-current/10 flex items-center justify-between text-xs font-sans">
+              <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-2 text-xs font-sans">
                 <button
                   type="button"
                   onClick={() => {
@@ -1180,7 +1309,21 @@ export function BiblePage() {
                 >
                   ← Previous Chapter
                 </button>
-                <span className="text-[11px] opacity-70">{currentTranslationMeta.attribution}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void toggleChapterComplete(bookId, chapter)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 font-semibold transition ${
+                      completedChapters.includes(`${bookId}:${chapter}`)
+                        ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
+                        : 'border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 text-[#C4A5FF]'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {completedChapters.includes(`${bookId}:${chapter}`) ? 'Marked as Read ✓' : 'Mark Chapter as Read'}
+                  </button>
+                  <span className="text-[11px] opacity-70">{currentTranslationMeta.attribution}</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -1372,7 +1515,16 @@ export function BiblePage() {
               ) : null}
 
               {sideTab === 'history' ? (
-                <div className="space-y-2 max-h-96 overflow-y-auto text-xs">
+                <div className="space-y-3 max-h-[460px] overflow-y-auto text-xs pr-1">
+                  <BibleProgressSection
+                    compact
+                    summary={buildBibleProfileSummary({
+                      progress: { translation, bookId, chapter, readingMode },
+                      completedChapterKeys: completedChapters,
+                      history,
+                      shareOnProfile: true,
+                    })}
+                  />
                   {history.map((h, i) => (
                     <button
                       key={`${h.bookId}-${h.chapter}-${i}`}

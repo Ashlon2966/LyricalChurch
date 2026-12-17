@@ -7,22 +7,29 @@ import {
   Copy,
   GripVertical,
   Loader2,
+  Music2,
   Plus,
   Presentation,
   Save,
+  Search,
   Trash2,
+  X,
 } from 'lucide-react'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { validateRequiredText } from '../lib/formValidation'
+import { blocksToStudioSlides, parseLyricsToBlocks } from '../lib/lyricSplitter'
+import { expandSongSectionsByArrangement } from '../lib/songArrangement'
 import { supabase } from '../lib/supabase'
 import { formatSaveOutcomeMessage, isQuotaExceededError } from '../lib/toastMessages'
 import { WORSHIP_OCCASIONS } from '../lib/utils'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
+import { getSongDetailUnified, listSongsUnified } from '../services/songStore'
 import { persistDeck } from '../services/studioStore'
 import { appSyncCoordinator } from '../services/syncEngine'
-import { createDefaultSlide, type PresentationDeck } from '../types/studio'
+import type { Song } from '../types/database'
+import { createDefaultSlide, type PresentationDeck, type StudioSlide } from '../types/studio'
 
 type ServiceItemType =
   | 'welcome'
@@ -40,6 +47,7 @@ interface ServicePlanItemDraft {
   itemType: ServiceItemType
   title: string
   durationMinutes: number
+  songId?: string | null
   bibleReference: string
   assignedTo: string
   notes: string
@@ -97,6 +105,10 @@ export function ServicePlannerPage() {
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [songPickerOpen, setSongPickerOpen] = useState(false)
+  const [librarySongs, setLibrarySongs] = useState<Song[]>([])
+  const [songSearch, setSongSearch] = useState('')
+  const [generatingSlides, setGeneratingSlides] = useState(false)
 
   const loadPlans = useCallback(async () => {
     setLoading(true)
@@ -137,6 +149,7 @@ export function ServicePlannerPage() {
               itemType: (it.item_type as ServiceItemType) || 'custom',
               title: (it.title as string) || 'Section',
               durationMinutes: Number(it.duration_minutes) || 5,
+              songId: (it.song_id as string | null) ?? null,
               bibleReference: (it.bible_reference as string) || '',
               assignedTo: (it.assigned_to as string) || '',
               notes: (it.notes as string) || '',
@@ -340,34 +353,99 @@ export function ServicePlannerPage() {
     setActiveId(copy.id)
   }
 
-  const generateServicePresentation = async () => {
-    if (!activePlan) return
-    const slides = activePlan.items.map((item, idx) => {
-      const s = createDefaultSlide(
-        `${idx + 1}. ${item.title}`,
-        item.title,
-        [item.bibleReference, item.assignedTo, `${item.durationMinutes} min`].filter(Boolean).join(' • ')
-      )
-      s.speakerNotes = item.notes
-      return s
-    })
-    const deck: PresentationDeck = {
-      id: crypto.randomUUID(),
-      title: activePlan.title,
-      contentCategory: 'event_info',
-      aspectRatio: '16:9',
-      width: 1920,
-      height: 1080,
-      unit: 'px',
-      headerFooter: {
-        showHeader: true,
-        eventName: `${activePlan.occasion} • ${activePlan.serviceDate}`,
-      },
-      slides,
-      updatedAt: new Date().toISOString(),
+  const openSongPicker = async () => {
+    setSongPickerOpen(true)
+    if (librarySongs.length === 0) {
+      setLibrarySongs(await listSongsUnified(user?.id))
     }
-    await persistDeck(deck, user?.id)
-    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  const addSongFromLibrary = (song: Song) => {
+    updateActivePlan((p) => ({
+      ...p,
+      items: [
+        ...p.items,
+        {
+          id: crypto.randomUUID(),
+          itemType: 'worship_song',
+          title: `${song.title} (${song.original_key || 'C'})`,
+          durationMinutes: 5,
+          songId: song.slug || song.id,
+          bibleReference: song.bible_references || '',
+          assignedTo: song.artist_name || 'Worship Team',
+          notes: `Key: ${song.original_key || 'C'}${song.tempo_bpm ? ` • ${song.tempo_bpm} BPM` : ''}`,
+        },
+      ],
+    }))
+    setSongPickerOpen(false)
+    showToast(`Added "${song.title}" to service setlist.`, 'success')
+  }
+
+  const filteredSongs = useMemo(() => {
+    const q = songSearch.trim().toLowerCase()
+    if (!q) return librarySongs.slice(0, 40)
+    return librarySongs
+      .filter(
+        (s) =>
+          s.title.toLowerCase().includes(q) ||
+          s.artist_name.toLowerCase().includes(q) ||
+          s.original_key.toLowerCase().includes(q)
+      )
+      .slice(0, 40)
+  }, [librarySongs, songSearch])
+
+  const generateServicePresentation = async () => {
+    if (!activePlan || generatingSlides) return
+    setGeneratingSlides(true)
+    try {
+      const slides: StudioSlide[] = []
+      for (let idx = 0; idx < activePlan.items.length; idx += 1) {
+        const item = activePlan.items[idx]
+        const titleSlide = createDefaultSlide(
+          `${idx + 1}. ${item.title}`,
+          item.title,
+          [item.bibleReference, item.assignedTo, `${item.durationMinutes} min`].filter(Boolean).join(' • ')
+        )
+        titleSlide.speakerNotes = item.notes
+        slides.push(titleSlide)
+
+        if (item.songId) {
+          try {
+            const detail = await getSongDetailUnified(item.songId, user?.id)
+            if (detail.sections.length > 0) {
+              const arranged = expandSongSectionsByArrangement(detail.sections, detail.arrangement)
+              const raw = arranged
+                .map((entry) => `[${entry.section.section_label}]\n${entry.section.content}`)
+                .join('\n\n')
+              const lyricSlides = blocksToStudioSlides(parseLyricsToBlocks(raw), 3)
+              slides.push(...lyricSlides)
+            }
+          } catch {
+            // Keep title slide if individual song expansion fails
+          }
+        }
+      }
+
+      const deck: PresentationDeck = {
+        id: crypto.randomUUID(),
+        title: activePlan.title,
+        contentCategory: 'event_info',
+        aspectRatio: '16:9',
+        width: 1920,
+        height: 1080,
+        unit: 'px',
+        headerFooter: {
+          showHeader: true,
+          eventName: `${activePlan.occasion} • ${activePlan.serviceDate}`,
+        },
+        slides,
+        updatedAt: new Date().toISOString(),
+      }
+      await persistDeck(deck, user?.id)
+      navigate(`/studio?deck=${deck.id}`)
+    } finally {
+      setGeneratingSlides(false)
+    }
   }
 
   if (loading) return <LoadingState label="Loading Service Planner..." />
@@ -407,10 +485,11 @@ export function ServicePlannerPage() {
           </button>
           <button
             type="button"
+            disabled={generatingSlides}
             onClick={generateServicePresentation}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-3 py-2 text-xs font-semibold hover:bg-[#7041A5]/30"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-3 py-2 text-xs font-semibold hover:bg-[#7041A5]/30 disabled:opacity-50"
           >
-            <Presentation className="h-3.5 w-3.5" /> Generate Slides
+            <Presentation className="h-3.5 w-3.5" /> {generatingSlides ? 'Building...' : 'Generate Slides'}
           </button>
           <button
             type="button"
@@ -495,6 +574,13 @@ export function ServicePlannerPage() {
           </div>
 
           <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => void openSongPicker()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/55 bg-[#7041A5]/20 hover:bg-[#7041A5]/30 px-2.5 py-1.5 text-[11px] font-semibold text-[#C4A5FF]"
+            >
+              <Music2 className="h-3 w-3" /> + Song from Library
+            </button>
             {ITEM_TYPE_LABELS.map((it) => (
               <button
                 key={it.value}
@@ -616,6 +702,61 @@ export function ServicePlannerPage() {
           </div>
         </section>
       </div>
+
+      {/* Add Song from Library Modal */}
+      {songPickerOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-lg w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <Music2 className="h-4 w-4 text-[#C4A5FF]" />
+                Add Worship Song to Setlist
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSongPickerOpen(false)}
+                className="p-1 text-[var(--lc-text-muted)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--lc-text-muted)]" />
+              <input
+                type="search"
+                value={songSearch}
+                onChange={(e) => setSongSearch(e.target.value)}
+                placeholder="Search song title, artist, or key..."
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
+              />
+            </div>
+            <div className="max-h-72 overflow-y-auto space-y-2 text-xs">
+              {filteredSongs.length === 0 ? (
+                <p className="text-center text-[var(--lc-text-muted)] py-6">No matching worship songs found.</p>
+              ) : (
+                filteredSongs.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => addSongFromLibrary(s)}
+                    className="w-full text-left rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2 transition"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold truncate">{s.title}</p>
+                      <p className="text-[11px] text-[var(--lc-text-muted)] truncate">
+                        {s.artist_name} • {s.language}
+                      </p>
+                    </div>
+                    <span className="rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-1 font-mono font-bold shrink-0">
+                      {s.original_key || 'C'}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

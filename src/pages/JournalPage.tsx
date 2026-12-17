@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
-import { BookHeart, Lock, Plus, Search, Share2, Trash2 } from 'lucide-react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { BookHeart, Download, Edit3, Lock, Plus, Presentation, Save, Search, Share2, Trash2, X } from 'lucide-react'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
@@ -8,7 +8,9 @@ import { validateRequiredText } from '../lib/formValidation'
 import { supabase } from '../lib/supabase'
 import { formatSaveOutcomeMessage, isQuotaExceededError } from '../lib/toastMessages'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
+import { persistDeck } from '../services/studioStore'
 import { appSyncCoordinator } from '../services/syncEngine'
+import { createDefaultSlide, type PresentationDeck } from '../types/studio'
 
 interface JournalEntry {
   id: string
@@ -22,19 +24,34 @@ interface JournalEntry {
   remoteUpdatedAt?: string | null
 }
 
+function parseJournalBodyWithRef(rawBody: string): { scriptureRef: string; body: string } {
+  const match = rawBody.match(/^\[([^\]]{1,120})\]\r?\n\r?\n([\s\S]*)$/)
+  if (match) {
+    return { scriptureRef: match[1].trim(), body: match[2] }
+  }
+  return { scriptureRef: '', body: rawBody }
+}
+
 export function JournalPage() {
   const { user } = useAuth()
   const { showToast } = useToast()
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const [entries, setEntries] = useState<JournalEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [search, setSearch] = useState('')
   const [filterType, setFilterType] = useState('All')
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest' | 'title_asc' | 'title_desc'>('newest')
 
-  const [title, setTitle] = useState('')
-  const [body, setBody] = useState('')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [title, setTitle] = useState(() => {
+    const ref = searchParams.get('ref')
+    return ref ? `Reflection on ${ref}` : ''
+  })
+  const [body, setBody] = useState(() => searchParams.get('excerpt') || '')
   const [entryType, setEntryType] = useState<JournalEntry['entryType']>('reflection')
-  const [scriptureRef, setScriptureRef] = useState('')
+  const [scriptureRef, setScriptureRef] = useState(() => searchParams.get('ref') || '')
   const [tagsInput, setTagsInput] = useState('')
   const [isPrivate, setIsPrivate] = useState(true)
 
@@ -60,12 +77,13 @@ export function JournalPage() {
         if (data) {
           const remoteMap = new Map<string, JournalEntry>()
           for (const r of data) {
+            const parsed = parseJournalBodyWithRef((r.body as string) || '')
             remoteMap.set(r.id as string, {
               id: r.id as string,
               title: r.title as string,
-              body: r.body as string,
+              body: parsed.body,
               entryType: (r.entry_type as JournalEntry['entryType']) || 'reflection',
-              scriptureRef: '',
+              scriptureRef: parsed.scriptureRef,
               tags: (r.tags as string[]) || [],
               isPrivate: Boolean(r.is_private),
               createdAt: r.created_at as string,
@@ -107,8 +125,9 @@ export function JournalPage() {
     }
     setSaving(true)
     try {
+      const existing = editingId ? entries.find((entry) => entry.id === editingId) : null
       const item: JournalEntry = {
-        id: crypto.randomUUID(),
+        id: existing ? existing.id : crypto.randomUUID(),
         title: titleCheck.value,
         body: body.trim(),
         entryType,
@@ -118,10 +137,12 @@ export function JournalPage() {
           .map((t) => t.trim())
           .filter(Boolean),
         isPrivate,
-        createdAt: new Date().toISOString(),
-        remoteUpdatedAt: null,
+        createdAt: existing ? existing.createdAt : new Date().toISOString(),
+        remoteUpdatedAt: existing?.remoteUpdatedAt ?? null,
       }
-      const next = [item, ...entries]
+      const next = existing
+        ? entries.map((entry) => (entry.id === existing.id ? item : entry))
+        : [item, ...entries]
       const cacheRes = await setBibleLocalKV(`journal:${user.id}`, next)
       if (!cacheRes.ok) {
         const outcome = formatSaveOutcomeMessage({
@@ -139,7 +160,7 @@ export function JournalPage() {
         entityType: 'journal_entry',
         recordId: item.id,
         operationType: 'upsert',
-        baseUpdatedAt: null,
+        baseUpdatedAt: existing?.remoteUpdatedAt ?? null,
         payload: {
           title: item.title,
           body: item.scriptureRef ? `[${item.scriptureRef}]\n\n${item.body}` : item.body,
@@ -158,6 +179,7 @@ export function JournalPage() {
       })
       showToast(outcome.text, outcome.tone)
 
+      setEditingId(null)
       setTitle('')
       setBody('')
       setScriptureRef('')
@@ -165,6 +187,63 @@ export function JournalPage() {
     } finally {
       setSaving(false)
     }
+  }
+
+  const startEditingEntry = (entry: JournalEntry) => {
+    setEditingId(entry.id)
+    setTitle(entry.title)
+    setBody(entry.body)
+    setEntryType(entry.entryType)
+    setScriptureRef(entry.scriptureRef)
+    setTagsInput(entry.tags.join(', '))
+    setIsPrivate(entry.isPrivate)
+  }
+
+  const cancelEditing = () => {
+    setEditingId(null)
+    setTitle('')
+    setBody('')
+    setScriptureRef('')
+    setTagsInput('')
+    setIsPrivate(true)
+  }
+
+  const turnEntryIntoSlides = async (entry: JournalEntry) => {
+    const slide = createDefaultSlide(
+      entry.title,
+      entry.title,
+      `${entry.scriptureRef ? `${entry.scriptureRef}\n\n` : ''}${entry.body.slice(0, 420)}`
+    )
+    const deck: PresentationDeck = {
+      id: crypto.randomUUID(),
+      title: entry.title,
+      contentCategory: 'sermon_notes',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      unit: 'px',
+      headerFooter: { showFooter: Boolean(entry.scriptureRef), eventName: entry.scriptureRef },
+      slides: [slide],
+      updatedAt: new Date().toISOString(),
+    }
+    await persistDeck(deck, user?.id)
+    navigate(`/studio?deck=${deck.id}`)
+  }
+
+  const exportJournalMarkdown = () => {
+    const md = entries
+      .map(
+        (e) =>
+          `## ${e.title}\n- Type: ${e.entryType}\n${e.scriptureRef ? `- Scripture: ${e.scriptureRef}\n` : ''}- Date: ${new Date(e.createdAt).toLocaleString()}\n\n${e.body}\n`
+      )
+      .join('\n---\n\n')
+    const blob = new Blob([`# My Bible Journal\n\n${md}`], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'lyricalchurch-journal.md'
+    a.click()
+    URL.revokeObjectURL(url)
   }
 
   const handleDelete = async (id: string) => {
@@ -197,16 +276,23 @@ export function JournalPage() {
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim()
-    return entries.filter((e) => {
+    const matches = entries.filter((e) => {
       if (filterType !== 'All' && e.entryType !== filterType) return false
       if (!q) return true
       return (
         e.title.toLowerCase().includes(q) ||
         e.body.toLowerCase().includes(q) ||
+        e.scriptureRef.toLowerCase().includes(q) ||
         e.tags.join(' ').toLowerCase().includes(q)
       )
     })
-  }, [entries, search, filterType])
+    return [...matches].sort((a, b) => {
+      if (sortOrder === 'oldest') return a.createdAt.localeCompare(b.createdAt)
+      if (sortOrder === 'title_asc') return a.title.localeCompare(b.title)
+      if (sortOrder === 'title_desc') return b.title.localeCompare(a.title)
+      return b.createdAt.localeCompare(a.createdAt)
+    })
+  }, [entries, search, filterType, sortOrder])
 
   if (!user) {
     return (
@@ -225,19 +311,42 @@ export function JournalPage() {
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <BookHeart className="h-6 w-6 text-[#8B5CF6]" />
-          My Personal Bible Journal
-        </h1>
-        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-          Private-by-default scripture reflections, prayer notes, sermon notes, and personal study records.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <BookHeart className="h-6 w-6 text-[#8B5CF6]" />
+            My Personal Bible Journal
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Private-by-default scripture reflections, prayer notes, sermon notes, and personal study records.
+          </p>
+        </div>
+        {entries.length > 0 ? (
+          <button
+            type="button"
+            onClick={exportJournalMarkdown}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3.5 py-2 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Export Markdown
+          </button>
+        ) : null}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form onSubmit={handleAdd} className="lg:col-span-5 lc-card p-5 space-y-3 text-xs h-fit">
-          <h2 className="font-bold text-sm">New Journal Entry</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-sm">{editingId ? 'Edit Journal Entry' : 'New Journal Entry'}</h2>
+            {editingId ? (
+              <button
+                type="button"
+                onClick={cancelEditing}
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--lc-text-muted)] hover:text-white"
+              >
+                <X className="h-3 w-3" /> Cancel Edit
+              </button>
+            ) : null}
+          </div>
           <input
             required
             value={title}
@@ -292,13 +401,14 @@ export function JournalPage() {
             disabled={saving}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-2.5 font-semibold disabled:opacity-50"
           >
-            <Plus className="h-4 w-4" /> {saving ? 'Saving...' : 'Save Journal Entry'}
+            {editingId ? <Save className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+            {saving ? 'Saving...' : editingId ? 'Update Journal Entry' : 'Save Journal Entry'}
           </button>
         </form>
 
         <div className="lg:col-span-7 space-y-4">
           <div className="lc-card p-3 flex flex-wrap gap-2 text-xs">
-            <div className="relative flex-1 min-w-[180px]">
+            <div className="relative flex-1 min-w-[160px]">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--lc-text-muted)]" />
               <input
                 value={search}
@@ -308,6 +418,7 @@ export function JournalPage() {
               />
             </div>
             <select
+              aria-label="Filter journal type"
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
               className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
@@ -317,6 +428,17 @@ export function JournalPage() {
               <option value="prayer">Prayers</option>
               <option value="sermon_note">Sermon Notes</option>
               <option value="study">Bible Study</option>
+            </select>
+            <select
+              aria-label="Sort journal entries"
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value as 'newest' | 'oldest' | 'title_asc' | 'title_desc')}
+              className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-semibold"
+            >
+              <option value="newest">Time: Newest</option>
+              <option value="oldest">Time: Oldest</option>
+              <option value="title_asc">Alphabetical: A → Z</option>
+              <option value="title_desc">Alphabetical: Z → A</option>
             </select>
           </div>
 
@@ -349,14 +471,32 @@ export function JournalPage() {
                       </div>
                       <h3 className="font-bold text-base mt-0.5">{entry.title}</h3>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(entry.id)}
-                      className="p-1.5 text-red-400 hover:bg-red-500/15 rounded-lg"
-                      title="Delete entry"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void turnEntryIntoSlides(entry)}
+                        className="p-1.5 text-[#C4A5FF] hover:bg-[#7041A5]/20 rounded-lg"
+                        title="Turn into presentation slide"
+                      >
+                        <Presentation className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startEditingEntry(entry)}
+                        className="p-1.5 text-[#C4A5FF] hover:bg-[#7041A5]/20 rounded-lg"
+                        title="Edit entry"
+                      >
+                        <Edit3 className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(entry.id)}
+                        className="p-1.5 text-red-400 hover:bg-red-500/15 rounded-lg"
+                        title="Delete entry"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
                   <p className="text-sm text-[var(--lc-text-muted)] whitespace-pre-line leading-relaxed">
                     {entry.body}

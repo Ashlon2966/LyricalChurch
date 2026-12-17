@@ -4,7 +4,9 @@ import {
   Activity,
   Church,
   Compass,
+  Copy,
   Download,
+  Edit3,
   Eye,
   Flag,
   Folder,
@@ -12,12 +14,14 @@ import {
   HardDrive,
   Heart,
   LayoutTemplate,
+  Link2,
   Loader2,
   MailPlus,
   MessageSquare,
   Plus,
   Presentation,
   Search,
+  Smartphone,
   Sparkles,
   Trash2,
   User,
@@ -28,18 +32,45 @@ import { CommentsSection } from '../components/community/CommentsSection'
 import { EngagementBar } from '../components/community/EngagementBar'
 import { ReportContentModal } from '../components/community/ReportContentModal'
 import { SongCard } from '../components/songs/SongCard'
+import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
 import { TemplatePreviewModal, TemplateThumbnail } from '../components/studio/TemplatePreviewModal'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { getShareOrigin } from '../lib/appOrigin'
 import { validateEmailAddress, validateRequiredText } from '../lib/formValidation'
+import { createBlankDeck } from '../lib/studioLifecycle'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
+import {
+  filterAndSortTemplates,
+  type TemplateScopeFilter,
+  type TemplateSortMode,
+} from '../lib/templateSorting'
 import { DEFAULT_MINISTRIES, slugify, WORSHIP_OCCASIONS } from '../lib/utils'
+import {
+  acceptCollaborationInvitation,
+  createPresentationCollabInvitation,
+  fetchActiveCollaborators,
+  parseJoinSessionInput,
+  upsertCollaborationPresence,
+  type ActiveCollaboratorRow,
+  type CollaborationInviteRecord,
+  type LiveRemoteSessionRecord,
+} from '../services/collaborationService'
 import { fetchPublicCreatorsMap, fetchLikeSummaries, fetchVoteSummaries } from '../services/communityStore'
 import { estimateCacheUsageMB, listStudioDrafts } from '../services/localCache'
-import { getFavouriteSongIds, listSongsUnified, listTemplatesUnified } from '../services/songStore'
-import { persistDeck } from '../services/studioStore'
+import {
+  deleteUserTemplateUnified,
+  getFavouriteSongIds,
+  getFavouriteTemplateIds,
+  getSeedOverrideTargetId,
+  isStarterTemplateId,
+  listSongsUnified,
+  listTemplatesUnified,
+  saveUserTemplateUnified,
+  toggleFavouriteTemplateUnified,
+} from '../services/songStore'
+import { listDeckProjectsUnified, persistDeck, saveDeckExplicit } from '../services/studioStore'
 import type { LikeSummary, Ministry, MinistryType, PublicCreatorProfile, Song, Template, VoteSummary, Workspace } from '../types/database'
 import { createDefaultSlide, type PresentationDeck } from '../types/studio'
 
@@ -751,7 +782,9 @@ export function WorkspacesPage() {
 }
 
 export function TemplatesPage() {
-  const { user, isSuspended } = useAuth()
+  const { user, isSuperAdmin, isPlatformOwner, isSuspended } = useAuth()
+  const { showToast } = useToast()
+  const canGlobalEditTemplates = isSuperAdmin || isPlatformOwner
   const navigate = useNavigate()
   const [templates, setTemplates] = useState<Template[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
@@ -759,73 +792,148 @@ export function TemplatesPage() {
   const [voteSummaries, setVoteSummaries] = useState<Record<string, VoteSummary>>({})
   const [favIds, setFavIds] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [query, setQuery] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('All')
+  const [scopeFilter, setScopeFilter] = useState<TemplateScopeFilter>('all')
+  const [sortMode, setSortMode] = useState<TemplateSortMode>('newest')
   const [previewTarget, setPreviewTarget] = useState<Template | null>(null)
+  const [editorTarget, setEditorTarget] = useState<{ template: Template | null; open: boolean }>({
+    template: null,
+    open: false,
+  })
   const [reportTarget, setReportTarget] = useState<Template | null>(null)
   const [commentsTarget, setCommentsTarget] = useState<Template | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const tplUserId = user?.id
 
-  useEffect(() => {
-    let active = true
-    void (async () => {
-      try {
-        const list = await listTemplatesUnified()
-        if (!active) return
-        setTemplates(list)
-        const tplIds = list.map((t) => t.id)
-        const creatorIds = list
-          .map((t) => t.creator_id)
-          .filter((cid): cid is string => Boolean(cid))
-        const [creators, likes, votes, favRes] = await Promise.all([
-          creatorIds.length > 0 ? fetchPublicCreatorsMap(creatorIds) : Promise.resolve({}),
-          tplIds.length > 0 ? fetchLikeSummaries('template', tplIds) : Promise.resolve({}),
-          tplIds.length > 0 ? fetchVoteSummaries('template', tplIds) : Promise.resolve({}),
-          supabase && tplUserId
-            ? supabase.from('template_favourites').select('template_id').eq('user_id', tplUserId)
-            : Promise.resolve({ data: null }),
-        ])
-        if (!active) return
-        setCreatorsMap(creators)
-        setLikeSummaries(likes)
-        setVoteSummaries(votes)
-        if (favRes && 'data' in favRes && favRes.data) {
-          setFavIds(new Set(favRes.data.map((f) => f.template_id as string)))
-        }
-      } finally {
-        if (active) setLoading(false)
-      }
-    })()
-    return () => {
-      active = false
+  const reloadTemplates = useCallback(async () => {
+    setLoading(true)
+    try {
+      const list = await listTemplatesUnified(tplUserId)
+      setTemplates(list)
+      const tplIds = list.map((t) => t.id)
+      const creatorIds = list
+        .map((t) => t.creator_id)
+        .filter((cid): cid is string => Boolean(cid))
+      const [creators, likes, votes, favSet] = await Promise.all([
+        creatorIds.length > 0 ? fetchPublicCreatorsMap(creatorIds) : Promise.resolve({}),
+        tplIds.length > 0 ? fetchLikeSummaries('template', tplIds) : Promise.resolve({}),
+        tplIds.length > 0 ? fetchVoteSummaries('template', tplIds) : Promise.resolve({}),
+        tplUserId ? getFavouriteTemplateIds(tplUserId) : Promise.resolve(new Set<string>()),
+      ])
+      setCreatorsMap(creators)
+      setLikeSummaries(likes)
+      setVoteSummaries(votes)
+      setFavIds(favSet)
+    } finally {
+      setLoading(false)
     }
   }, [tplUserId])
 
+  useEffect(() => {
+    void reloadTemplates()
+  }, [reloadTemplates])
+
+  const categories = useMemo(
+    () => ['All', ...Array.from(new Set(templates.map((t) => t.category).filter(Boolean)))],
+    [templates]
+  )
+
+  const filteredTemplates = useMemo(
+    () =>
+      filterAndSortTemplates(templates, {
+        query,
+        category: categoryFilter,
+        scope: scopeFilter,
+        sort: sortMode,
+        userId: tplUserId,
+      }),
+    [templates, query, categoryFilter, scopeFilter, sortMode, tplUserId]
+  )
+
   const toggleFav = async (tplId: string) => {
-    if (!supabase || !user || isSuspended) return
-    const exists = favIds.has(tplId)
-    if (exists) {
-      await supabase.from('template_favourites').delete().eq('user_id', user.id).eq('template_id', tplId)
-      setFavIds((prev) => {
-        const next = new Set(prev)
-        next.delete(tplId)
-        return next
-      })
-    } else {
-      await supabase.from('template_favourites').insert({ user_id: user.id, template_id: tplId })
-      setFavIds((prev) => new Set(prev).add(tplId))
-    }
+    if (!user || isSuspended) return
+    const nextFav = await toggleFavouriteTemplateUnified(tplId, user.id)
+    setFavIds((prev) => {
+      const next = new Set(prev)
+      if (nextFav) next.add(tplId)
+      else next.delete(tplId)
+      return next
+    })
   }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <LayoutTemplate className="h-6 w-6 text-[#8B5CF6]" />
-          Presentation & Worship Templates
-        </h1>
-        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-          Selecting “Use Template” creates a completely independent editable copy in your account — never altering the original.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <LayoutTemplate className="h-6 w-6 text-[#8B5CF6]" />
+            Presentation & Worship Templates
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Use any template as-is, edit your own templates directly, or customize any available template into your own editable version.
+          </p>
+        </div>
+
+        {user && !isSuspended ? (
+          <button
+            type="button"
+            onClick={() => setEditorTarget({ template: null, open: true })}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2.5 text-xs font-semibold shadow self-start"
+          >
+            <Plus className="h-4 w-4" />
+            Create Custom Template
+          </button>
+        ) : null}
+      </div>
+
+      {/* Filter & Time / Alphabetical Sequence Sort Controls */}
+      <div className="lc-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+        <div className="lg:col-span-2 relative">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--lc-text-muted)]" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search templates by title or theme..."
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2"
+          />
+        </div>
+        <select
+          aria-label="Filter template category"
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+        >
+          {categories.map((c) => (
+            <option key={c} value={c}>
+              {c === 'All' ? 'All Categories' : c}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter template ownership"
+          value={scopeFilter}
+          onChange={(e) => setScopeFilter(e.target.value as TemplateScopeFilter)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+        >
+          <option value="all">All Available</option>
+          {user ? <option value="mine">My Custom Templates</option> : null}
+          <option value="featured">Featured</option>
+          <option value="platform">Platform Templates</option>
+        </select>
+        <select
+          aria-label="Sort templates by time or alphabet"
+          value={sortMode}
+          onChange={(e) => setSortMode(e.target.value as TemplateSortMode)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-semibold"
+        >
+          <option value="newest">Time: Newest First</option>
+          <option value="oldest">Time: Oldest First</option>
+          <option value="title_asc">Alphabetical: A → Z</option>
+          <option value="title_desc">Alphabetical: Z → A</option>
+          <option value="slides_desc">Most Slides</option>
+        </select>
       </div>
 
       {notice ? (
@@ -839,17 +947,25 @@ export function TemplatesPage() {
 
       {loading ? (
         <LoadingState label="Loading templates..." />
-      ) : templates.length === 0 ? (
+      ) : filteredTemplates.length === 0 ? (
         <EmptyState
           icon={<LayoutTemplate className="h-6 w-6" />}
-          title="No templates available yet"
-          description="Apply supabase/ALL_MIGRATIONS.sql to load starter templates."
+          title="No templates match your filters"
+          description="Try clearing search or category filters, or create your own reusable worship template."
         />
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {templates.map((tpl) => {
+          {filteredTemplates.map((tpl) => {
             const isFav = favIds.has(tpl.id)
             const creator = tpl.creator_id ? creatorsMap[tpl.creator_id] : undefined
+            const isStarterTpl = isStarterTemplateId(tpl.id)
+            const canEditDirect =
+              Boolean(user && !isSuspended) &&
+              (canGlobalEditTemplates ||
+                (!isStarterTpl &&
+                  tpl.creator_id === user?.id &&
+                  !tpl.is_featured &&
+                  !tpl.is_platform_approved))
             return (
               <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
                 <div className="space-y-2.5">
@@ -858,6 +974,10 @@ export function TemplatesPage() {
                     {tpl.is_featured ? (
                       <span className="absolute top-2 left-2 rounded-full bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold text-black shadow">
                         Featured
+                      </span>
+                    ) : tpl.creator_id && tpl.creator_id === user?.id ? (
+                      <span className="absolute top-2 left-2 rounded-full bg-emerald-500/90 px-2 py-0.5 text-[10px] font-bold text-black shadow">
+                        My Template
                       </span>
                     ) : null}
                     {user ? (
@@ -894,16 +1014,32 @@ export function TemplatesPage() {
                         Platform Template
                       </span>
                     )}
-                    {user && tpl.creator_id !== user.id && !isSuspended ? (
-                      <button
-                        type="button"
-                        onClick={() => setReportTarget(tpl)}
-                        title="Report template"
-                        className="p-1 rounded hover:bg-red-500/15 hover:text-red-300"
-                      >
-                        <Flag className="h-3 w-3" />
-                      </button>
-                    ) : null}
+                    <div className="flex items-center gap-1">
+                      {canEditDirect && (canGlobalEditTemplates || tpl.creator_id === user?.id) && !isStarterTpl ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteUserTemplateUnified(tpl.id, user!.id, { isAdmin: canGlobalEditTemplates })
+                            setTemplates((prev) => prev.filter((item) => item.id !== tpl.id))
+                            showToast(`Deleted template "${tpl.title}".`, 'success')
+                          }}
+                          title="Delete template"
+                          className="p-1 rounded hover:bg-red-500/15 text-red-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                      {user && tpl.creator_id !== user.id && !isSuspended ? (
+                        <button
+                          type="button"
+                          onClick={() => setReportTarget(tpl)}
+                          title="Report template"
+                          className="p-1 rounded hover:bg-red-500/15 hover:text-red-300"
+                        >
+                          <Flag className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                   <EngagementBar
                     contentType="template"
@@ -916,18 +1052,29 @@ export function TemplatesPage() {
                     onNotify={(msg) => setNotice(msg)}
                   />
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
                     onClick={() => setPreviewTarget(tpl)}
-                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold transition"
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-2 text-xs font-semibold transition"
                   >
                     <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
                     Preview
                   </button>
+                  {user && !isSuspended ? (
+                    <button
+                      type="button"
+                      onClick={() => setEditorTarget({ template: tpl, open: true })}
+                      title={canEditDirect ? 'Edit template slides & styling' : 'Customize as your own editable template'}
+                      className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-2.5 py-2 text-xs font-semibold text-[#C4A5FF] transition"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      {canEditDirect ? 'Edit' : 'Customize'}
+                    </button>
+                  ) : null}
                   <Link
                     to={`/studio?template=${tpl.id}`}
-                    className="flex-1 text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 text-xs font-semibold transition"
+                    className="flex-1 text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 px-3 text-xs font-semibold transition"
                   >
                     Use Template
                   </Link>
@@ -935,7 +1082,7 @@ export function TemplatesPage() {
                     type="button"
                     onClick={() => setCommentsTarget(tpl)}
                     title="Comments & Replies"
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold transition"
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-2 text-xs font-semibold transition"
                   >
                     <MessageSquare className="h-3.5 w-3.5 text-[#C4A5FF]" />
                   </button>
@@ -946,10 +1093,52 @@ export function TemplatesPage() {
         </div>
       )}
 
+      {editorTarget.open && user ? (
+        <TemplateEditorModal
+          initialTemplate={editorTarget.template}
+          canEditOriginal={Boolean(
+            editorTarget.template &&
+              (canGlobalEditTemplates ||
+                (!isStarterTemplateId(editorTarget.template.id) &&
+                  editorTarget.template.creator_id === user.id &&
+                  !editorTarget.template.is_featured &&
+                  !editorTarget.template.is_platform_approved))
+          )}
+          isAdminMode={canGlobalEditTemplates}
+          onClose={() => setEditorTarget({ template: null, open: false })}
+          onSave={async (input, asNewCopy) => {
+            const saved = await saveUserTemplateUnified(
+              {
+                ...input,
+                id: asNewCopy ? undefined : input.id,
+              },
+              user.id,
+              { isAdmin: canGlobalEditTemplates }
+            )
+            const overriddenSeedId = getSeedOverrideTargetId(saved)
+            setTemplates((prev) => [
+              saved,
+              ...prev.filter((item) => item.id !== saved.id && (!overriddenSeedId || item.id !== overriddenSeedId)),
+            ])
+            showToast(
+              asNewCopy
+                ? `Saved customizable template "${saved.title}" to your library.`
+                : `Updated template "${saved.title}".`,
+              'success'
+            )
+          }}
+        />
+      ) : null}
+
       {previewTarget ? (
         <TemplatePreviewModal
           template={previewTarget}
           applyLabel="Use Template"
+          canEdit={Boolean(user && !isSuspended)}
+          onEdit={(tpl) => {
+            setPreviewTarget(null)
+            setEditorTarget({ template: tpl, open: true })
+          }}
           onCancel={() => setPreviewTarget(null)}
           onApply={(tpl) => {
             setPreviewTarget(null)
@@ -1058,9 +1247,6 @@ export function MinistriesPage() {
             </div>
             <h2 className="font-bold text-base">{m.name}</h2>
             <p className="text-xs text-[var(--lc-text-muted)] leading-relaxed">{m.description}</p>
-            <Link to="/workspaces" className="inline-block text-xs font-semibold text-[#C4A5FF] hover:underline">
-              Manage in Workspace →
-            </Link>
           </div>
         ))}
       </div>
@@ -1069,50 +1255,207 @@ export function MinistriesPage() {
 }
 
 export function CollaborationPage() {
-  const { user } = useAuth()
+  const { user, profile } = useAuth()
+  const { showToast } = useToast()
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const inviteToken = searchParams.get('invite')
-  const [invitations, setInvitations] = useState<Array<{ id: string; invited_email: string; role: string; status: string; workspace_id: string | null }>>([])
+  const inviteDeckId = searchParams.get('deck')
+
+  const [invitations, setInvitations] = useState<CollaborationInviteRecord[]>([])
+  const [activeSessions, setActiveSessions] = useState<ActiveCollaboratorRow[]>([])
+  const [liveRemotes, setLiveRemotes] = useState<LiveRemoteSessionRecord[]>([])
+  const [decks, setDecks] = useState<PresentationDeck[]>([])
+  const [loadingHub, setLoadingHub] = useState(true)
   const [inviteStatus, setInviteStatus] = useState<string | null>(null)
+
+  // Dedicated Session Creator State
+  const [sessionMode, setSessionMode] = useState<'existing' | 'new'>('new')
+  const [selectedDeckId, setSelectedDeckId] = useState('')
+  const [newSessionTitle, setNewSessionTitle] = useState('')
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteRole, setInviteRole] = useState<'edit' | 'view'>('edit')
+  const [creatingSession, setCreatingSession] = useState(false)
+  const [createdSessionInfo, setCreatedSessionInfo] = useState<{
+    deckId: string
+    studioUrl: string
+    inviteUrl?: string
+  } | null>(null)
+
+  // Join Session / Remote Code State
+  const [joinInput, setJoinInput] = useState('')
+  const [joining, setJoining] = useState(false)
 
   const collabUserId = user?.id
 
+  const loadHub = useCallback(async () => {
+    if (!collabUserId) {
+      setLoadingHub(false)
+      return
+    }
+    setLoadingHub(true)
+    try {
+      const [projectsRes, activeCollabs] = await Promise.all([
+        listDeckProjectsUnified(collabUserId),
+        fetchActiveCollaborators(),
+      ])
+      const loadedDecks = projectsRes.map((item) => item.deck)
+      setDecks(loadedDecks)
+      if (loadedDecks.length > 0) {
+        setSelectedDeckId((cur) => cur || loadedDecks[0].id)
+      }
+      setActiveSessions(activeCollabs)
+
+      if (supabase) {
+        const [{ data: invRows }, { data: remoteRows }] = await Promise.all([
+          supabase.from('invitations').select('*').order('created_at', { ascending: false }).limit(25),
+          supabase
+            .from('live_presentation_sessions')
+            .select('*')
+            .eq('is_active', true)
+            .order('updated_at', { ascending: false })
+            .limit(10),
+        ])
+        if (invRows) setInvitations(invRows as CollaborationInviteRecord[])
+        if (remoteRows) setLiveRemotes(remoteRows as LiveRemoteSessionRecord[])
+      }
+    } finally {
+      setLoadingHub(false)
+    }
+  }, [collabUserId])
+
   useEffect(() => {
-    if (!supabase || !collabUserId) return
+    if (!collabUserId) return
     void (async () => {
       if (inviteToken) {
-        const { data: inv } = await supabase
-          .from('invitations')
-          .select('*')
-          .eq('token', inviteToken)
-          .eq('status', 'pending')
-          .maybeSingle()
-        if (inv) {
-          await supabase
-            .from('invitations')
-            .update({ status: 'accepted', accepted_by: collabUserId })
-            .eq('id', inv.id)
-          if (inv.workspace_id) {
-            await supabase.from('workspace_members').upsert({
-              workspace_id: inv.workspace_id,
-              user_id: collabUserId,
-              role: inv.role === 'manage' ? 'admin' : inv.role === 'edit' ? 'editor' : 'viewer',
-            })
-          }
+        const acc = await acceptCollaborationInvitation({ token: inviteToken, userId: collabUserId })
+        if (acc.ok) {
           setInviteStatus('Invitation accepted! You now have collaborative access.')
+          showToast('Collaboration invitation accepted!', 'success')
+          const targetDeck = acc.presentationId || inviteDeckId
+          if (targetDeck) {
+            navigate(`/studio/${targetDeck}`, { replace: true })
+            return
+          }
+        } else if (acc.error) {
+          setInviteStatus(acc.error)
         }
       }
-      const { data } = await supabase.from('invitations').select('*').order('created_at', { ascending: false }).limit(20)
-      if (data) setInvitations(data as typeof invitations)
+      await loadHub()
     })()
-  }, [collabUserId, inviteToken])
+  }, [collabUserId, inviteToken, inviteDeckId, loadHub, navigate, showToast])
+
+  const handleCreateSession = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!collabUserId || creatingSession) return
+    setCreatingSession(true)
+    try {
+      let targetDeck: PresentationDeck | null = null
+      if (sessionMode === 'new') {
+        const cleanTitle = newSessionTitle.trim() || `${profile?.display_name || 'Team'} Live Session`
+        const blank = createBlankDeck({ title: cleanTitle })
+        blank.createdBy = collabUserId
+        const res = await saveDeckExplicit(blank, collabUserId)
+        if (!res.ok || !res.savedDeck) {
+          showToast(res.error || 'Could not create session presentation.', 'error')
+          return
+        }
+        targetDeck = res.savedDeck
+        setDecks((prev) => [targetDeck!, ...prev])
+        setNewSessionTitle('')
+      } else {
+        targetDeck = decks.find((d) => d.id === selectedDeckId) ?? null
+        if (!targetDeck) {
+          showToast('Select a presentation or switch to Create New Session.', 'error')
+          return
+        }
+        if (!targetDeck.remoteUpdatedAt) {
+          const synced = await saveDeckExplicit(targetDeck, collabUserId)
+          if (synced.savedDeck) targetDeck = synced.savedDeck
+        }
+      }
+
+      await upsertCollaborationPresence({
+        resourceType: 'presentation',
+        resourceId: targetDeck.id,
+        userId: collabUserId,
+        cursorColor: '#8B5CF6',
+      })
+
+      let inviteUrl: string | undefined
+      if (inviteEmail.trim()) {
+        const invRes = await createPresentationCollabInvitation({
+          presentationId: targetDeck.id,
+          invitedBy: collabUserId,
+          invitedEmail: inviteEmail,
+          role: inviteRole,
+          workspaceId: targetDeck.workspaceId ?? null,
+        })
+        if (!invRes.ok) {
+          showToast(invRes.error || 'Session created, but teammate email invite failed.', 'warning')
+        } else {
+          inviteUrl = invRes.inviteUrl
+          setInviteEmail('')
+        }
+      }
+
+      const studioUrl = `${getShareOrigin()}/studio/${targetDeck.id}`
+      setCreatedSessionInfo({ deckId: targetDeck.id, studioUrl, inviteUrl })
+      await navigator.clipboard?.writeText(inviteUrl || studioUrl)
+      showToast('Dedicated collaboration session is live and link copied!', 'success')
+      await loadHub()
+    } finally {
+      setCreatingSession(false)
+    }
+  }
+
+  const handleJoinSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!collabUserId || joining) return
+    const parsed = parseJoinSessionInput(joinInput)
+    if (parsed.kind === 'empty') {
+      showToast('Paste a 6-character remote code, session invite link/token, or Studio deck link.', 'error')
+      return
+    }
+    if (parsed.kind === 'remote_code') {
+      navigate(`/remote/${encodeURIComponent(parsed.value)}${parsed.deckIdHint ? `?deck=${parsed.deckIdHint}` : ''}`)
+      return
+    }
+    if (parsed.kind === 'deck_id') {
+      navigate(`/studio/${parsed.value}`)
+      return
+    }
+
+    setJoining(true)
+    const acc = await acceptCollaborationInvitation({ token: parsed.value, userId: collabUserId })
+    setJoining(false)
+    if (!acc.ok) {
+      showToast(acc.error || 'Could not join invitation.', 'error')
+      return
+    }
+    showToast('Joined collaborative presentation session!', 'success')
+    const targetDeck = acc.presentationId || parsed.deckIdHint
+    if (targetDeck) navigate(`/studio/${targetDeck}`)
+    else await loadHub()
+  }
+
+  const handleRevokeInvite = async (id: string) => {
+    if (!supabase) return
+    const { error } = await supabase.from('invitations').update({ status: 'revoked' }).eq('id', id)
+    if (error) {
+      showToast(getSupabaseErrorMessage(error, 'Could not revoke invitation.'), 'error')
+      return
+    }
+    setInvitations((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'revoked' } : item)))
+    showToast('Invitation revoked.', 'success')
+  }
 
   if (!user) {
     return (
       <EmptyState
         icon={<Users className="h-6 w-6" />}
         title="Sign in to collaborate in real time"
-        description="Authenticated teammates can co-edit presentations simultaneously with live named cursors, presence indicators, and workspace invitations."
+        description="Authenticated teammates can create dedicated sessions, co-edit presentations simultaneously, or pair mobile remotes."
         action={
           <Link to="/auth" className="rounded-xl bg-[#7041A5] text-white px-5 py-2.5 text-xs font-semibold">
             Sign In to Collaborate
@@ -1123,15 +1466,24 @@ export function CollaborationPage() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <Users className="h-6 w-6 text-[#8B5CF6]" />
-          Real-Time Team Collaboration
-        </h1>
-        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-          Manage invitations, join shared workspaces, and launch live multi-user Presentation Studio sessions.
-        </p>
+    <div className="max-w-5xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Users className="h-6 w-6 text-[#8B5CF6]" />
+            Real-Time Team Collaboration & Remote
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Start a dedicated co-editing session, invite teammates by email, join a shared session link, or connect mobile remote control.
+          </p>
+        </div>
+        <Link
+          to="/remote"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/50 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-3.5 py-2 text-xs font-semibold text-[#C4A5FF]"
+        >
+          <Smartphone className="h-4 w-4" />
+          Open Mobile Remote (/remote)
+        </Link>
       </div>
 
       {inviteStatus ? (
@@ -1140,37 +1492,296 @@ export function CollaborationPage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="lc-card p-5 space-y-3">
-          <h2 className="font-bold text-base">Live Presentation Co-Editing</h2>
-          <p className="text-xs text-[var(--lc-text-muted)]">
-            Open any presentation in Presentation Studio with teammates to see live colored named cursors, instant slide
-            synchronization, and online presence indicators via Supabase Realtime.
-          </p>
-          <Link to="/studio" className="inline-block rounded-xl bg-[#7041A5] text-white px-4 py-2 text-xs font-semibold">
-            Open Presentation Studio
-          </Link>
-        </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Create Dedicated Collaboration Session */}
+        <form onSubmit={handleCreateSession} className="lc-card p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-bold text-base">Start Dedicated Session</h2>
+            <div className="inline-flex rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSessionMode('new')}
+                className={`rounded-lg px-2.5 py-1 font-semibold ${sessionMode === 'new' ? 'bg-[#7041A5] text-white' : ''}`}
+              >
+                New Deck
+              </button>
+              <button
+                type="button"
+                onClick={() => setSessionMode('existing')}
+                className={`rounded-lg px-2.5 py-1 font-semibold ${sessionMode === 'existing' ? 'bg-[#7041A5] text-white' : ''}`}
+              >
+                Existing Deck
+              </button>
+            </div>
+          </div>
 
-        <div className="lc-card p-5 space-y-3">
-          <h2 className="font-bold text-base">Active & Sent Invitations ({invitations.length})</h2>
-          {invitations.length === 0 ? (
-            <p className="text-xs text-[var(--lc-text-muted)]">
-              No invitations yet. Open any Workspace to invite teammates by email or shareable link.
-            </p>
+          {sessionMode === 'new' ? (
+            <div className="space-y-1 text-xs">
+              <label className="font-medium">Session Presentation Title</label>
+              <input
+                type="text"
+                value={newSessionTitle}
+                onChange={(e) => setNewSessionTitle(e.target.value)}
+                placeholder="e.g. Sunday Morning Live Rehearsal"
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+              />
+            </div>
           ) : (
-            <div className="space-y-2 max-h-48 overflow-y-auto text-xs">
-              {invitations.map((inv) => (
-                <div key={inv.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 flex justify-between">
-                  <span>{inv.invited_email || 'Shareable Link Invite'}</span>
-                  <span className="text-[#C4A5FF] font-semibold">
-                    {inv.role} • {inv.status}
-                  </span>
-                </div>
-              ))}
+            <div className="space-y-1 text-xs">
+              <label className="font-medium">Choose Presentation</label>
+              <select
+                aria-label="Select presentation for collaboration"
+                value={selectedDeckId}
+                onChange={(e) => setSelectedDeckId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+              >
+                {decks.length === 0 ? (
+                  <option value="">No saved presentations yet</option>
+                ) : (
+                  decks.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.title} ({d.slides.length} slides)
+                    </option>
+                  ))
+                )}
+              </select>
             </div>
           )}
+
+          <div className="space-y-1.5 text-xs">
+            <label className="font-medium">Invite Teammate Email (recommended for instant edit access)</label>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <input
+                type="email"
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="teammate@church.org (optional)"
+                className="sm:col-span-3 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+              />
+              <select
+                aria-label="Teammate permission"
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as 'edit' | 'view')}
+                className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+              >
+                <option value="edit">Can Edit</option>
+                <option value="view">View Only</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={creatingSession}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2.5 text-xs font-semibold shadow"
+          >
+            {creatingSession ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+            Create Session & Copy Link
+          </button>
+
+          {createdSessionInfo ? (
+            <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs space-y-2">
+              <p className="font-semibold text-emerald-300">Session Active!</p>
+              <p className="font-mono text-[11px] break-all text-emerald-100">
+                {createdSessionInfo.inviteUrl || createdSessionInfo.studioUrl}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigate(`/studio/${createdSessionInfo.deckId}`)}
+                  className="rounded-lg bg-[#7041A5] text-white px-3 py-1 font-semibold"
+                >
+                  Enter Session Studio
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard?.writeText(createdSessionInfo.inviteUrl || createdSessionInfo.studioUrl)
+                    showToast('Session link copied.', 'success')
+                  }}
+                  className="rounded-lg border border-emerald-400/40 px-3 py-1 font-semibold text-emerald-200 inline-flex items-center gap-1"
+                >
+                  <Copy className="h-3 w-3" /> Copy
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </form>
+
+        {/* Join Session or Mobile Remote Pairing */}
+        <div className="space-y-5">
+          <form onSubmit={handleJoinSubmit} className="lc-card p-5 space-y-3">
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <Link2 className="h-4 w-4 text-[#C4A5FF]" />
+              Join Session or Enter Remote Code
+            </h2>
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              Paste a 6-character Mobile Remote code (e.g. <span className="font-mono text-[#C4A5FF]">A7F9C2</span>), a Collaboration Invite link/token, or a Presentation Studio URL.
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={joinInput}
+                onChange={(e) => setJoinInput(e.target.value)}
+                placeholder="Remote code, invite URL, or session token..."
+                className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={joining}
+                className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+              >
+                {joining ? 'Joining...' : 'Join / Connect'}
+              </button>
+            </div>
+          </form>
+
+          {/* Active Live Collaboration & Remote Rooms */}
+          <div className="lc-card p-5 space-y-3">
+            <h2 className="font-bold text-base">Active Live Rooms & Remote Sessions</h2>
+            {loadingHub ? (
+              <p className="text-xs text-[var(--lc-text-muted)]">Checking active sessions...</p>
+            ) : (
+              <>
+                {liveRemotes.length > 0 ? (
+                  <div className="space-y-2 text-xs">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#C4A5FF]">Active Mobile Remotes</p>
+                    {liveRemotes.map((rm) => (
+                      <div key={rm.id} className="rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/10 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-bold text-sm text-[#C4A5FF]">{rm.remote_code}</span>
+                          <span className="ml-2 text-[11px] text-[var(--lc-text-muted)]">Slide #{(rm.current_slide_index || 0) + 1}</span>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <Link
+                            to={`/remote/${rm.remote_code}`}
+                            className="rounded-lg bg-[#7041A5] text-white px-2.5 py-1 font-semibold"
+                          >
+                            Open Remote
+                          </Link>
+                          <Link
+                            to={`/studio/${rm.presentation_id}`}
+                            className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold"
+                          >
+                            Open Studio
+                          </Link>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {activeSessions.length > 0 ? (
+                  <div className="space-y-2 text-xs pt-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">Active Teammates in Studio</p>
+                    {activeSessions.map((row) => (
+                      <div key={row.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: row.cursor_color }} />
+                          <span className="font-semibold truncate">
+                            {row.profile?.display_name || row.profile?.username || 'Worship Teammate'}
+                          </span>
+                        </div>
+                        {row.resource_type === 'presentation' ? (
+                          <Link
+                            to={`/studio/${row.resource_id}`}
+                            className="rounded-lg border border-[#8B5CF6]/45 px-2.5 py-1 text-[11px] font-semibold text-[#C4A5FF] shrink-0"
+                          >
+                            Join Deck
+                          </Link>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {liveRemotes.length === 0 && activeSessions.length === 0 ? (
+                  <p className="text-xs text-[var(--lc-text-muted)]">
+                    No active remote or studio sessions right now. Start a session on the left to co-edit live.
+                  </p>
+                ) : null}
+              </>
+            )}
+          </div>
         </div>
+      </div>
+
+      {/* Sent & Received Invitations */}
+      <div className="lc-card p-5 space-y-3">
+        <h2 className="font-bold text-base">Active & Sent Invitations ({invitations.length})</h2>
+        {invitations.length === 0 ? (
+          <p className="text-xs text-[var(--lc-text-muted)]">
+            No invitations yet. Invite a teammate above, inside any Workspace, or inside Presentation Studio.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-64 overflow-y-auto text-xs">
+            {invitations.map((inv) => {
+              const targetDeckId = inv.presentation_id
+              return (
+                <div key={inv.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">{inv.invited_email || 'Shareable Link Invite'}</p>
+                    <p className="text-[11px] text-[#C4A5FF]">
+                      Role: {inv.role} • Status: {inv.status}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {inv.status === 'pending' && inv.invited_by !== collabUserId ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const acc = await acceptCollaborationInvitation({ token: inv.token, userId: collabUserId! })
+                          if (acc.ok) {
+                            showToast('Invitation accepted!', 'success')
+                            if (acc.presentationId) navigate(`/studio/${acc.presentationId}`)
+                            else await loadHub()
+                          } else {
+                            showToast(acc.error || 'Could not accept invite.', 'error')
+                          }
+                        }}
+                        className="rounded-lg bg-[#7041A5] text-white px-3 py-1 font-semibold"
+                      >
+                        Accept & Join
+                      </button>
+                    ) : null}
+                    {inv.status === 'accepted' && targetDeckId ? (
+                      <Link
+                        to={`/studio/${targetDeckId}`}
+                        className="rounded-lg bg-[#7041A5] text-white px-3 py-1 font-semibold"
+                      >
+                        Open Deck
+                      </Link>
+                    ) : null}
+                    {inv.status === 'pending' && inv.invited_by === collabUserId ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const url = `${getShareOrigin()}/collaboration?invite=${encodeURIComponent(inv.token)}${
+                              targetDeckId ? `&deck=${targetDeckId}` : ''
+                            }`
+                            await navigator.clipboard?.writeText(url)
+                            showToast('Invite link copied.', 'success')
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold"
+                        >
+                          Copy Link
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeInvite(inv.id)}
+                          className="rounded-lg border border-red-500/40 text-red-300 px-2.5 py-1 font-semibold"
+                        >
+                          Revoke
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
     </div>
   )

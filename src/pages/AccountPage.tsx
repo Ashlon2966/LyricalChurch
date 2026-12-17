@@ -2,30 +2,32 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
-  Bell,
   Camera,
   CheckCircle2,
-  Download,
   ExternalLink,
   Eye,
   EyeOff,
-  HardDrive,
   KeyRound,
   Loader2,
   LogOut,
   Mail,
   Plus,
-  RefreshCw,
   Save,
+  Settings,
   Shield,
   ShieldAlert,
-  Sliders,
   Trash2,
   UserCircle2,
 } from 'lucide-react'
+import { BibleProgressSection } from '../components/bible/BibleProgressSection'
 import { useAuth } from '../contexts/AuthContext'
-import { useTheme } from '../contexts/ThemeContext'
 import { useToast } from '../contexts/ToastContext'
+import {
+  loadBibleSharePreference,
+  loadOwnBibleProfileSummary,
+  saveBibleSharePreference,
+  type BibleProfileSummary,
+} from '../lib/bibleProgress'
 import { validateEmailChangeInputs, validatePasswordPair } from '../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { DEFAULT_MINISTRIES } from '../lib/utils'
@@ -34,30 +36,15 @@ import {
   INTERNATIONAL_PHONE_CODES,
   saveOwnCreatorContacts,
 } from '../services/communityStore'
-import {
-  buildUserScopedKey,
-  estimateCacheUsageMB,
-  getBibleLocalKV,
-  listStudioDrafts,
-} from '../services/localCache'
-import { appSyncCoordinator, type SyncSnapshot } from '../services/syncEngine'
-import type { CreatorContacts, NotificationPreferences, ThemeMode } from '../types/database'
+import type { CreatorContacts } from '../types/database'
 
-type AccountSection = 'profile' | 'security' | 'preferences' | 'data'
+type AccountSection = 'profile' | 'contacts' | 'security'
 
 const ACCOUNT_SECTIONS: Array<{ id: AccountSection; label: string }> = [
-  { id: 'profile', label: 'Profile' },
+  { id: 'profile', label: 'Profile & Visibility' },
+  { id: 'contacts', label: 'Creator Contacts' },
   { id: 'security', label: 'Account Security' },
-  { id: 'preferences', label: 'Preferences' },
-  { id: 'data', label: 'Data & Storage' },
 ]
-
-const DEFAULT_NOTIF_PREFS: NotificationPreferences = {
-  song_suggestions: true,
-  suggestion_decisions: true,
-  content_likes: true,
-  moderation_alerts: true,
-}
 
 export function AccountPage() {
   const {
@@ -72,14 +59,11 @@ export function AccountPage() {
     updatePassword,
     requestEmailChange,
   } = useAuth()
-  const { theme, setTheme } = useTheme()
   const { showToast } = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
   const rawSection = searchParams.get('section')
   const activeSection: AccountSection =
-    rawSection === 'security' || rawSection === 'preferences' || rawSection === 'data'
-      ? rawSection
-      : 'profile'
+    rawSection === 'security' || rawSection === 'contacts' ? rawSection : 'profile'
 
   const [fullName, setFullName] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -89,9 +73,9 @@ export function AccountPage() {
   const [roleTitle, setRoleTitle] = useState('')
   const [bio, setBio] = useState('')
   const [ministryInterests, setMinistryInterests] = useState<string[]>([])
-  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(DEFAULT_NOTIF_PREFS)
   const [isPublic, setIsPublic] = useState(true)
-  const [preferredLanguage, setPreferredLanguage] = useState('English')
+  const [shareBibleProgress, setShareBibleProgress] = useState(false)
+  const [bibleSummary, setBibleSummary] = useState<BibleProfileSummary | null>(null)
 
   const [contacts, setContacts] = useState<CreatorContacts>({
     phone_country_code: '+1',
@@ -123,28 +107,8 @@ export function AccountPage() {
   const [pendingEmailChangeTo, setPendingEmailChangeTo] = useState<string | null>(null)
 
   const [saving, setSaving] = useState(false)
-  const [savingPreferences, setSavingPreferences] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
-  const [exportingData, setExportingData] = useState(false)
-  const [storageStats, setStorageStats] = useState<{ usedMB: number; quotaMB: number } | null>(null)
-  const [syncState, setSyncState] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
-
-  useEffect(() => {
-    const unsubscribe = appSyncCoordinator.subscribe(setSyncState)
-    return unsubscribe
-  }, [])
-
-  useEffect(() => {
-    if (!user?.id) return
-    let active = true
-    void estimateCacheUsageMB().then((stats) => {
-      if (active) setStorageStats(stats)
-    })
-    return () => {
-      active = false
-    }
-  }, [user?.id, syncState.lastSyncedAt])
 
   useEffect(() => {
     if (!rawSection) return
@@ -164,12 +128,10 @@ export function AccountPage() {
       setRoleTitle(profile.role_title || '')
       setBio(profile.bio || '')
       setMinistryInterests(Array.isArray(profile.ministry_interests) ? profile.ministry_interests : [])
-      setNotifPrefs({
-        ...DEFAULT_NOTIF_PREFS,
-        ...(profile.notification_prefs || {}),
-      })
       setIsPublic(profile.is_public)
-      setPreferredLanguage(profile.preferred_language || 'English')
+      if (typeof profile.share_bible_progress === 'boolean') {
+        setShareBibleProgress(profile.share_bible_progress)
+      }
     }
   }, [profile])
 
@@ -177,10 +139,18 @@ export function AccountPage() {
     if (!user?.id) return
     let active = true
     void (async () => {
-      const loaded = await fetchOwnCreatorContacts(user.id)
+      const [loaded, sum, pref] = await Promise.all([
+        fetchOwnCreatorContacts(user.id),
+        loadOwnBibleProfileSummary(user.id),
+        loadBibleSharePreference(user.id),
+      ])
       if (active) {
         setContacts(loaded)
         setContactsLoaded(true)
+        setBibleSummary(sum)
+        if (profile?.share_bible_progress === undefined) {
+          setShareBibleProgress(pref)
+        }
       }
     })()
     return () => {
@@ -250,6 +220,7 @@ export function AccountPage() {
 
     setSaving(true)
     setFeedback(null)
+    await saveBibleSharePreference(user.id, shareBibleProgress)
     const res = await updateProfile({
       full_name: fullName.trim(),
       display_name: displayName.trim(),
@@ -259,10 +230,8 @@ export function AccountPage() {
       role_title: roleTitle.trim(),
       bio: bio.trim(),
       ministry_interests: ministryInterests,
-      notification_prefs: notifPrefs,
       is_public: isPublic,
-      preferred_theme: theme,
-      preferred_language: preferredLanguage,
+      share_bible_progress: shareBibleProgress,
     })
     setSaving(false)
     if (res.error) {
@@ -270,33 +239,6 @@ export function AccountPage() {
       showToast(res.error, 'error')
     } else {
       const msg = 'Profile and privacy settings saved.'
-      setFeedback({ type: 'ok', text: msg })
-      showToast(msg, 'success')
-    }
-  }
-
-  const handleSavePreferences = async (e: FormEvent) => {
-    e.preventDefault()
-    if (savingPreferences) return
-    if (isSuspended) {
-      const msg = 'Suspended accounts cannot save cloud preferences.'
-      setFeedback({ type: 'err', text: msg })
-      showToast(msg, 'error')
-      return
-    }
-    setSavingPreferences(true)
-    setFeedback(null)
-    const res = await updateProfile({
-      notification_prefs: notifPrefs,
-      preferred_theme: theme,
-      preferred_language: preferredLanguage,
-    })
-    setSavingPreferences(false)
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error })
-      showToast(res.error, 'error')
-    } else {
-      const msg = 'Theme, language, and notification preferences saved.'
       setFeedback({ type: 'ok', text: msg })
       showToast(msg, 'success')
     }
@@ -429,62 +371,32 @@ export function AccountPage() {
     }
   }
 
-  const handleExportAccountData = async () => {
-    if (exportingData) return
-    setExportingData(true)
-    try {
-      const drafts = await listStudioDrafts(user.id)
-      const [bibleNotes, bibleHighlights, bibleBookmarks, journalEntries, servicePlans] =
-        await Promise.all([
-          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:notes') || ''),
-          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:highlights') || ''),
-          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:bookmarks') || ''),
-          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'journal') || ''),
-          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'service-plans') || ''),
-        ])
-      const payload = {
-        exportedAt: new Date().toISOString(),
-        accountId: user.id,
-        profile,
-        presentationDrafts: drafts,
-        bibleNotes: bibleNotes ?? [],
-        bibleHighlights: bibleHighlights ?? [],
-        bibleBookmarks: bibleBookmarks ?? [],
-        journalEntries: journalEntries ?? [],
-        servicePlans: servicePlans ?? [],
-      }
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `lyricalchurch-account-backup-${new Date().toISOString().slice(0, 10)}.json`
-      a.click()
-      URL.revokeObjectURL(url)
-      showToast('Account data exported to JSON file.', 'success')
-    } catch (err) {
-      showToast(getSupabaseErrorMessage(err, 'Could not export account data.'), 'error')
-    } finally {
-      setExportingData(false)
-    }
-  }
-
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold">My Account</h1>
           <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-            Manage your ministry profile, account security, app preferences, and local/cloud storage.
+            Manage your ministry profile, opt-in creator contacts, and authentication security.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={signOut}
-          className="inline-flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 px-4 py-2 text-xs font-semibold text-red-300 transition self-start"
-        >
-          <LogOut className="h-4 w-4" />
-          Sign Out
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start">
+          <Link
+            to="/settings"
+            className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
+          >
+            <Settings className="h-4 w-4 text-[#C4A5FF]" />
+            App Settings
+          </Link>
+          <button
+            type="button"
+            onClick={signOut}
+            className="inline-flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 px-4 py-2 text-xs font-semibold text-red-300 transition"
+          >
+            <LogOut className="h-4 w-4" />
+            Sign Out
+          </button>
+        </div>
       </div>
 
       {/* Section Navigation */}
@@ -728,6 +640,16 @@ export function AccountPage() {
               <span>Make my profile visible to church teammates and on shared templates</span>
             </label>
 
+            <label className="flex items-center gap-2.5 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={shareBibleProgress}
+                onChange={(e) => setShareBibleProgress(e.target.checked)}
+                className="rounded accent-[#7041A5]"
+              />
+              <span>Share my Bible reading progress, completed books, and current chapter on my public profile</span>
+            </label>
+
             <button
               type="submit"
               disabled={saving || isSuspended}
@@ -738,8 +660,10 @@ export function AccountPage() {
             </button>
           </form>
 
+          {bibleSummary ? <BibleProgressSection summary={bibleSummary} isOwnProfile /> : null}
+
           {/* Opt-In Creator Contact Details (separate from auth email) */}
-          <form onSubmit={handleSaveContacts} className="lc-card p-6 space-y-4">
+          <form id="contacts" onSubmit={handleSaveContacts} className="lc-card p-6 space-y-4 scroll-mt-24">
             <div className="space-y-1">
               <h2 className="font-bold text-base">Creator Contact Information (Opt-In)</h2>
               <p className="text-xs text-[var(--lc-text-muted)]">
@@ -1118,178 +1042,6 @@ export function AccountPage() {
                 </button>
               </div>
             </form>
-          </div>
-
-          {/* Preferences Section */}
-          <form id="preferences" onSubmit={handleSavePreferences} className="lc-card p-6 space-y-5 scroll-mt-24">
-            <h2 className="font-bold text-base flex items-center gap-2">
-              <Sliders className="h-4 w-4 text-[#8B5CF6]" />
-              Preferences
-            </h2>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2 text-xs">
-                <p className="font-semibold">Theme Mode</p>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setTheme(t)}
-                      className={`rounded-lg py-2 capitalize font-medium border transition ${
-                        theme === t
-                          ? 'bg-[#7041A5] border-[#7041A5] text-white'
-                          : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
-                      }`}
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="account-preferred-language" className="text-xs font-semibold">
-                  Preferred Language
-                </label>
-                <select
-                  id="account-preferred-language"
-                  value={preferredLanguage}
-                  onChange={(e) => setPreferredLanguage(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
-                >
-                  {['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'German'].map(
-                    (lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}
-                      </option>
-                    )
-                  )}
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-2 pt-2 border-t border-[var(--lc-border)]">
-              <p className="text-xs font-semibold flex items-center gap-1.5">
-                <Bell className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                Notification Preferences
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.song_suggestions}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, song_suggestions: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Suggested edits on my songs</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.suggestion_decisions}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, suggestion_decisions: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Accepted / rejected suggestions</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.content_likes}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, content_likes: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Likes on my public contributions</span>
-                </label>
-                <span className="text-[11px] text-[var(--lc-text-muted)] self-center">
-                  Admin moderation & security alerts stay enabled.
-                </span>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingPreferences || isSuspended}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-5 py-2.5 text-xs font-semibold transition disabled:opacity-50"
-            >
-              {savingPreferences ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              Save Preferences
-            </button>
-          </form>
-
-          {/* Data & Storage Section */}
-          <div id="data" className="lc-card p-6 space-y-4 scroll-mt-24">
-            <h2 className="font-bold text-base flex items-center gap-2">
-              <HardDrive className="h-4 w-4 text-[#8B5CF6]" />
-              Data & Storage
-            </h2>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
-                <p className="font-semibold text-[var(--lc-text)]">Local Browser Storage (IndexedDB)</p>
-                <p className="text-[var(--lc-text-muted)]">
-                  {storageStats
-                    ? `${storageStats.usedMB} MB used of ${storageStats.quotaMB} MB browser quota.`
-                    : 'Storage estimate unavailable in this browser.'}
-                </p>
-                <p className="text-[11px] text-[var(--lc-text-muted)]">
-                  Stores cached Bible text, offline drafts, and your account-partitioned sync queue on this device.
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
-                <p className="font-semibold text-[var(--lc-text)]">Cloud Sync Status</p>
-                <p className="text-[var(--lc-text-muted)] capitalize">
-                  Status: <span className="font-semibold text-[var(--lc-text)]">{syncState.overallState}</span>
-                  {syncState.pendingCount > 0 ? ` • ${syncState.pendingCount} pending` : ''}
-                  {syncState.failedCount > 0 ? ` • ${syncState.failedCount} failed` : ''}
-                  {syncState.conflictCount > 0 ? ` • ${syncState.conflictCount} conflict` : ''}
-                </p>
-                <p className="text-[11px] text-[var(--lc-text-muted)]">
-                  {syncState.lastSyncedAt
-                    ? `Last synced ${new Date(syncState.lastSyncedAt).toLocaleString()}`
-                    : 'Saved changes sync automatically when online.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-2.5">
-              <button
-                type="button"
-                onClick={async () => {
-                  await appSyncCoordinator.syncPending(user.id, true)
-                  const snap = appSyncCoordinator.getSnapshot()
-                  if (!snap.isOnline) {
-                    showToast('You are offline. Queued items remain saved on this device.', 'warning')
-                  } else if (snap.conflictCount > 0) {
-                    showToast(`${snap.conflictCount} sync conflict(s) require your review.`, 'warning')
-                  } else if (snap.failedCount > 0) {
-                    showToast(`${snap.failedCount} queued item(s) could not sync.`, 'error')
-                  } else {
-                    showToast('Cloud sync completed.', 'success')
-                  }
-                }}
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
-              >
-                <RefreshCw className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                Sync Now
-              </button>
-              <button
-                type="button"
-                disabled={exportingData}
-                onClick={handleExportAccountData}
-                className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5]/20 hover:bg-[#7041A5]/35 border border-[#8B5CF6]/40 text-[#C4A5FF] px-4 py-2 text-xs font-semibold transition disabled:opacity-50"
-              >
-                {exportingData ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                Export My Data (JSON)
-              </button>
-            </div>
           </div>
         </div>
       </div>

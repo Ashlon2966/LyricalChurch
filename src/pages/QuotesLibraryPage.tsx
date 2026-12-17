@@ -67,6 +67,8 @@ export function QuotesLibraryPage() {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [search, setSearch] = useState('')
+  const [catFilter, setCatFilter] = useState('All')
+  const [sortMode, setSortMode] = useState<'recent' | 'alpha' | 'author'>('recent')
   const [quoteText, setQuoteText] = useState('')
   const [author, setAuthor] = useState('')
   const [source, setSource] = useState('')
@@ -177,15 +179,24 @@ export function QuotesLibraryPage() {
     navigate(`/studio?deck=${deck.id}`)
   }
 
-  const filtered = quotes.filter((q) => {
-    const s = search.toLowerCase().trim()
-    if (!s) return true
-    return (
-      q.quote_text.toLowerCase().includes(s) ||
-      q.author.toLowerCase().includes(s) ||
-      q.category.toLowerCase().includes(s)
-    )
-  })
+  const categories = ['All', ...Array.from(new Set(quotes.map((q) => q.category).filter(Boolean)))]
+
+  const filtered = quotes
+    .filter((q) => {
+      if (catFilter !== 'All' && q.category !== catFilter) return false
+      const s = search.toLowerCase().trim()
+      if (!s) return true
+      return (
+        q.quote_text.toLowerCase().includes(s) ||
+        q.author.toLowerCase().includes(s) ||
+        q.category.toLowerCase().includes(s)
+      )
+    })
+    .sort((a, b) => {
+      if (sortMode === 'alpha') return a.quote_text.localeCompare(b.quote_text)
+      if (sortMode === 'author') return a.author.localeCompare(b.author)
+      return 0
+    })
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
@@ -199,14 +210,38 @@ export function QuotesLibraryPage() {
         </p>
       </div>
 
-      <div className="lc-card p-3 relative">
-        <Search className="absolute left-6 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search quotes, authors, or categories..."
-          className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
-        />
+      <div className="lc-card p-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+        <div className="sm:col-span-1 relative">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search quotes, authors..."
+            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2"
+          />
+        </div>
+        <select
+          aria-label="Filter quotation category"
+          value={catFilter}
+          onChange={(e) => setCatFilter(e.target.value)}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+        >
+          {categories.map((c) => (
+            <option key={c} value={c}>
+              {c === 'All' ? 'All Categories' : c}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Sort quotations"
+          value={sortMode}
+          onChange={(e) => setSortMode(e.target.value as 'recent' | 'alpha' | 'author')}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-semibold"
+        >
+          <option value="recent">Time: Recent First</option>
+          <option value="alpha">Alphabetical: A → Z</option>
+          <option value="author">Author: A → Z</option>
+        </select>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

@@ -452,6 +452,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       'country_region',
       'ministry_interests',
       'notification_prefs',
+      'share_bible_progress',
     ] as const
     for (const k of editableKeys) {
       if (k in patch && patch[k] !== undefined) {
@@ -459,12 +460,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('profiles')
       .update(allowedPatch)
       .eq('id', verifiedUid)
       .select()
       .single()
+
+    if (error && /share_bible_progress/i.test(getSupabaseErrorMessage(error)) && 'share_bible_progress' in allowedPatch) {
+      const { share_bible_progress: _omit, ...fallbackPatch } = allowedPatch
+      if (Object.keys(fallbackPatch).length > 0) {
+        const retry = await supabase
+          .from('profiles')
+          .update(fallbackPatch)
+          .eq('id', verifiedUid)
+          .select()
+          .single()
+        data = retry.data
+        error = retry.error
+      } else {
+        data = profile
+        error = null
+      }
+    }
 
     if (error) return { error: getSupabaseErrorMessage(error) }
     activeProfileOwnerRef.current = verifiedUid

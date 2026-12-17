@@ -4,7 +4,8 @@ import {
   validateDeckRename,
   type PresentationProjectSummary,
 } from '../lib/deckManager.ts'
-import { supabase } from '../lib/supabase.ts'
+import { supabase, getSupabaseErrorMessage } from '../lib/supabase.ts'
+import type { PresentationReviewHistoryItem } from '../types/database.ts'
 import type { PresentationDeck } from '../types/studio.ts'
 import {
   deleteStudioDraft,
@@ -128,7 +129,6 @@ export async function saveDeckExplicit(
       contentCategory: updated.contentCategory,
       workspaceId: updated.workspaceId ?? null,
       songId: updated.songId ?? null,
-      isPublic: Boolean(updated.isPublic),
       headerFooter: updated.headerFooter,
       slides: updated.slides,
     },
@@ -252,6 +252,13 @@ export async function saveLocalDeckSnapshot(
 
 function mapSupabaseRowToDeck(data: Record<string, unknown>): PresentationDeck {
   const snapshot = (data.theme_config as { slidesSnapshot?: PresentationDeck['slides'] } | null)?.slidesSnapshot
+  const pubStatus =
+    typeof data.publication_status === 'string' &&
+    ['draft', 'under_review', 'published', 'rejected'].includes(data.publication_status)
+      ? (data.publication_status as PresentationDeck['publicationStatus'])
+      : data.is_public
+        ? 'published'
+        : 'draft'
   return {
     id: data.id as string,
     title: (data.title as string) || 'Untitled Presentation',
@@ -262,7 +269,12 @@ function mapSupabaseRowToDeck(data: Record<string, unknown>): PresentationDeck {
     unit: (data.dimension_unit as PresentationDeck['unit']) || 'px',
     workspaceId: (data.workspace_id as string | null) ?? null,
     songId: (data.song_id as string | null) ?? null,
-    isPublic: Boolean(data.is_public),
+    isPublic: pubStatus === 'published' && Boolean(data.is_public),
+    publicationStatus: pubStatus,
+    reviewNote: typeof data.review_note === 'string' ? data.review_note : '',
+    submittedAt: (data.submitted_at as string | null) ?? null,
+    reviewedAt: (data.reviewed_at as string | null) ?? null,
+    publishedAt: (data.published_at as string | null) ?? null,
     createdBy: (data.created_by as string | null) ?? null,
     headerFooter: (data.header_footer_config as PresentationDeck['headerFooter']) || {},
     slides: snapshot ?? [],
@@ -435,4 +447,83 @@ export async function deleteDeckExplicit(
     syncedToCloud: res.syncedImmediately,
     error: res.op?.errorMessage || undefined,
   }
+}
+
+export async function submitPresentationForReview(
+  deck: PresentationDeck,
+  userId?: string | null
+): Promise<{ ok: boolean; updatedDeck?: PresentationDeck; error?: string }> {
+  if (!userId) return { ok: false, error: 'Authentication required.' }
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, error: 'Submitting a presentation for review requires an internet connection.' }
+  }
+
+  let baseDeck = structuredClone(deck)
+  if (!baseDeck.remoteUpdatedAt) {
+    const syncRes = await saveDeckExplicit(baseDeck, userId)
+    if (!syncRes.ok || !syncRes.syncedToCloud || !syncRes.savedDeck) {
+      return {
+        ok: false,
+        error: syncRes.error || 'Could not sync this presentation to the cloud before submitting for review.',
+      }
+    }
+    baseDeck = structuredClone(syncRes.savedDeck)
+  }
+
+  const { error } = await supabase.rpc('submit_presentation_for_review', {
+    p_presentation_id: baseDeck.id,
+  })
+  if (error) return { ok: false, error: getSupabaseErrorMessage(error) }
+
+  const updatedDeck: PresentationDeck = {
+    ...baseDeck,
+    publicationStatus: 'under_review',
+    isPublic: false,
+    submittedAt: new Date().toISOString(),
+    reviewNote: '',
+  }
+  await saveStudioDraft(updatedDeck.id, updatedDeck, userId)
+  return { ok: true, updatedDeck }
+}
+
+export async function withdrawPresentationPublication(
+  deck: PresentationDeck,
+  userId?: string | null
+): Promise<{ ok: boolean; updatedDeck?: PresentationDeck; error?: string }> {
+  if (!userId) return { ok: false, error: 'Authentication required.' }
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, error: 'Withdrawing a presentation requires an internet connection.' }
+  }
+
+  const { error } = await supabase.rpc('withdraw_presentation_publication', {
+    p_presentation_id: deck.id,
+  })
+  if (error) return { ok: false, error: getSupabaseErrorMessage(error) }
+
+  const updatedDeck: PresentationDeck = {
+    ...structuredClone(deck),
+    publicationStatus: 'draft',
+    isPublic: false,
+    submittedAt: null,
+    publishedAt: null,
+    reviewedAt: null,
+    reviewNote: '',
+  }
+  await saveStudioDraft(updatedDeck.id, updatedDeck, userId)
+  return { ok: true, updatedDeck }
+}
+
+export async function fetchPresentationReviewHistory(
+  presentationId: string
+): Promise<PresentationReviewHistoryItem[]> {
+  if (!supabase || !presentationId) return []
+  const { data, error } = await supabase
+    .from('presentation_review_history')
+    .select('*')
+    .eq('presentation_id', presentationId)
+    .order('created_at', { ascending: false })
+  if (error || !data) return []
+  return data as PresentationReviewHistoryItem[]
 }

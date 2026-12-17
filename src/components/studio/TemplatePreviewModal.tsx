@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  Edit3,
   Eye,
   LayoutTemplate,
   Search,
@@ -61,6 +62,8 @@ export function TemplatePreviewModal({
   applyLabel = 'Apply Template',
   willReplaceContent = false,
   targetDeckTitle,
+  canEdit = false,
+  onEdit,
   onApply,
   onCancel,
 }: {
@@ -68,6 +71,8 @@ export function TemplatePreviewModal({
   applyLabel?: string
   willReplaceContent?: boolean
   targetDeckTitle?: string
+  canEdit?: boolean
+  onEdit?: (tpl: Template) => void
   onApply: (tpl: Template) => void
   onCancel: () => void
 }) {
@@ -209,6 +214,16 @@ export function TemplatePreviewModal({
         ) : null}
 
         <div className="flex flex-wrap justify-end gap-2 text-xs pt-2 border-t border-[var(--lc-border)]">
+          {canEdit && onEdit ? (
+            <button
+              type="button"
+              onClick={() => onEdit(template)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 text-[#C4A5FF] px-4 py-2 font-semibold hover:bg-[#7041A5]/25"
+            >
+              <Edit3 className="h-3.5 w-3.5" />
+              <span>Edit Template</span>
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onCancel}
@@ -235,12 +250,16 @@ export function StudioTemplateGalleryModal({
   templates,
   targetDeckTitle,
   willReplaceContent,
+  canEditTemplate,
+  onEditTemplate,
   onApplyTemplate,
   onClose,
 }: {
   templates: Template[]
   targetDeckTitle: string
   willReplaceContent: boolean
+  canEditTemplate?: (tpl: Template) => boolean
+  onEditTemplate?: (tpl: Template) => void
   onApplyTemplate: (tpl: Template) => void
   onClose: () => void
 }) {
@@ -338,14 +357,27 @@ export function StudioTemplateGalleryModal({
                   <p className="font-bold text-xs sm:text-sm truncate">{tpl.title}</p>
                   <p className="text-[11px] text-[var(--lc-text-muted)] line-clamp-2">{tpl.description}</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setPreviewTarget(tpl)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5]/25 hover:bg-[#7041A5] text-[#C4A5FF] hover:text-white py-2 text-xs font-semibold transition"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span>Preview &amp; Apply</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTarget(tpl)}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5]/25 hover:bg-[#7041A5] text-[#C4A5FF] hover:text-white py-2 text-xs font-semibold transition"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>Preview &amp; Apply</span>
+                  </button>
+                  {canEditTemplate && onEditTemplate && canEditTemplate(tpl) ? (
+                    <button
+                      type="button"
+                      onClick={() => onEditTemplate(tpl)}
+                      title="Edit template globally or save custom slides"
+                      className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 text-[#C4A5FF] px-3 py-2 text-xs font-semibold transition"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
             ))}
           </div>
@@ -357,6 +389,15 @@ export function StudioTemplateGalleryModal({
           template={previewTarget}
           willReplaceContent={willReplaceContent}
           targetDeckTitle={targetDeckTitle}
+          canEdit={Boolean(canEditTemplate && canEditTemplate(previewTarget))}
+          onEdit={
+            onEditTemplate
+              ? (tpl) => {
+                  setPreviewTarget(null)
+                  onEditTemplate(tpl)
+                }
+              : undefined
+          }
           onCancel={() => setPreviewTarget(null)}
           onApply={(tpl) => {
             setPreviewTarget(null)

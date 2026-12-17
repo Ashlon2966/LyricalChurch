@@ -1,0 +1,510 @@
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
+import { Link } from 'react-router-dom'
+import {
+  Bell,
+  BookOpen,
+  Download,
+  HardDrive,
+  Laptop,
+  Loader2,
+  Presentation,
+  RefreshCw,
+  Save,
+  Settings,
+  Sliders,
+  Upload,
+  UserCircle2,
+} from 'lucide-react'
+import { useAuth } from '../contexts/AuthContext'
+import { useTheme } from '../contexts/ThemeContext'
+import { useToast } from '../contexts/ToastContext'
+import { exportFullUserBackupPayload, importUserBackupPayload } from '../lib/backupRestore'
+import { loadBibleSharePreference, saveBibleSharePreference } from '../lib/bibleProgress'
+import { getAppRuntime } from '../lib/runtime'
+import { getSupabaseErrorMessage } from '../lib/supabase'
+import {
+  buildUserScopedKey,
+  estimateCacheUsageMB,
+  getBibleLocalKV,
+  setBibleLocalKV,
+} from '../services/localCache'
+import { appSyncCoordinator, type SyncSnapshot } from '../services/syncEngine'
+import type { AspectRatioPreset, NotificationPreferences, ThemeMode } from '../types/database'
+
+const DEFAULT_NOTIF_PREFS: NotificationPreferences = {
+  song_suggestions: true,
+  suggestion_decisions: true,
+  content_likes: true,
+  moderation_alerts: true,
+}
+
+interface WorkspaceUiPrefs {
+  defaultAspectRatio: AspectRatioPreset
+  defaultBibleMode: 'digital' | 'book'
+  autoSyncOnReconnect: boolean
+}
+
+const DEFAULT_UI_PREFS: WorkspaceUiPrefs = {
+  defaultAspectRatio: '16:9',
+  defaultBibleMode: 'digital',
+  autoSyncOnReconnect: true,
+}
+
+export function SettingsPage() {
+  const { user, profile, isSuspended, loading, updateProfile } = useAuth()
+  const { theme, setTheme } = useTheme()
+  const { showToast } = useToast()
+
+  const [preferredLanguage, setPreferredLanguage] = useState('English')
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(DEFAULT_NOTIF_PREFS)
+  const [uiPrefs, setUiPrefs] = useState<WorkspaceUiPrefs>(DEFAULT_UI_PREFS)
+  const [shareBibleOnProfile, setShareBibleOnProfile] = useState(false)
+
+  const [savingPrefs, setSavingPrefs] = useState(false)
+  const [exportingData, setExportingData] = useState(false)
+  const [importingData, setImportingData] = useState(false)
+  const [storageStats, setStorageStats] = useState<{ usedMB: number; quotaMB: number } | null>(null)
+  const [syncState, setSyncState] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
+  const runtimeKind = getAppRuntime()
+
+  useEffect(() => {
+    const unsubscribe = appSyncCoordinator.subscribe(setSyncState)
+    return unsubscribe
+  }, [])
+
+  useEffect(() => {
+    if (!profile) return
+    setPreferredLanguage(profile.preferred_language || 'English')
+    setNotifPrefs({
+      ...DEFAULT_NOTIF_PREFS,
+      ...(profile.notification_prefs || {}),
+    })
+    if (typeof profile.share_bible_progress === 'boolean') {
+      setShareBibleOnProfile(profile.share_bible_progress)
+    }
+  }, [profile])
+
+  useEffect(() => {
+    if (!user?.id) return
+    let active = true
+    void loadBibleSharePreference(user.id).then((pref) => {
+      if (active && profile?.share_bible_progress === undefined) {
+        setShareBibleOnProfile(pref)
+      }
+    })
+    const key = buildUserScopedKey(user.id, 'app_settings')
+    if (key) {
+      void getBibleLocalKV<Partial<WorkspaceUiPrefs>>(key).then((saved) => {
+        if (!active || !saved) return
+        setUiPrefs({ ...DEFAULT_UI_PREFS, ...saved })
+      })
+    }
+    void estimateCacheUsageMB().then((stats) => {
+      if (active) setStorageStats(stats)
+    })
+    return () => {
+      active = false
+    }
+  }, [user?.id, syncState.lastSyncedAt])
+
+  if (loading) {
+    return (
+      <div className="py-16 flex justify-center">
+        <Loader2 className="h-7 w-7 animate-spin text-[#8B5CF6]" />
+      </div>
+    )
+  }
+
+  if (!user) return null
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault()
+    if (savingPrefs) return
+    setSavingPrefs(true)
+    try {
+      const key = buildUserScopedKey(user.id, 'app_settings')
+      if (key) {
+        await setBibleLocalKV(key, uiPrefs)
+      }
+      await saveBibleSharePreference(user.id, shareBibleOnProfile)
+
+      if (!isSuspended) {
+        const res = await updateProfile({
+          notification_prefs: notifPrefs,
+          preferred_theme: theme,
+          preferred_language: preferredLanguage,
+          share_bible_progress: shareBibleOnProfile,
+        })
+        if (res.error) {
+          showToast(res.error, 'error')
+          return
+        }
+      }
+      showToast('Application settings and preferences saved.', 'success')
+    } finally {
+      setSavingPrefs(false)
+    }
+  }
+
+  const handleExportAccountData = async () => {
+    if (exportingData) return
+    setExportingData(true)
+    try {
+      const payload = await exportFullUserBackupPayload({
+        userId: user.id,
+        profile: (profile as unknown as Record<string, unknown> | null) ?? null,
+        appSettings: uiPrefs as unknown as Record<string, unknown>,
+      })
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `lyricalchurch-backup-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      showToast('Complete worship, Bible, journal, and presentation backup exported.', 'success')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not export local data.'), 'error')
+    } finally {
+      setExportingData(false)
+    }
+  }
+
+  const handleImportAccountData = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || importingData) return
+    setImportingData(true)
+    try {
+      const text = await file.text()
+      const res = await importUserBackupPayload(text, user.id)
+      if (!res.ok || !res.summary) {
+        showToast(res.error || 'Could not import backup JSON.', 'error')
+        return
+      }
+      const s = res.summary
+      showToast(
+        `Restored ${s.decksImported} decks, ${s.notesImported} notes, ${s.journalsImported} journals, ${s.plansImported} service plans, ${s.songsImported} songs & ${s.templatesImported} templates locally.`,
+        'success'
+      )
+      void estimateCacheUsageMB().then(setStorageStats)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Backup restore failed.'), 'error')
+    } finally {
+      setImportingData(false)
+    }
+  }
+
+  const handleRefreshAppCache = async () => {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations()
+      await Promise.all(regs.map((r) => r.update()))
+      showToast('Checked for latest app shell updates.', 'success')
+    } else {
+      window.location.reload()
+    }
+  }
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Settings className="h-6 w-6 text-[#8B5CF6]" />
+            Application Settings
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Customize appearance, language, presentation & Bible defaults, notifications, and offline synchronization.
+          </p>
+        </div>
+
+        <Link
+          to="/account"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
+        >
+          <UserCircle2 className="h-4 w-4 text-[#C4A5FF]" />
+          Manage Profile & Security
+        </Link>
+      </div>
+
+      <form onSubmit={handleSaveSettings} className="space-y-6">
+        {/* Appearance & Language */}
+        <section className="lc-card p-6 space-y-5">
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <Sliders className="h-4 w-4 text-[#8B5CF6]" />
+            Appearance & Language
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-2 text-xs">
+              <p className="font-semibold">Theme Mode</p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setTheme(t)}
+                    className={`rounded-lg py-2 capitalize font-medium border transition ${
+                      theme === t
+                        ? 'bg-[#7041A5] border-[#7041A5] text-white'
+                        : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-preferred-language" className="text-xs font-semibold">
+                Preferred Interface & Song Language
+              </label>
+              <select
+                id="settings-preferred-language"
+                value={preferredLanguage}
+                onChange={(e) => setPreferredLanguage(e.target.value)}
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+              >
+                {['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'German'].map(
+                  (lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  )
+                )}
+              </select>
+            </div>
+          </div>
+        </section>
+
+        {/* Presentation & Bible Workflow Defaults */}
+        <section className="lc-card p-6 space-y-5">
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <Presentation className="h-4 w-4 text-[#8B5CF6]" />
+            Presentation & Bible Defaults
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div className="space-y-1.5">
+              <label htmlFor="settings-aspect-ratio" className="font-semibold flex items-center gap-1.5">
+                <Presentation className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Default New Presentation Dimensions
+              </label>
+              <select
+                id="settings-aspect-ratio"
+                value={uiPrefs.defaultAspectRatio}
+                onChange={(e) =>
+                  setUiPrefs((prev) => ({
+                    ...prev,
+                    defaultAspectRatio: e.target.value as AspectRatioPreset,
+                  }))
+                }
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+              >
+                <option value="16:9">16:9 Widescreen Projector (1920×1080)</option>
+                <option value="4:3">4:3 Sanctuary Screen (1440×1080)</option>
+                <option value="9:16">9:16 Vertical Stream / Mobile (1080×1920)</option>
+                <option value="1:1">1:1 Square Bulletin / Social (1080×1080)</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-bible-mode" className="font-semibold flex items-center gap-1.5">
+                <BookOpen className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Default Bible Reader Interface
+              </label>
+              <select
+                id="settings-bible-mode"
+                value={uiPrefs.defaultBibleMode}
+                onChange={(e) =>
+                  setUiPrefs((prev) => ({
+                    ...prev,
+                    defaultBibleMode: e.target.value as 'digital' | 'book',
+                  }))
+                }
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+              >
+                <option value="digital">Digital Reading Mode</option>
+                <option value="book">Realistic Book Mode (3D Flip)</option>
+              </select>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2.5 text-xs cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={shareBibleOnProfile}
+              onChange={(e) => setShareBibleOnProfile(e.target.checked)}
+              className="rounded accent-[#7041A5]"
+            />
+            <span>Share my Bible reading progress, active/completed book rings, and current chapter on my public profile</span>
+          </label>
+        </section>
+
+        {/* Notifications */}
+        <section className="lc-card p-6 space-y-4">
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <Bell className="h-4 w-4 text-[#8B5CF6]" />
+            Notification Preferences
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifPrefs.song_suggestions}
+                onChange={(e) =>
+                  setNotifPrefs((prev) => ({ ...prev, song_suggestions: e.target.checked }))
+                }
+                className="rounded accent-[#7041A5]"
+              />
+              <span>Suggested edits on my songs</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifPrefs.suggestion_decisions}
+                onChange={(e) =>
+                  setNotifPrefs((prev) => ({ ...prev, suggestion_decisions: e.target.checked }))
+                }
+                className="rounded accent-[#7041A5]"
+              />
+              <span>Accepted / rejected suggestions</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifPrefs.content_likes}
+                onChange={(e) =>
+                  setNotifPrefs((prev) => ({ ...prev, content_likes: e.target.checked }))
+                }
+                className="rounded accent-[#7041A5]"
+              />
+              <span>Likes on my public contributions & comments</span>
+            </label>
+            <span className="text-[11px] text-[var(--lc-text-muted)] self-center">
+              Moderation, review & security alerts always stay active.
+            </span>
+          </div>
+        </section>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={savingPrefs}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-5 py-2.5 text-xs font-semibold transition disabled:opacity-50"
+          >
+            {savingPrefs ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+            Save Application Settings
+          </button>
+        </div>
+      </form>
+
+      {/* Offline Storage, Cloud Sync & Backup */}
+      <section className="lc-card p-6 space-y-4">
+        <h2 className="font-bold text-base flex items-center gap-2">
+          <HardDrive className="h-4 w-4 text-[#8B5CF6]" />
+          Offline Storage & Cloud Synchronization
+        </h2>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
+            <p className="font-semibold text-[var(--lc-text)] flex items-center gap-1.5">
+              <Laptop className="h-3.5 w-3.5 text-[#C4A5FF]" />
+              Platform Runtime
+            </p>
+            <p className="text-[var(--lc-text-muted)]">
+              {runtimeKind === 'tauri'
+                ? 'Windows Desktop Software (Tauri v2)'
+                : runtimeKind === 'pwa'
+                  ? 'Installed Progressive Web App (PWA)'
+                  : 'Web Browser Session'}
+            </p>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Shared central Supabase account & offline IndexedDB storage.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
+            <p className="font-semibold text-[var(--lc-text)]">Local Device Cache (IndexedDB)</p>
+            <p className="text-[var(--lc-text-muted)]">
+              {storageStats
+                ? `${storageStats.usedMB} MB used of ${storageStats.quotaMB} MB available quota.`
+                : 'Storage estimate unavailable in this browser.'}
+            </p>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Strictly partitioned by your verified user account.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
+            <p className="font-semibold text-[var(--lc-text)]">Cloud Sync Queue</p>
+            <p className="text-[var(--lc-text-muted)] capitalize">
+              Status: <span className="font-semibold text-[var(--lc-text)]">{syncState.overallState}</span>
+              {syncState.pendingCount > 0 ? ` • ${syncState.pendingCount} pending` : ''}
+              {syncState.failedCount > 0 ? ` • ${syncState.failedCount} failed` : ''}
+              {syncState.conflictCount > 0 ? ` • ${syncState.conflictCount} conflict` : ''}
+            </p>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              {syncState.lastSyncedAt
+                ? `Last synced ${new Date(syncState.lastSyncedAt).toLocaleString()}`
+                : 'Saved drafts synchronize automatically when online.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={async () => {
+              await appSyncCoordinator.syncPending(user.id, true)
+              const snap = appSyncCoordinator.getSnapshot()
+              if (!snap.isOnline) {
+                showToast('You are offline. Queued changes remain safely stored locally.', 'warning')
+              } else if (snap.conflictCount > 0) {
+                showToast(`${snap.conflictCount} sync conflict(s) require your review.`, 'warning')
+              } else if (snap.failedCount > 0) {
+                showToast(`${snap.failedCount} queued operation(s) failed to sync.`, 'error')
+              } else {
+                showToast('Cloud synchronization completed.', 'success')
+              }
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Sync Now
+          </button>
+          <button
+            type="button"
+            disabled={exportingData}
+            onClick={handleExportAccountData}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5]/20 hover:bg-[#7041A5]/35 border border-[#8B5CF6]/40 text-[#C4A5FF] px-4 py-2 text-xs font-semibold transition disabled:opacity-50"
+          >
+            {exportingData ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            Export My Data (JSON)
+          </button>
+          <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition cursor-pointer">
+            {importingData ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5 text-[#C4A5FF]" />}
+            <span>{importingData ? 'Restoring...' : 'Import Backup (JSON)'}</span>
+            <input
+              type="file"
+              accept="application/json,.json"
+              disabled={importingData}
+              onChange={handleImportAccountData}
+              className="hidden"
+            />
+          </label>
+          {runtimeKind !== 'tauri' ? (
+            <button
+              type="button"
+              onClick={() => void handleRefreshAppCache()}
+              className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Check PWA Update
+            </button>
+          ) : null}
+        </div>
+      </section>
+    </div>
+  )
+}

@@ -13,13 +13,21 @@ import {
   Sparkles,
   UserX,
 } from 'lucide-react'
+import { BibleProgressSection } from '../components/bible/BibleProgressSection'
 import { ContactCreatorModal } from '../components/community/ContactCreatorModal'
 import { EngagementBar } from '../components/community/EngagementBar'
 import { SongCard } from '../components/songs/SongCard'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
+import { useAuth } from '../contexts/AuthContext'
+import {
+  loadBibleSharePreference,
+  loadOwnBibleProfileSummary,
+  type BibleProfileSummary,
+} from '../lib/bibleProgress'
 import {
   fetchCreatorPublicContent,
   fetchCreatorStats,
+  fetchPublicCreatorBibleProgress,
   fetchPublicCreatorByUsername,
   type CreatorProfileStats,
   type CreatorPublicContent,
@@ -30,8 +38,10 @@ import type { PublicCreatorProfile } from '../types/database'
 type ContentFilter = 'all' | 'songs' | 'templates' | 'other'
 
 export function CreatorProfilePage() {
+  const { user } = useAuth()
   const { username } = useParams<{ username: string }>()
   const [creator, setCreator] = useState<PublicCreatorProfile | null>(null)
+  const [bibleProgress, setBibleProgress] = useState<BibleProfileSummary | null>(null)
   const [stats, setStats] = useState<CreatorProfileStats>({
     total_songs: 0,
     total_templates: 0,
@@ -61,13 +71,23 @@ export function CreatorProfilePage() {
         if (!active) return
         setCreator(prof)
         if (prof) {
-          const [st, pubContent] = await Promise.all([
+          const [st, pubContent, remoteBible] = await Promise.all([
             fetchCreatorStats(prof.id),
             fetchCreatorPublicContent(prof.id),
+            fetchPublicCreatorBibleProgress(prof.id),
           ])
           if (!active) return
           setStats(st)
           setContent(pubContent)
+          if (remoteBible) {
+            setBibleProgress(remoteBible)
+          } else if (user?.id === prof.id) {
+            const shared = Boolean(prof.share_bible_progress) || (await loadBibleSharePreference(user.id))
+            if (shared) {
+              const own = await loadOwnBibleProfileSummary(user.id)
+              if (active && own) setBibleProgress({ ...own, shareOnProfile: true })
+            }
+          }
         }
       })
       .finally(() => {
@@ -219,6 +239,11 @@ export function CreatorProfilePage() {
           <p className="text-2xl font-bold mt-1">{stats.total_likes_received}</p>
         </div>
       </div>
+
+      {/* Shared Bible Reading Progress (opt-in only) */}
+      {bibleProgress ? (
+        <BibleProgressSection summary={bibleProgress} isOwnProfile={user?.id === creator.id} />
+      ) : null}
 
       {/* Filter Tabs */}
       <div className="flex flex-wrap items-center gap-2">

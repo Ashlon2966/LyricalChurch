@@ -15,6 +15,7 @@ import {
   Guitar,
   Heart,
   ImagePlus,
+  ListOrdered,
   ListPlus,
   Loader2,
   MessageSquarePlus,
@@ -49,8 +50,10 @@ import {
   transposeChordPro,
 } from '../lib/chords'
 import { getShareOrigin } from '../lib/appOrigin'
+import { collectYouTubeThumbnailCandidates } from '../lib/youtube'
 import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter'
+import { expandChordProByArrangement, expandSongSectionsByArrangement } from '../lib/songArrangement'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import {
   fetchPublicCreatorsMap,
@@ -89,6 +92,8 @@ export function SongDetailPage() {
 
   const [song, setSong] = useState<Song | null>(null)
   const [sections, setSections] = useState<LyricSection[]>([])
+  const [arrangement, setArrangement] = useState<string[]>([])
+  const [followArrangement, setFollowArrangement] = useState(true)
   const [creatorProfile, setCreatorProfile] = useState<PublicCreatorProfile | null>(null)
   const [suggestions, setSuggestions] = useState<SongEditSuggestion[]>([])
   const [suggestionAuthors, setSuggestionAuthors] = useState<Record<string, PublicCreatorProfile>>({})
@@ -177,6 +182,7 @@ export function SongDetailPage() {
       const s = detail.song
       setSong(s)
       setSections(detail.sections)
+      setArrangement(detail.arrangement)
       setChordPro(detail.chordPro)
       setChordBaseKey(detail.chordKey)
       setDisplayKey(detail.chordKey || s.original_key || 'C')
@@ -609,13 +615,21 @@ export function SongDetailPage() {
     let content = ''
     if (format === 'cho' && chordPro.trim()) {
       const diff = getSemitoneDiff(chordBaseKey, displayKey)
+      const baseChordText =
+        followArrangement && arrangement.length > 0 && sections.length > 0
+          ? expandChordProByArrangement(chordPro, sections, arrangement)
+          : chordPro
       content = `{title: ${song.title}}\n{artist: ${song.artist_name}}\n{key: ${displayKey}}\n\n${transposeChordPro(
-        chordPro,
+        baseChordText,
         diff,
         displayKey
       )}`
     } else {
-      const body = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+      const ordered =
+        followArrangement && arrangement.length > 0
+          ? expandSongSectionsByArrangement(sections, arrangement).map((item) => item.section)
+          : sections
+      const body = ordered.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
       content = `${song.title}\n${song.artist_name}\nKey: ${displayKey}\n\n${
         body || 'No lyrics stored yet. Add licensed lyrics in LyricalChurch.'
       }`
@@ -689,11 +703,11 @@ export function SongDetailPage() {
       </div>
 
       <div className="lc-card p-6 sm:p-8 space-y-6">
-        {/* Header & Primary Actions */}
-        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-          <div className="flex flex-col sm:flex-row items-start gap-4">
-            {/* Song Cover Artwork Showcase */}
-            <div className="relative w-full sm:w-52 aspect-video sm:aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shrink-0 shadow-lg bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
+        {/* Hero Header: Artwork + Song Identity */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-center">
+          {/* Song Cover Artwork Showcase */}
+          <div className="md:col-span-4 lg:col-span-3">
+            <div className="relative w-full max-w-[260px] mx-auto md:mx-0 aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shadow-lg bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
               {song.cover_url && !coverImgError ? (
                 <img
                   key={song.cover_url}
@@ -748,64 +762,69 @@ export function SongDetailPage() {
                 </div>
               ) : null}
             </div>
-
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 font-semibold">
-                  {song.category_name}
-                </span>
-                <span className="rounded-lg border border-[var(--lc-border)] px-2.5 py-0.5">{song.language}</span>
-                {song.is_public_domain ? (
-                  <span className="rounded-lg bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 font-medium">
-                    Public Domain
-                  </span>
-                ) : null}
-              </div>
-              <h1 className="text-2xl sm:text-3xl font-bold">{song.title}</h1>
-              <p className="text-sm text-[var(--lc-text-muted)]">
-                {song.artist_name}
-                {song.worship_band && song.worship_band !== song.artist_name ? ` • ${song.worship_band}` : ''}
-              </p>
-              {song.cover_attribution ? (
-                <p className="text-[11px] text-[var(--lc-text-muted)]">Cover art: {song.cover_attribution}</p>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                {creatorProfile?.username ? (
-                  <Link
-                    to={`/creator/${creatorProfile.username}`}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[#C4A5FF] hover:border-[#8B5CF6] transition"
-                  >
-                    {creatorProfile.avatar_url ? (
-                      <img
-                        src={creatorProfile.avatar_url}
-                        alt={creatorProfile.display_name || creatorProfile.username}
-                        className="h-4 w-4 rounded-full object-cover"
-                      />
-                    ) : (
-                      <User className="h-3.5 w-3.5" />
-                    )}
-                    <span>Shared by {creatorProfile.display_name || creatorProfile.username}</span>
-                  </Link>
-                ) : song.created_by === null ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[var(--lc-text-muted)]">
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                    Platform Catalog (Admin Managed)
-                  </span>
-                ) : null}
-                {user && song.created_by === user.id ? (
-                  <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-                    Your Contribution
-                  </span>
-                ) : null}
-              </div>
-              {isDbSong ? (
-                <div className="pt-2">
-                  <EngagementBar contentType="song" contentId={song.id} onNotify={showToast} />
-                </div>
-              ) : null}
-            </div>
           </div>
 
+          <div className="md:col-span-8 lg:col-span-9 min-w-0 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 font-semibold">
+                {song.category_name}
+              </span>
+              <span className="rounded-lg border border-[var(--lc-border)] px-2.5 py-0.5">{song.language}</span>
+              {song.is_public_domain ? (
+                <span className="rounded-lg bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 font-medium">
+                  Public Domain
+                </span>
+              ) : null}
+            </div>
+            <h1 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight leading-tight">
+              {song.title}
+            </h1>
+            <p className="text-sm sm:text-base text-[var(--lc-text-muted)]">
+              {song.artist_name}
+              {song.worship_band && song.worship_band !== song.artist_name ? ` • ${song.worship_band}` : ''}
+            </p>
+            {song.cover_attribution ? (
+              <p className="text-[11px] text-[var(--lc-text-muted)]">Cover art: {song.cover_attribution}</p>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+              {creatorProfile?.username ? (
+                <Link
+                  to={`/creator/${creatorProfile.username}`}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[#C4A5FF] hover:border-[#8B5CF6] transition"
+                >
+                  {creatorProfile.avatar_url ? (
+                    <img
+                      src={creatorProfile.avatar_url}
+                      alt={creatorProfile.display_name || creatorProfile.username}
+                      className="h-4 w-4 rounded-full object-cover"
+                    />
+                  ) : (
+                    <User className="h-3.5 w-3.5" />
+                  )}
+                  <span>Shared by {creatorProfile.display_name || creatorProfile.username}</span>
+                </Link>
+              ) : song.created_by === null ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[var(--lc-text-muted)]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                  Platform Catalog (Admin Managed)
+                </span>
+              ) : null}
+              {user && song.created_by === user.id ? (
+                <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                  Your Contribution
+                </span>
+              ) : null}
+            </div>
+            {isDbSong ? (
+              <div className="pt-1.5">
+                <EngagementBar contentType="song" contentId={song.id} onNotify={showToast} />
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Dedicated Clean Action Toolbar Strip */}
+        <div className="pt-4 border-t border-[var(--lc-border)]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to={`/studio?song=${encodeURIComponent(song.slug || song.id)}`}
@@ -825,7 +844,9 @@ export function SongDetailPage() {
                 Edit Song Info / Key
               </button>
             ) : null}
+          </div>
 
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={toggleFavourite}
@@ -1059,6 +1080,32 @@ export function SongDetailPage() {
             ) : null}
           </div>
 
+          {arrangement.length > 0 && sections.length > 0 && (activeTab === 'lyrics' || activeTab === 'chords') ? (
+            <div className="rounded-2xl border border-[#8B5CF6]/30 bg-[#7041A5]/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 font-bold text-[#C4A5FF] mr-1">
+                  <ListOrdered className="h-3.5 w-3.5" />
+                  Worship Order:
+                </span>
+                {expandSongSectionsByArrangement(sections, arrangement).map((item, idx, arr) => (
+                  <span key={item.key} className="inline-flex items-center gap-1 text-[11px]">
+                    <span className="rounded-md border border-[#8B5CF6]/35 bg-[var(--lc-bg)] px-2 py-0.5 font-medium text-[#C4A5FF]">
+                      {item.section.section_label}
+                    </span>
+                    {idx < arr.length - 1 ? <span className="text-[var(--lc-text-muted)]">→</span> : null}
+                  </span>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setFollowArrangement((v) => !v)}
+                className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[11px] font-semibold hover:border-[#8B5CF6]"
+              >
+                {followArrangement ? 'Showing Arranged Order' : 'Showing Unique Sections'}
+              </button>
+            </div>
+          ) : null}
+
           {activeTab === 'lyrics' ? (
             sections.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-[var(--lc-border)] p-8 text-center space-y-3">
@@ -1089,15 +1136,31 @@ export function SongDetailPage() {
               </div>
             ) : (
               <div className="space-y-4">
-                {sections.map((sec) => (
+                {(followArrangement && arrangement.length > 0
+                  ? expandSongSectionsByArrangement(sections, arrangement)
+                  : sections.map((sec, idx) => ({
+                      key: `${sec.id}-${idx}`,
+                      section: sec,
+                      occurrenceNumber: 1,
+                      totalOccurrences: 1,
+                      isRepeat: false,
+                    }))
+                ).map(({ key: rowKey, section: sec, occurrenceNumber, isRepeat }) => (
                   <div
-                    key={sec.id}
+                    key={rowKey}
                     className="rounded-2xl bg-[var(--lc-bg)] p-5 border border-[var(--lc-border)] space-y-2"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF]">
-                        {sec.section_label}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF]">
+                          {sec.section_label}
+                        </span>
+                        {isRepeat ? (
+                          <span className="rounded-full bg-[#7041A5]/25 px-2 py-0.5 text-[10px] font-semibold text-[#C4A5FF]">
+                            Repeat #{occurrenceNumber}
+                          </span>
+                        ) : null}
+                      </div>
                       <button
                         type="button"
                         onClick={() => {
@@ -1118,7 +1181,14 @@ export function SongDetailPage() {
 
           {activeTab === 'chords' ? (
             chordPro.trim() ? (
-              <ChordSheetDisplay chordProText={chordPro} baseKey={chordBaseKey} displayKey={displayKey} />
+              <ChordSheetDisplay
+                chordProText={chordPro}
+                baseKey={chordBaseKey}
+                displayKey={displayKey}
+                sections={sections}
+                arrangement={arrangement}
+                applyArrangement={followArrangement}
+              />
             ) : (
               <div className="rounded-2xl border border-dashed border-[var(--lc-border)] p-8 text-center space-y-3 text-xs text-[var(--lc-text-muted)]">
                 <p>No chord sheet saved yet.</p>
@@ -1148,9 +1218,11 @@ export function SongDetailPage() {
               songId={song.id}
               language={song.language}
               initialSections={sections}
+              initialArrangement={arrangement}
               userId={user?.id || 'local'}
-              onSaved={(saved) => {
+              onSaved={(saved, savedArrangement) => {
                 setSections(saved)
+                setArrangement(savedArrangement)
                 setSong((prev) => (prev ? { ...prev, has_lyrics: saved.length > 0 } : prev))
               }}
             />
@@ -1161,6 +1233,8 @@ export function SongDetailPage() {
               songId={song.id}
               initialKey={chordBaseKey}
               initialChordPro={chordPro}
+              sections={sections}
+              arrangement={arrangement}
               userId={user?.id || 'local'}
               onSaved={(savedText, savedKey) => {
                 setChordPro(savedText)
@@ -1186,9 +1260,11 @@ export function SongDetailPage() {
         primaryUrl={song.youtube_url}
         videos={(song.youtube_videos || []) as YoutubeVideoRef[]}
         canEdit={canEditSong}
+        currentCoverUrl={song.cover_url || ''}
         onUpdated={(primaryUrl, videos) =>
           setSong((prev) => (prev ? { ...prev, youtube_url: primaryUrl, youtube_videos: videos } : prev))
         }
+        onApplyCoverThumbnail={canEditSong ? handleSelectArtworkUrl : undefined}
       />
 
       {/* Community Edit Suggestions & Creator Review Queue */}
@@ -1814,6 +1890,13 @@ export function SongDetailPage() {
           artistName={song.artist_name}
           currentCoverUrl={song.cover_url}
           currentAttribution={coverAttribution || song.cover_attribution || ''}
+          youtubeThumbnails={collectYouTubeThumbnailCandidates(
+            (song.youtube_videos as YoutubeVideoRef[] | undefined)?.length
+              ? (song.youtube_videos as YoutubeVideoRef[])
+              : song.youtube_url
+                ? [{ label: 'Original', url: song.youtube_url }]
+                : []
+          )}
           busy={uploadingCover}
           onClose={() => setArtworkModalOpen(false)}
           onSelectUrl={handleSelectArtworkUrl}

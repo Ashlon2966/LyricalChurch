@@ -1,9 +1,16 @@
-const CACHE_NAME = 'lyricalchurch-shell-v2'
+const CACHE_NAME = 'lyricalchurch-shell-v3'
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon.svg']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(APP_SHELL))
+      .then(() => {
+        if (!self.registration.active) {
+          return self.skipWaiting()
+        }
+      })
   )
 })
 
@@ -18,22 +25,35 @@ self.addEventListener('activate', (event) => {
   )
 })
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting()
+  }
+})
+
 self.addEventListener('fetch', (event) => {
   const { request } = event
   if (request.method !== 'GET') return
 
   const url = new URL(request.url)
-  // Never intercept Supabase API, auth, realtime, or external origins
-  if (url.origin !== self.location.origin || url.pathname.startsWith('/api')) return
+  // Never intercept Supabase API, auth callbacks, storage, functions, or external origins
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api') ||
+    url.pathname.startsWith('/auth')
+  ) {
+    return
+  }
 
-  // Network-first for HTML navigation (skip caching auth callbacks); stale-while-revalidate for static assets
+  // Network-first for HTML navigation so fresh deploys immediately reflect updated UI
   if (request.mode === 'navigate') {
-    if (url.pathname.startsWith('/auth')) return
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone()
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+          if (response.ok) {
+            const copy = response.clone()
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+          }
           return response
         })
         .catch(() => caches.match('/index.html'))
@@ -41,17 +61,34 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  event.respondWith(
-    caches.match(request).then(
-      (cached) =>
-        cached ||
-        fetch(request).then((response) => {
-          if (response.ok) {
-            const copy = response.clone()
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
-          }
-          return response
-        })
+  // Content-hashed Vite /assets/* bundles are immutable -> cache-first
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(request).then(
+        (cached) =>
+          cached ||
+          fetch(request).then((response) => {
+            if (response.ok) {
+              const copy = response.clone()
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+            }
+            return response
+          })
+      )
     )
+    return
+  }
+
+  // Non-hashed files (/hero-*, /manifest.webmanifest, /bible/*): network-first with offline cache fallback
+  event.respondWith(
+    fetch(request)
+      .then((response) => {
+        if (response.ok && response.status !== 206) {
+          const copy = response.clone()
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+        }
+        return response
+      })
+      .catch(() => caches.match(request))
   )
 })

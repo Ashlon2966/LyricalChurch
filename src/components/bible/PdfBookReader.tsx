@@ -4,6 +4,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import {
   Bookmark,
+  BookHeart,
   ChevronLeft,
   ChevronRight,
   Loader2,
@@ -213,6 +214,40 @@ export function PdfBookReader({
     setJumpInput(String(prev))
   }
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return
+      }
+      if (e.key === 'ArrowRight') {
+        if (pageNum + step <= numPages) {
+          e.preventDefault()
+          const next = Math.min(numPages, pageNum + step)
+          if (mode === 'book') {
+            setFlipDir('next')
+            setTimeout(() => setFlipDir('idle'), 450)
+          }
+          setPageNum(next)
+          setJumpInput(String(next))
+        }
+      } else if (e.key === 'ArrowLeft') {
+        if (pageNum > 1) {
+          e.preventDefault()
+          const prev = Math.max(1, pageNum - step)
+          if (mode === 'book') {
+            setFlipDir('prev')
+            setTimeout(() => setFlipDir('idle'), 450)
+          }
+          setPageNum(prev)
+          setJumpInput(String(prev))
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [pageNum, numPages, step, mode])
+
   const handleJump = (e: FormEvent) => {
     e.preventDefault()
     const target = Math.max(1, Math.min(numPages || 1, Number(jumpInput) || 1))
@@ -342,6 +377,21 @@ export function PdfBookReader({
 
           <button
             type="button"
+            onClick={() =>
+              navigate(
+                `/journal?ref=${encodeURIComponent(`${title} p.${pageNum}`)}&excerpt=${encodeURIComponent(
+                  extractedText.trim().slice(0, 600)
+                )}`
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 font-semibold"
+          >
+            <BookHeart className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Journal Page
+          </button>
+
+          <button
+            type="button"
             onClick={sendToPresentation}
             className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3 py-1.5 font-semibold"
           >
@@ -388,7 +438,7 @@ export function PdfBookReader({
 
         <div
           className={`mx-auto flex flex-col md:flex-row items-start justify-center gap-3 transition-transform duration-300 ${
-            flipDir === 'next' ? 'scale-[0.99]' : flipDir === 'prev' ? 'scale-[0.99]' : ''
+            flipDir === 'next' ? '[transform:rotateY(-4deg)_scale(0.99)]' : flipDir === 'prev' ? '[transform:rotateY(4deg)_scale(0.99)]' : ''
           }`}
         >
           <div className="bg-white rounded-xl shadow-2xl overflow-hidden max-w-full">

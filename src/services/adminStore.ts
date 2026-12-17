@@ -1,14 +1,23 @@
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
+import {
+  resolveHomepageCopyConfig,
+  type HeroBrandingConfig,
+  type HomepageCopyConfig,
+} from '../lib/heroBranding.ts'
 import type {
   ActivityLogItem,
   AdminVoteStats,
   AuditActorType,
+  BackgroundAssetRecord,
   ContentReport,
+  MasterSlideTemplateRecord,
   ModerationStatus,
   OwnerGovernanceOverview,
   PlatformAuditLog,
   PlatformRole,
   PlatformSetting,
+  Presentation,
+  PresentationPublicationStatus,
   Profile,
   ReportStatus,
   Song,
@@ -134,6 +143,9 @@ export async function adminModerateContent(
   note = ''
 ): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(contentId)) {
+    return { error: 'Save starter item to cloud first before applying moderation flags.' }
+  }
   const { error } = await supabase.rpc('admin_moderate_content', {
     p_content_type: contentType,
     p_content_id: contentId,
@@ -189,6 +201,9 @@ export async function adminCreateTemplate(input: {
 
 export async function adminDeleteTemplate(templateId: string): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(templateId)) {
+    return { error: 'Built-in starter templates can be edited globally via Edit Starter Globally.' }
+  }
   const { error } = await supabase.from('templates').delete().eq('id', templateId)
   return { error: error ? getSupabaseErrorMessage(error) : null }
 }
@@ -455,4 +470,147 @@ export async function fetchOwnerAuditLogs(
   })
   if (error) return { logs: [], error: getSupabaseErrorMessage(error) }
   return { logs: (data ?? []) as PlatformAuditLog[], error: null }
+}
+
+// ============================================================================
+// PHASE 1 GOVERNANCE: PRESENTATION REVIEWS, CURATED RESOURCES & HERO BRANDING
+// ============================================================================
+
+export interface AdminPresentationReviewRow extends Presentation {
+  publication_status?: PresentationPublicationStatus
+  review_note?: string
+  submitted_at?: string | null
+  reviewed_by?: string | null
+  reviewed_at?: string | null
+  published_at?: string | null
+}
+
+export async function fetchAdminReviewPresentations(): Promise<{
+  presentations: AdminPresentationReviewRow[]
+  error: string | null
+}> {
+  if (!supabase) return { presentations: [], error: 'Supabase not configured.' }
+  const { data, error } = await supabase
+    .from('presentations')
+    .select('*')
+    .in('publication_status', ['under_review', 'published', 'rejected'])
+    .order('updated_at', { ascending: false })
+  if (error) return { presentations: [], error: getSupabaseErrorMessage(error) }
+  return { presentations: (data ?? []) as AdminPresentationReviewRow[], error: null }
+}
+
+export async function adminReviewPresentation(
+  presentationId: string,
+  decision: 'published' | 'rejected',
+  reviewNote = ''
+): Promise<{ error: string | null }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  const { error } = await supabase.rpc('review_presentation_publication', {
+    p_presentation_id: presentationId,
+    p_decision: decision,
+    p_review_note: reviewNote.trim(),
+  })
+  return { error: error ? getSupabaseErrorMessage(error) : null }
+}
+
+export async function fetchAdminCuratedCatalogs(): Promise<{
+  masterSlides: MasterSlideTemplateRecord[]
+  backgrounds: BackgroundAssetRecord[]
+  error: string | null
+}> {
+  if (!supabase) return { masterSlides: [], backgrounds: [], error: 'Supabase not configured.' }
+  const [mstRes, bgRes] = await Promise.all([
+    supabase.from('master_slide_templates').select('*').order('created_at', { ascending: false }),
+    supabase.from('background_assets').select('*').order('created_at', { ascending: false }),
+  ])
+  const err = mstRes.error || bgRes.error
+  return {
+    masterSlides: (mstRes.data ?? []) as MasterSlideTemplateRecord[],
+    backgrounds: (bgRes.data ?? []) as BackgroundAssetRecord[],
+    error: err ? getSupabaseErrorMessage(err) : null,
+  }
+}
+
+export async function adminSetCuratedResourceApproval(
+  resourceTable: 'templates' | 'master_slide_templates' | 'background_assets',
+  resourceId: string,
+  flags: {
+    isPlatformApproved?: boolean | null
+    isFeatured?: boolean | null
+    isBuiltin?: boolean | null
+    isPublic?: boolean | null
+  }
+): Promise<{ error: string | null }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resourceId)) {
+    return { error: 'Edit starter item globally first before setting approval flags.' }
+  }
+  const { error } = await supabase.rpc('admin_set_curated_resource_approval', {
+    p_resource_table: resourceTable,
+    p_resource_id: resourceId,
+    p_is_platform_approved: flags.isPlatformApproved ?? null,
+    p_is_featured: flags.isFeatured ?? null,
+    p_is_builtin: flags.isBuiltin ?? null,
+    p_is_public: flags.isPublic ?? null,
+  })
+  return { error: error ? getSupabaseErrorMessage(error) : null }
+}
+
+export async function uploadPlatformHeroImage(
+  file: File
+): Promise<{ url: string | null; error: string | null }> {
+  if (!supabase) return { url: null, error: 'Supabase not configured.' }
+  const allowedTypes = new Set(['image/png', 'image/webp', 'image/jpeg', 'image/avif'])
+  if (!allowedTypes.has(file.type)) {
+    return { url: null, error: 'Please upload a PNG, WEBP, JPG, or AVIF image.' }
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    return { url: null, error: 'Hero image must be 5 MB or smaller.' }
+  }
+  const ext = (file.name.split('.').pop() || 'webp').toLowerCase().replace(/[^a-z0-9]/g, '')
+  const safeExt = ['png', 'webp', 'jpg', 'jpeg', 'avif'].includes(ext) ? ext : 'webp'
+  const objectPath = `hero/hero-${Date.now()}.${safeExt}`
+  const { error: uploadErr } = await supabase.storage
+    .from('platform-branding')
+    .upload(objectPath, file, { upsert: true })
+  if (uploadErr) return { url: null, error: getSupabaseErrorMessage(uploadErr) }
+
+  void supabase
+    .rpc('record_storage_audit_event', {
+      p_bucket_id: 'platform-branding',
+      p_object_path: objectPath,
+      p_operation: 'upload',
+    })
+    .then(() => {}, () => {})
+
+  const { data } = supabase.storage.from('platform-branding').getPublicUrl(objectPath)
+  return { url: data.publicUrl, error: null }
+}
+
+export async function adminSetHomepageHero(
+  config: Partial<HeroBrandingConfig>
+): Promise<{ branding: HeroBrandingConfig | null; error: string | null }> {
+  if (!supabase) return { branding: null, error: 'Supabase not configured.' }
+  const { data, error } = await supabase.rpc('admin_set_homepage_hero', {
+    p_config: config,
+  })
+  if (error) return { branding: null, error: getSupabaseErrorMessage(error) }
+  return { branding: (data as HeroBrandingConfig) ?? null, error: null }
+}
+
+export async function adminSetHomepageContent(
+  copy: Partial<HomepageCopyConfig>,
+  updatedBy: string
+): Promise<{ copy: HomepageCopyConfig | null; error: string | null }> {
+  if (!supabase) return { copy: null, error: 'Supabase not configured.' }
+  const normalized = resolveHomepageCopyConfig(copy)
+  const { error } = await adminUpsertPlatformSetting(
+    'homepage_content',
+    normalized as unknown as Record<string, unknown>,
+    'Public homepage hero copy, CTAs, dashboard title, and sanctuary banner',
+    true,
+    updatedBy
+  )
+  if (error) return { copy: null, error }
+  return { copy: normalized, error: null }
 }

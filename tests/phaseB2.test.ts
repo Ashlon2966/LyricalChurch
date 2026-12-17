@@ -225,8 +225,9 @@ test('Phase B2 (11-13): Global visibility permission checks block offline, suspe
   )
 
   const syncSrc = readFileSync(path.join(root, 'src/services/syncEngine.ts'), 'utf8')
-  assert.match(syncSrc, /fields\.is_public\s*=\s*Boolean\(p\.isPublic\)/)
-  assert.match(syncSrc, /isCreatorOrNew/)
+  // Phase 1 / Migration 017: ordinary sync must NOT write is_public or publication columns
+  assert.doesNotMatch(syncSrc, /fields\.is_public\s*=/)
+  assert.match(syncSrc, /under_review.*published|publication_status/)
 
   const studioSrc = readFileSync(path.join(root, 'src/pages/PresentationStudioPage.tsx'), 'utf8')
   assert.match(studioSrc, /Delete presentation permanently\?/)

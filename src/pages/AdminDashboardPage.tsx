@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   Activity,
   AlertTriangle,
@@ -40,13 +40,19 @@ import {
   adminDeleteTemplate,
   adminModerateContent,
   adminResolveReport,
+  adminReviewPresentation,
   adminSetAccountStatus,
+  adminSetCuratedResourceApproval,
+  adminSetHomepageContent,
+  adminSetHomepageHero,
   adminSetUserRole,
   adminUpdateUserProfile,
   adminUpsertPlatformSetting,
   fetchAdminAuditLogs,
+  fetchAdminCuratedCatalogs,
   fetchAdminOverview,
   fetchAdminReports,
+  fetchAdminReviewPresentations,
   fetchAdminSongs,
   fetchAdminSuggestions,
   fetchAdminTemplates,
@@ -58,11 +64,33 @@ import {
   fetchSongCategories,
   fetchSuperadminSlots,
   ownerManageSuperadminSlot,
+  uploadPlatformHeroImage,
   type AdminOverviewStats,
+  type AdminPresentationReviewRow,
   type AdminUserRecord,
 } from '../services/adminStore'
+import {
+  DEFAULT_HERO_BRANDING,
+  DEFAULT_HOMEPAGE_COPY,
+  fetchPublicHeroBranding,
+  fetchPublicHomepageContent,
+  hexToRgbTuple,
+  resolveHeroBrandingConfig,
+  type HeroBrandingConfig,
+  type HeroFocalPoint,
+  type HomepageCopyConfig,
+} from '../lib/heroBranding'
+import { SEED_TEMPLATES } from '../data/seedSongs'
+import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
 import { reviewSongSuggestion } from '../services/communityStore'
-import { createSongUnified, updateSongDetailsUnified } from '../services/songStore'
+import {
+  createSongUnified,
+  getSeedOverrideTargetId,
+  isStarterTemplateId,
+  mergeTemplatesCatalog,
+  saveUserTemplateUnified,
+  updateSongDetailsUnified,
+} from '../services/songStore'
 import {
   adjustAdminOverviewCounts,
   patchAdminUserProfileInList,
@@ -81,7 +109,9 @@ import type {
   ActivityLogItem,
   AdminVoteStats,
   AuditActorType,
+  BackgroundAssetRecord,
   ContentReport,
+  MasterSlideTemplateRecord,
   ModerationStatus,
   OwnerGovernanceOverview,
   PlatformAuditLog,
@@ -101,6 +131,7 @@ type AdminTab =
   | 'audit'
   | 'users'
   | 'songs'
+  | 'presentations'
   | 'templates'
   | 'suggestions'
   | 'reports'
@@ -116,7 +147,19 @@ interface ConfirmModalState {
 
 export function AdminDashboardPage() {
   const { user, isPlatformOwner, superadminSlot, isSuperAdmin, isPlatformAdmin } = useAuth()
-  const [tab, setTab] = useState<AdminTab>('overview')
+  const [searchParams] = useSearchParams()
+  const [tab, setTab] = useState<AdminTab>(() => {
+    const req = searchParams.get('tab') as AdminTab | null
+    if (
+      req &&
+      ['overview', 'audit', 'users', 'songs', 'presentations', 'templates', 'suggestions', 'reports', 'settings'].includes(
+        req
+      )
+    ) {
+      return req
+    }
+    return 'overview'
+  })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -140,7 +183,15 @@ export function AdminDashboardPage() {
   const [selectedAuditRow, setSelectedAuditRow] = useState<PlatformAuditLog | null>(null)
   const [users, setUsers] = useState<AdminUserRecord[]>([])
   const [songs, setSongs] = useState<Song[]>([])
+  const [reviewPresentations, setReviewPresentations] = useState<AdminPresentationReviewRow[]>([])
+  const [presReviewNotes, setPresReviewNotes] = useState<Record<string, string>>({})
   const [templates, setTemplates] = useState<Template[]>([])
+  const [masterSlides, setMasterSlides] = useState<MasterSlideTemplateRecord[]>([])
+  const [backgrounds, setBackgrounds] = useState<BackgroundAssetRecord[]>([])
+  const [heroDraft, setHeroDraft] = useState<HeroBrandingConfig>(() => ({ ...DEFAULT_HERO_BRANDING }))
+  const [heroCopyDraft, setHeroCopyDraft] = useState<HomepageCopyConfig>(() => ({ ...DEFAULT_HOMEPAGE_COPY }))
+  const [heroUploading, setHeroUploading] = useState(false)
+  const [editTemplateTarget, setEditTemplateTarget] = useState<Template | null>(null)
   const [suggestions, setSuggestions] = useState<Array<SongEditSuggestion & { song_title?: string; song_slug?: string }>>([])
   const [reports, setReports] = useState<ContentReport[]>([])
   const [categories, setCategories] = useState<SongCategoryItem[]>([])
@@ -270,6 +321,10 @@ export function AdminDashboardPage() {
         logRes,
         slotRes,
         ownerOvRes,
+        presRes,
+        catalogRes,
+        heroCfg,
+        heroCopyCfg,
       ] = await Promise.all([
         isPlatformAdmin ? fetchAdminOverview() : Promise.resolve({ stats: null, error: null }),
         isPlatformAdmin ? fetchAdminUsers() : Promise.resolve({ users: [], error: null }),
@@ -282,6 +337,10 @@ export function AdminDashboardPage() {
         isPlatformAdmin ? fetchAdminAuditLogs(40) : Promise.resolve({ logs: [], error: null }),
         isPlatformOwner ? fetchSuperadminSlots() : Promise.resolve({ slots: [], error: null }),
         isPlatformOwner ? fetchOwnerGovernanceOverview() : Promise.resolve({ overview: null, error: null }),
+        isPlatformAdmin ? fetchAdminReviewPresentations() : Promise.resolve({ presentations: [], error: null }),
+        isPlatformAdmin ? fetchAdminCuratedCatalogs() : Promise.resolve({ masterSlides: [], backgrounds: [], error: null }),
+        fetchPublicHeroBranding(),
+        fetchPublicHomepageContent(),
       ])
 
       const firstErr = ovRes.error || uRes.error || sRes.error || tRes.error || sugRes.error || repRes.error
@@ -291,7 +350,12 @@ export function AdminDashboardPage() {
       if (ovRes.stats) setOverview(ovRes.stats)
       setUsers(uRes.users)
       setSongs(sRes.songs)
-      setTemplates(tRes.templates)
+      setReviewPresentations(presRes.presentations)
+      setTemplates(mergeTemplatesCatalog(tRes.templates, [], SEED_TEMPLATES))
+      setMasterSlides(catalogRes.masterSlides)
+      setBackgrounds(catalogRes.backgrounds)
+      setHeroDraft(heroCfg)
+      setHeroCopyDraft(heroCopyCfg)
       setSuggestions(sugRes.suggestions)
       setReports(repRes.reports)
       setCategories(catList)
@@ -583,7 +647,7 @@ export function AdminDashboardPage() {
       'Template created.',
       async () => {
         const res = await fetchAdminTemplates()
-        if (!res.error) setTemplates(res.templates)
+        if (!res.error) setTemplates(mergeTemplatesCatalog(res.templates, [], SEED_TEMPLATES))
         setOverview((prev) => adjustAdminOverviewCounts(prev, { total_templates: 1 }))
       }
     )
@@ -664,7 +728,16 @@ export function AdminDashboardPage() {
                   ['audit', 'Complete Audit History', History],
                 ] as Array<[AdminTab, string, typeof Activity]>)
               : []),
-            ...(isPlatformAdmin ? ([['users', `Users (${users.length})`, Users]] as Array<[AdminTab, string, typeof Activity]>) : []),
+            ...(isPlatformAdmin
+              ? ([
+                  ['users', `Users (${users.length})`, Users],
+                  [
+                    'presentations',
+                    `Deck Reviews (${reviewPresentations.filter((p) => p.publication_status === 'under_review').length})`,
+                    Eye,
+                  ],
+                ] as Array<[AdminTab, string, typeof Activity]>)
+              : []),
             ['songs', `Songs (${songs.length})`, Music2],
             ['templates', `Templates (${templates.length})`, LayoutTemplate],
             ['suggestions', `Suggestions (${overview?.pending_suggestions ?? suggestions.filter((s) => s.status === 'pending').length})`, FileDiff],
@@ -942,6 +1015,219 @@ export function AdminDashboardPage() {
               )
             })}
           </div>
+
+
+          {isPlatformAdmin ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-4">
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Master Slide Layouts ({masterSlides.length})</h3>
+                {masterSlides.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud master slide templates found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {masterSlides.map((m) => (
+                      <div key={m.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{m.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {m.category} • {m.is_platform_approved ? 'Approved' : 'Pending'}
+                            {m.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !m.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('master_slide_templates', m.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                  isPublic: nextApproved,
+                                }),
+                              nextApproved ? 'Master layout approved.' : 'Master layout approval removed.',
+                              () => {
+                                setMasterSlides((prev) =>
+                                  prev.map((x) =>
+                                    x.id === m.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved, is_public: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {m.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Background Assets ({backgrounds.length})</h3>
+                {backgrounds.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud background assets found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {backgrounds.map((b) => (
+                      <div key={b.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{b.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {b.category} • {b.is_platform_approved ? 'Approved' : 'Pending'}
+                            {b.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !b.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('background_assets', b.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                }),
+                              nextApproved ? 'Background asset approved.' : 'Background approval removed.',
+                              () => {
+                                setBackgrounds((prev) =>
+                                  prev.map((x) =>
+                                    x.id === b.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {b.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
+      {tab === 'presentations' && isPlatformAdmin ? (
+        <div className="space-y-3">
+          {reviewPresentations.length === 0 ? (
+            <EmptyState
+              title="No presentation submissions"
+              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
+            />
+          ) : (
+            reviewPresentations.map((pres) => {
+              const creator = userById.get(pres.created_by)
+              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
+              const noteDraft = presReviewNotes[pres.id] ?? ''
+              return (
+                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{pres.title}</span>
+                        <span
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                            pubStatus === 'under_review'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : pubStatus === 'published'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                          }`}
+                        >
+                          {pubStatus.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-[var(--lc-text-muted)]">
+                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
+                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
+                      </p>
+                      {pres.review_note ? (
+                        <p className="text-red-200">Review note: {pres.review_note}</p>
+                      ) : null}
+                    </div>
+
+                    <Link
+                      to={`/present/${pres.id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Inspect Slides
+                    </Link>
+                  </div>
+
+                  {pubStatus === 'under_review' ? (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={noteDraft}
+                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
+                        placeholder="Optional approval note, or required reason when rejecting..."
+                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
+                            'Presentation approved and published.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
+                      >
+                        Approve & Publish
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !noteDraft.trim()}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
+                            'Presentation rejected with feedback.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })
+          )}
         </div>
       ) : null}
 
@@ -1343,6 +1629,219 @@ export function AdminDashboardPage() {
               )
             })}
           </div>
+
+
+          {isPlatformAdmin ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-4">
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Master Slide Layouts ({masterSlides.length})</h3>
+                {masterSlides.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud master slide templates found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {masterSlides.map((m) => (
+                      <div key={m.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{m.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {m.category} • {m.is_platform_approved ? 'Approved' : 'Pending'}
+                            {m.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !m.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('master_slide_templates', m.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                  isPublic: nextApproved,
+                                }),
+                              nextApproved ? 'Master layout approved.' : 'Master layout approval removed.',
+                              () => {
+                                setMasterSlides((prev) =>
+                                  prev.map((x) =>
+                                    x.id === m.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved, is_public: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {m.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Background Assets ({backgrounds.length})</h3>
+                {backgrounds.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud background assets found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {backgrounds.map((b) => (
+                      <div key={b.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{b.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {b.category} • {b.is_platform_approved ? 'Approved' : 'Pending'}
+                            {b.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !b.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('background_assets', b.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                }),
+                              nextApproved ? 'Background asset approved.' : 'Background approval removed.',
+                              () => {
+                                setBackgrounds((prev) =>
+                                  prev.map((x) =>
+                                    x.id === b.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {b.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
+      {tab === 'presentations' && isPlatformAdmin ? (
+        <div className="space-y-3">
+          {reviewPresentations.length === 0 ? (
+            <EmptyState
+              title="No presentation submissions"
+              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
+            />
+          ) : (
+            reviewPresentations.map((pres) => {
+              const creator = userById.get(pres.created_by)
+              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
+              const noteDraft = presReviewNotes[pres.id] ?? ''
+              return (
+                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{pres.title}</span>
+                        <span
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                            pubStatus === 'under_review'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : pubStatus === 'published'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                          }`}
+                        >
+                          {pubStatus.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-[var(--lc-text-muted)]">
+                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
+                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
+                      </p>
+                      {pres.review_note ? (
+                        <p className="text-red-200">Review note: {pres.review_note}</p>
+                      ) : null}
+                    </div>
+
+                    <Link
+                      to={`/present/${pres.id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Inspect Slides
+                    </Link>
+                  </div>
+
+                  {pubStatus === 'under_review' ? (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={noteDraft}
+                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
+                        placeholder="Optional approval note, or required reason when rejecting..."
+                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
+                            'Presentation approved and published.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
+                      >
+                        Approve & Publish
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !noteDraft.trim()}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
+                            'Presentation rejected with feedback.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })
+          )}
         </div>
       ) : null}
 
@@ -1492,6 +1991,219 @@ export function AdminDashboardPage() {
               )
             })}
           </div>
+
+
+          {isPlatformAdmin ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-4">
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Master Slide Layouts ({masterSlides.length})</h3>
+                {masterSlides.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud master slide templates found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {masterSlides.map((m) => (
+                      <div key={m.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{m.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {m.category} • {m.is_platform_approved ? 'Approved' : 'Pending'}
+                            {m.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !m.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('master_slide_templates', m.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                  isPublic: nextApproved,
+                                }),
+                              nextApproved ? 'Master layout approved.' : 'Master layout approval removed.',
+                              () => {
+                                setMasterSlides((prev) =>
+                                  prev.map((x) =>
+                                    x.id === m.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved, is_public: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {m.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Background Assets ({backgrounds.length})</h3>
+                {backgrounds.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud background assets found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {backgrounds.map((b) => (
+                      <div key={b.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{b.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {b.category} • {b.is_platform_approved ? 'Approved' : 'Pending'}
+                            {b.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !b.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('background_assets', b.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                }),
+                              nextApproved ? 'Background asset approved.' : 'Background approval removed.',
+                              () => {
+                                setBackgrounds((prev) =>
+                                  prev.map((x) =>
+                                    x.id === b.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {b.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
+      {tab === 'presentations' && isPlatformAdmin ? (
+        <div className="space-y-3">
+          {reviewPresentations.length === 0 ? (
+            <EmptyState
+              title="No presentation submissions"
+              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
+            />
+          ) : (
+            reviewPresentations.map((pres) => {
+              const creator = userById.get(pres.created_by)
+              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
+              const noteDraft = presReviewNotes[pres.id] ?? ''
+              return (
+                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{pres.title}</span>
+                        <span
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                            pubStatus === 'under_review'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : pubStatus === 'published'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                          }`}
+                        >
+                          {pubStatus.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-[var(--lc-text-muted)]">
+                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
+                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
+                      </p>
+                      {pres.review_note ? (
+                        <p className="text-red-200">Review note: {pres.review_note}</p>
+                      ) : null}
+                    </div>
+
+                    <Link
+                      to={`/present/${pres.id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Inspect Slides
+                    </Link>
+                  </div>
+
+                  {pubStatus === 'under_review' ? (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={noteDraft}
+                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
+                        placeholder="Optional approval note, or required reason when rejecting..."
+                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
+                            'Presentation approved and published.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
+                      >
+                        Approve & Publish
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !noteDraft.trim()}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
+                            'Presentation rejected with feedback.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })
+          )}
         </div>
       ) : null}
 
@@ -1513,11 +2225,25 @@ export function AdminDashboardPage() {
             {templates.map((t) => {
               const creator = t.creator_id ? userById.get(t.creator_id) : undefined
               const mod = t.moderation_status || 'published'
+              const isSeedTpl = isStarterTemplateId(t.id)
               return (
                 <div key={t.id} className="lc-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-bold text-sm">{t.title}</span>
+                      {isSeedTpl ? (
+                        <span className="rounded bg-[#7041A5]/25 text-[#C4A5FF] px-1.5 py-0.5 text-[10px] font-semibold">
+                          Built-in Starter
+                        </span>
+                      ) : t.is_platform_approved ? (
+                        <span className="rounded bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 text-[10px] font-semibold">
+                          Platform Approved
+                        </span>
+                      ) : (
+                        <span className="rounded bg-white/10 text-[var(--lc-text-muted)] px-1.5 py-0.5 text-[10px]">
+                          Community Unapproved
+                        </span>
+                      )}
                       {t.is_featured ? (
                         <span className="rounded bg-amber-500/20 text-amber-300 px-1.5 py-0.5 text-[10px]">Featured</span>
                       ) : null}
@@ -1529,7 +2255,53 @@ export function AdminDashboardPage() {
                     </p>
                   </div>
                   {isPlatformAdmin ? (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!isSeedTpl ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !t.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('templates', t.id, {
+                                  isPlatformApproved: nextApproved,
+                                }),
+                              nextApproved ? 'Template platform-approved.' : 'Template approval revoked.',
+                              () => {
+                                setTemplates((prev) =>
+                                  prev.map((item) =>
+                                    item.id === t.id
+                                      ? {
+                                          ...item,
+                                          is_platform_approved: nextApproved,
+                                          is_featured: nextApproved ? item.is_featured : false,
+                                        }
+                                      : item
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className={`rounded-lg border px-2.5 py-1.5 inline-flex items-center gap-1 ${
+                            t.is_platform_approved
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-[var(--lc-border)]'
+                          }`}
+                        >
+                          <Check className="h-3 w-3" />
+                          {t.is_platform_approved ? 'Revoke Approval' : 'Approve'}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setEditTemplateTarget(t)}
+                        className="rounded-lg border border-[#8B5CF6]/45 bg-[#7041A5]/15 px-2.5 py-1.5 inline-flex items-center gap-1 text-[#C4A5FF]"
+                      >
+                        <Edit3 className="h-3 w-3" />
+                        {isSeedTpl ? 'Edit Starter Globally' : 'Edit Slides'}
+                      </button>
+                      {!isSeedTpl ? (
+                        <>
                       <button
                         type="button"
                         onClick={() => {
@@ -1592,12 +2364,226 @@ export function AdminDashboardPage() {
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                        </>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
               )
             })}
           </div>
+
+          {isPlatformAdmin ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-4">
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Master Slide Layouts ({masterSlides.length})</h3>
+                {masterSlides.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud master slide templates found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {masterSlides.map((m) => (
+                      <div key={m.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{m.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {m.category} • {m.is_platform_approved ? 'Approved' : 'Pending'}
+                            {m.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !m.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('master_slide_templates', m.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                  isPublic: nextApproved,
+                                }),
+                              nextApproved ? 'Master layout approved.' : 'Master layout approval removed.',
+                              () => {
+                                setMasterSlides((prev) =>
+                                  prev.map((x) =>
+                                    x.id === m.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved, is_public: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {m.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lc-card p-4 space-y-3 text-xs">
+                <h3 className="font-bold text-sm">Background Assets ({backgrounds.length})</h3>
+                {backgrounds.length === 0 ? (
+                  <p className="text-[var(--lc-text-muted)]">No cloud background assets found.</p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {backgrounds.map((b) => (
+                      <div key={b.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{b.title}</p>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {b.category} • {b.is_platform_approved ? 'Approved' : 'Pending'}
+                            {b.is_builtin ? ' • Built-in' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextApproved = !b.is_platform_approved
+                            void runAction(
+                              () =>
+                                adminSetCuratedResourceApproval('background_assets', b.id, {
+                                  isPlatformApproved: nextApproved,
+                                  isBuiltin: nextApproved,
+                                }),
+                              nextApproved ? 'Background asset approved.' : 'Background approval removed.',
+                              () => {
+                                setBackgrounds((prev) =>
+                                  prev.map((x) =>
+                                    x.id === b.id
+                                      ? { ...x, is_platform_approved: nextApproved, is_builtin: nextApproved }
+                                      : x
+                                  )
+                                )
+                              }
+                            )
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 font-semibold shrink-0"
+                        >
+                          {b.is_platform_approved ? 'Revoke' : 'Approve & Built-In'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
+      {tab === 'presentations' && isPlatformAdmin ? (
+        <div className="space-y-3">
+          {reviewPresentations.length === 0 ? (
+            <EmptyState
+              title="No presentation submissions"
+              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
+            />
+          ) : (
+            reviewPresentations.map((pres) => {
+              const creator = userById.get(pres.created_by)
+              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
+              const noteDraft = presReviewNotes[pres.id] ?? ''
+              return (
+                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{pres.title}</span>
+                        <span
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                            pubStatus === 'under_review'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : pubStatus === 'published'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                          }`}
+                        >
+                          {pubStatus.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-[var(--lc-text-muted)]">
+                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
+                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
+                      </p>
+                      {pres.review_note ? (
+                        <p className="text-red-200">Review note: {pres.review_note}</p>
+                      ) : null}
+                    </div>
+
+                    <Link
+                      to={`/present/${pres.id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Inspect Slides
+                    </Link>
+                  </div>
+
+                  {pubStatus === 'under_review' ? (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={noteDraft}
+                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
+                        placeholder="Optional approval note, or required reason when rejecting..."
+                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
+                            'Presentation approved and published.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
+                      >
+                        Approve & Publish
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !noteDraft.trim()}
+                        onClick={() =>
+                          void runAction(
+                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
+                            'Presentation rejected with feedback.',
+                            () => {
+                              setReviewPresentations((prev) =>
+                                prev.map((x) =>
+                                  x.id === pres.id
+                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
+                                    : x
+                                )
+                              )
+                            }
+                          )
+                        }
+                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })
+          )}
         </div>
       ) : null}
 
@@ -1938,6 +2924,342 @@ export function AdminDashboardPage() {
                 </div>
               ))}
             </div>
+          </div>
+
+          {/* Homepage Hero Branding & Written Dashboard Copy Manager (Owner / Superadmin) */}
+          <div id="homepage-editor" className="lc-card p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-bold text-base">Homepage Hero Background & Written Copy (Owner / Superadmin)</h2>
+                <p className="text-[var(--lc-text-muted)]">
+                  Customize both the homepage background image and what is written on the Sanctuary Hero & Featured section.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {heroDraft.imageUrl !== DEFAULT_HERO_BRANDING.imageUrl ? (
+                  <button
+                    type="button"
+                    disabled={!isSuperAdmin}
+                    onClick={() => setHeroDraft((prev) => ({ ...prev, imageUrl: DEFAULT_HERO_BRANDING.imageUrl, source: 'default_local' }))}
+                    className="rounded-xl border border-[var(--lc-border)] px-3 py-1.5 font-semibold"
+                  >
+                    Reset Image
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={!isSuperAdmin}
+                  onClick={() => setHeroCopyDraft({ ...DEFAULT_HOMEPAGE_COPY })}
+                  className="rounded-xl border border-[var(--lc-border)] px-3 py-1.5 font-semibold"
+                >
+                  Reset Copy to Defaults
+                </button>
+              </div>
+            </div>
+
+            {/* Live Preview */}
+            <div className="relative overflow-hidden rounded-2xl border border-[#8B5CF6]/35 bg-[#14111D] p-6 text-white">
+              <img
+                src={resolveHeroBrandingConfig(heroDraft).imageUrl}
+                alt={heroDraft.altText}
+                className="absolute inset-0 h-full w-full object-cover pointer-events-none"
+                style={{
+                  filter: `blur(${resolveHeroBrandingConfig(heroDraft).blurPx}px)`,
+                  objectPosition: heroDraft.focalPoint,
+                }}
+              />
+              <div
+                className="absolute inset-0 pointer-events-none"
+                style={{
+                  background: `linear-gradient(105deg, rgba(${hexToRgbTuple(heroDraft.overlayColor)}, ${Math.min(0.95, resolveHeroBrandingConfig(heroDraft).overlayOpacity + 0.16)}) 0%, rgba(${hexToRgbTuple(heroDraft.overlayColor)}, ${resolveHeroBrandingConfig(heroDraft).overlayOpacity}) 100%)`,
+                }}
+              />
+              <div className="relative z-10 max-w-xl space-y-2">
+                {heroCopyDraft.announcementBanner ? (
+                  <div className="rounded-lg bg-amber-500/20 border border-amber-300/40 px-2.5 py-1 text-[11px] text-amber-100">
+                    {heroCopyDraft.announcementBanner}
+                  </div>
+                ) : null}
+                <p className="text-[11px] font-semibold text-[#E2D4FF]">{heroCopyDraft.badgeText}</p>
+                <p className="text-lg font-bold">
+                  {heroCopyDraft.headingLinePrefix}{' '}
+                  <span className="text-[#C4A5FF]">{heroCopyDraft.headingHighlight}</span>{' '}
+                  {heroCopyDraft.headingLineSuffix}
+                </p>
+                <p className="text-[11px] text-zinc-200/85 line-clamp-2">{heroCopyDraft.subtitle}</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-semibold">Approved Image URL or Upload</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    disabled={!isSuperAdmin}
+                    value={heroDraft.imageUrl}
+                    onChange={(e) => setHeroDraft((prev) => ({ ...prev, imageUrl: e.target.value }))}
+                    className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-mono text-[11px]"
+                  />
+                  {isSuperAdmin ? (
+                    <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/20 px-3 py-2 font-semibold text-[#C4A5FF] cursor-pointer shrink-0">
+                      {heroUploading ? 'Uploading...' : 'Upload'}
+                      <input
+                        type="file"
+                        accept="image/png,image/webp,image/jpeg,image/avif"
+                        disabled={heroUploading}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0]
+                          if (!file) return
+                          setHeroUploading(true)
+                          try {
+                            const res = await uploadPlatformHeroImage(file)
+                            if (res.error) setError(res.error)
+                            else if (res.url) {
+                              setHeroDraft((prev) => ({ ...prev, imageUrl: res.url!, source: 'platform_approved' }))
+                              showToast('Uploaded hero image to platform-branding bucket.')
+                            }
+                          } finally {
+                            setHeroUploading(false)
+                          }
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Overlay Opacity ({Math.round(heroDraft.overlayOpacity * 100)}%)</label>
+                <input
+                  type="range"
+                  min={0.45}
+                  max={0.92}
+                  step={0.01}
+                  disabled={!isSuperAdmin}
+                  value={heroDraft.overlayOpacity}
+                  onChange={(e) => setHeroDraft((prev) => ({ ...prev, overlayOpacity: Number(e.target.value) }))}
+                  className="w-full accent-[#7041A5]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Blur ({heroDraft.blurPx}px)</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={12}
+                  step={1}
+                  disabled={!isSuperAdmin}
+                  value={heroDraft.blurPx}
+                  onChange={(e) => setHeroDraft((prev) => ({ ...prev, blurPx: Number(e.target.value) }))}
+                  className="w-full accent-[#7041A5]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Focal Point</label>
+                <select
+                  disabled={!isSuperAdmin}
+                  value={heroDraft.focalPoint}
+                  onChange={(e) => setHeroDraft((prev) => ({ ...prev, focalPoint: e.target.value as HeroFocalPoint }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                >
+                  <option value="center">Center</option>
+                  <option value="top">Top</option>
+                  <option value="bottom">Bottom</option>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Overlay Color (#RRGGBB)</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={heroDraft.overlayColor}
+                  onChange={(e) => setHeroDraft((prev) => ({ ...prev, overlayColor: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-semibold">Alt Text Description</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={200}
+                  value={heroDraft.altText}
+                  onChange={(e) => setHeroDraft((prev) => ({ ...prev, altText: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-semibold">Top Sanctuary Announcement Banner (optional)</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={240}
+                  placeholder="Leave blank to hide banner, or announce upcoming Sunday worship events..."
+                  value={heroCopyDraft.announcementBanner}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, announcementBanner: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-semibold">Hero Badge Pill Text</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={120}
+                  value={heroCopyDraft.badgeText}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, badgeText: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Headline Prefix</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={100}
+                  value={heroCopyDraft.headingLinePrefix}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, headingLinePrefix: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Gradient Highlight</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={80}
+                  value={heroCopyDraft.headingHighlight}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, headingHighlight: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Headline Suffix</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={80}
+                  value={heroCopyDraft.headingLineSuffix}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, headingLineSuffix: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Search Placeholder</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={140}
+                  value={heroCopyDraft.searchPlaceholder}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, searchPlaceholder: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-4">
+                <label className="font-semibold">Hero Subtitle Description</label>
+                <textarea
+                  rows={2}
+                  disabled={!isSuperAdmin}
+                  maxLength={420}
+                  value={heroCopyDraft.subtitle}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, subtitle: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Primary CTA Label</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={60}
+                  value={heroCopyDraft.primaryCtaLabel}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, primaryCtaLabel: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Secondary CTA Label</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={60}
+                  value={heroCopyDraft.secondaryCtaLabel}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, secondaryCtaLabel: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Featured Section Heading</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={90}
+                  value={heroCopyDraft.featuredTitle}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, featuredTitle: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold">Featured Section Subtitle</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  maxLength={200}
+                  value={heroCopyDraft.featuredSubtitle}
+                  onChange={(e) => setHeroCopyDraft((prev) => ({ ...prev, featuredSubtitle: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+            </div>
+
+            {isSuperAdmin ? (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      async () => {
+                        const heroRes = await adminSetHomepageHero(resolveHeroBrandingConfig(heroDraft))
+                        if (heroRes.branding) setHeroDraft(heroRes.branding)
+                        const copyRes = user
+                          ? await adminSetHomepageContent(heroCopyDraft, user.id)
+                          : { copy: null, error: 'Authenticated Superadmin session required.' }
+                        if (copyRes.copy) setHeroCopyDraft(copyRes.copy)
+                        return { error: heroRes.error || copyRes.error }
+                      },
+                      'Homepage hero branding and written dashboard copy updated.'
+                    )
+                  }
+                  className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                >
+                  Save Homepage Background & Copy
+                </button>
+              </div>
+            ) : (
+              <p className="text-[11px] text-[var(--lc-text-muted)]">
+                Only the permanent Owner and active Superadmins may update homepage hero branding.
+              </p>
+            )}
           </div>
 
           {/* Platform Settings (Super Admin edits) */}
@@ -2380,6 +3702,31 @@ export function AdminDashboardPage() {
             </form>
           </div>
         </div>
+      ) : null}
+
+      {editTemplateTarget && user ? (
+        <TemplateEditorModal
+          initialTemplate={editTemplateTarget}
+          canEditOriginal={isSuperAdmin || isPlatformOwner || !isStarterTemplateId(editTemplateTarget.id)}
+          isAdminMode={isSuperAdmin || isPlatformOwner || isPlatformAdmin}
+          onClose={() => setEditTemplateTarget(null)}
+          onSave={async (input, asNewCopy) => {
+            const saved = await saveUserTemplateUnified(
+              {
+                ...input,
+                id: asNewCopy ? undefined : input.id,
+              },
+              user.id,
+              { isAdmin: true }
+            )
+            const overriddenSeedId = getSeedOverrideTargetId(saved)
+            setTemplates((prev) => [
+              saved,
+              ...prev.filter((item) => item.id !== saved.id && (!overriddenSeedId || item.id !== overriddenSeedId)),
+            ])
+            showToast(asNewCopy ? `Created copy "${saved.title}".` : `Updated template "${saved.title}".`)
+          }}
+        />
       ) : null}
     </div>
   )

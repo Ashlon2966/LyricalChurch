@@ -23,7 +23,7 @@ test('Phase 5 AdminDashboardPage enforces Owner-only Delete Auth, Superadmin Aut
   assert.match(ADMIN_DASHBOARD, /adminSetAccountStatus/)
   assert.match(ADMIN_DASHBOARD, /isSuperAdmin && canModifyTarget && !targetSlot && !rec\.roles\.includes\('super_admin'\)[\s\S]*?Auth Ban/)
   assert.match(ADMIN_DASHBOARD, /isPlatformOwner && !isTargetOwner && rec\.profile\.id !== user\?\.id[\s\S]*?adminAuthDeleteUser/)
-  assert.match(ADMIN_DASHBOARD, /isPlatformAdmin \? \(\[\['users'/)
+  assert.match(ADMIN_DASHBOARD, /isPlatformAdmin\s*\?\s*\(\[\s*\['users'/)
   assert.match(ADMIN_DASHBOARD, /tab === 'users' && isPlatformAdmin/)
   assert.match(ADMIN_DASHBOARD, /tab === 'settings' && isPlatformAdmin/)
   assert.match(ADMIN_DASHBOARD, /'auth\.users'/)

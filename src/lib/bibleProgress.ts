@@ -110,3 +110,138 @@ export function computeFlipLeafIndices(
     backPageIdx: (spreadIndex + 1) * 2,
   }
 }
+
+export interface BibleBookProgressSummary {
+  bookId: number
+  bookName: string
+  testament: 'OT' | 'NT'
+  chaptersRead: number
+  totalChapters: number
+  percent: number
+  status: 'in_progress' | 'completed'
+}
+
+export interface BibleHistoryEntry {
+  bookId: number
+  bookName: string
+  chapter: number
+  translation: string
+  visitedAt: string
+}
+
+export interface BibleProfileSummary {
+  shareOnProfile: boolean
+  currentPoint: {
+    bookId: number
+    bookName: string
+    chapter: number
+    translation: 'KJV' | 'BBE'
+    updatedAt?: string
+  }
+  totalChaptersRead: number
+  totalBibleChapters: number
+  overallPercent: number
+  completedBooksCount: number
+  startedBooksCount: number
+  books: BibleBookProgressSummary[]
+  recentHistory: BibleHistoryEntry[]
+}
+
+export const TOTAL_BIBLE_CHAPTERS = BIBLE_BOOKS.reduce((sum, b) => sum + b.chaptersCount, 0)
+
+export function computeBibleBookProgressList(completedChapterKeys: string[]): BibleBookProgressSummary[] {
+  const readByBook = new Map<number, Set<number>>()
+  for (const rawKey of completedChapterKeys) {
+    if (typeof rawKey !== 'string') continue
+    const [bRaw, cRaw] = rawKey.split(':')
+    const bId = Number(bRaw)
+    const ch = Number(cRaw)
+    if (!Number.isInteger(bId) || !Number.isInteger(ch)) continue
+    const bookMeta = BIBLE_BOOKS.find((b) => b.id === bId)
+    if (!bookMeta || ch < 1 || ch > bookMeta.chaptersCount) continue
+    if (!readByBook.has(bId)) readByBook.set(bId, new Set())
+    readByBook.get(bId)!.add(ch)
+  }
+
+  const summaries: BibleBookProgressSummary[] = []
+  for (const book of BIBLE_BOOKS) {
+    const readSet = readByBook.get(book.id)
+    if (!readSet || readSet.size === 0) continue
+    const chaptersRead = readSet.size
+    const percent = Math.min(100, Math.round((chaptersRead / book.chaptersCount) * 100))
+    const status: BibleBookProgressSummary['status'] =
+      chaptersRead >= book.chaptersCount ? 'completed' : 'in_progress'
+    summaries.push({
+      bookId: book.id,
+      bookName: book.name,
+      testament: book.testament,
+      chaptersRead,
+      totalChapters: book.chaptersCount,
+      percent,
+      status,
+    })
+  }
+
+  // Sort in-progress books first (most recently read progress visibility), then completed books in canonical order
+  return summaries.sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'in_progress' ? -1 : 1
+    return a.bookId - b.bookId
+  })
+}
+
+export function buildBibleProfileSummary(params: {
+  progress: BibleReadingProgress
+  completedChapterKeys: string[]
+  history?: BibleHistoryEntry[]
+  shareOnProfile: boolean
+}): BibleProfileSummary {
+  const safe = sanitizeBibleProgress(params.progress)
+  const currentBook = BIBLE_BOOKS.find((b) => b.id === safe.bookId) ?? BIBLE_BOOKS[0]
+  const books = computeBibleBookProgressList(params.completedChapterKeys)
+  const totalChaptersRead = books.reduce((sum, b) => sum + b.chaptersRead, 0)
+  const overallPercent = Math.min(100, Math.round((totalChaptersRead / Math.max(1, TOTAL_BIBLE_CHAPTERS)) * 100))
+
+  return {
+    shareOnProfile: params.shareOnProfile,
+    currentPoint: {
+      bookId: currentBook.id,
+      bookName: currentBook.name,
+      chapter: safe.chapter,
+      translation: safe.translation,
+      updatedAt: safe.updatedAt,
+    },
+    totalChaptersRead,
+    totalBibleChapters: TOTAL_BIBLE_CHAPTERS,
+    overallPercent,
+    completedBooksCount: books.filter((b) => b.status === 'completed').length,
+    startedBooksCount: books.filter((b) => b.status === 'in_progress').length,
+    books,
+    recentHistory: (params.history ?? []).slice(0, 8),
+  }
+}
+
+export async function loadBibleSharePreference(userId?: string | null): Promise<boolean> {
+  if (!userId) return false
+  const stored = await getBibleLocalKV<boolean>(`bible_share_pref:${userId}`)
+  return Boolean(stored)
+}
+
+export async function saveBibleSharePreference(userId: string, share: boolean): Promise<void> {
+  await setBibleLocalKV(`bible_share_pref:${userId}`, share)
+}
+
+export async function loadOwnBibleProfileSummary(userId?: string | null): Promise<BibleProfileSummary | null> {
+  if (!userId) return null
+  const [progress, completed, history, sharePref] = await Promise.all([
+    loadSavedBibleProgress(userId),
+    getBibleLocalKV<string[]>(`plans:${userId}`),
+    getBibleLocalKV<BibleHistoryEntry[]>(`history:${userId}`),
+    loadBibleSharePreference(userId),
+  ])
+  return buildBibleProfileSummary({
+    progress,
+    completedChapterKeys: completed ?? [],
+    history: history ?? [],
+    shareOnProfile: sharePref,
+  })
+}

@@ -33,7 +33,10 @@ export function EngagementBar({
   const [busyLike, setBusyLike] = useState(false)
   const [busyVote, setBusyVote] = useState(false)
 
+  const isUuidContent = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(contentId)
+
   useEffect(() => {
+    if (!isUuidContent) return
     if (initialLikeCount !== undefined && initialUpvoteCount !== undefined) {
       setLikeCount(initialLikeCount)
       setLiked(Boolean(initialLiked))
@@ -61,7 +64,7 @@ export function EngagementBar({
     return () => {
       active = false
     }
-  }, [contentType, contentId, user?.id, initialLikeCount, initialLiked, initialUpvoteCount, initialVote])
+  }, [contentType, contentId, isUuidContent, user?.id, initialLikeCount, initialLiked, initialUpvoteCount, initialVote])
 
   const handleToggleLike = async () => {
     if (!user) {

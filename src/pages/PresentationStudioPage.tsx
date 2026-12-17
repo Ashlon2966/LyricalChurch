@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle,
   AlignCenter,
   AlignLeft,
   AlignRight,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   Bold,
   CheckCircle2,
-  Cloud,
+  Clock3,
   Copy,
   Download,
   Eye,
@@ -61,18 +62,24 @@ import {
   WorldFontsModal,
 } from '../components/studio/StudioModals'
 import { StudioTemplateGalleryModal } from '../components/studio/TemplatePreviewModal'
+import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
 import { useAuth } from '../contexts/AuthContext'
-import { useRegisterNavigationGuard } from '../contexts/NavigationGuardContext'
+import { GuardedLink, useRegisterNavigationGuard } from '../contexts/NavigationGuardContext'
 import { getShareOrigin } from '../lib/appOrigin'
 import {
+  canSubmitPresentationForReview,
   canToggleGlobalVisibility,
+  canWithdrawPresentation,
   filterAndSortDeckSummaries,
+  getPresentationPublicationStatus,
+  isPresentationContentLocked,
   validateDeckRename,
   type DeckSortMode,
   type PresentationProjectSummary,
 } from '../lib/deckManager'
 import { optimizeImageForUpload } from '../lib/imageOptimizer'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../lib/lyricSplitter'
+import { expandSongSectionsByArrangement } from '../lib/songArrangement'
 import { applyTemplateToDeck, deckHasMeaningfulContent } from '../lib/templateLibrary'
 import {
   applyStudioEdit,
@@ -94,11 +101,26 @@ import {
 } from '../lib/studioLifecycle'
 import { clampZoomPct, computeFitScale, MAX_ZOOM_PCT, MIN_ZOOM_PCT, stepZoomPct } from '../lib/studioZoom'
 import { supabase } from '../lib/supabase'
-import { getSongDetailUnified, listTemplatesUnified } from '../services/songStore'
+import {
+  buildMobileRemoteUrl,
+  createPresentationCollabInvitation,
+  endLiveRemoteSession,
+  leaveCollaborationPresence,
+  startLiveRemoteSession,
+  upsertCollaborationPresence,
+} from '../services/collaborationService'
+import {
+  getSeedOverrideTargetId,
+  getSongDetailUnified,
+  isStarterTemplateId,
+  listTemplatesUnified,
+  saveUserTemplateUnified,
+} from '../services/songStore'
 import {
   deleteDeckExplicit,
   duplicateDeckExplicit,
   fetchDeckById,
+  fetchPresentationReviewHistory,
   getActiveDeckId,
   listDeckProjectsUnified,
   loadLocalDeckSnapshotsResult,
@@ -106,9 +128,11 @@ import {
   saveDeckExplicit,
   saveLocalDeckSnapshotResult,
   setActiveDeckId,
+  submitPresentationForReview,
+  withdrawPresentationPublication,
   type LocalStudioVersionSnapshot,
 } from '../services/studioStore'
-import type { Template } from '../types/database'
+import type { PresentationReviewHistoryItem, Template } from '../types/database'
 import { appSyncCoordinator } from '../services/syncEngine'
 import {
   createDefaultBackground,
@@ -262,7 +286,8 @@ const MASTER_LAYOUTS: Array<{ name: string; category: ContentCategory; build: ()
 const COLLAB_COLORS = ['#8B5CF6', '#EC4899', '#10B981', '#F59E0B', '#38BDF8']
 
 export function PresentationStudioPage() {
-  const { user, profile, isSuspended } = useAuth()
+  const { user, profile, isSuperAdmin, isPlatformOwner, isSuspended } = useAuth()
+  const canGlobalEditTemplates = isSuperAdmin || isPlatformOwner
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const userId = user?.id ?? null
@@ -313,7 +338,7 @@ export function PresentationStudioPage() {
   }))
   const canvasViewportRef = useRef<HTMLDivElement | null>(null)
   const pinchDistRef = useRef<number | null>(null)
-  const [saveStatus, setSaveStatus] = useState<'Ready (Unsaved Blank)' | 'Saved Locally' | 'Saving...' | 'Synced to Cloud' | 'Sync Conflict' | 'Save Failed'>('Ready (Unsaved Blank)')
+  const [saveStatus, setSaveStatus] = useState<'Ready (Unsaved Blank)' | 'Saved' | 'Saving...' | 'Version Conflict' | 'Save Failed'>('Ready (Unsaved Blank)')
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null)
 
   useEffect(() => {
@@ -346,6 +371,7 @@ export function PresentationStudioPage() {
   const [versionsOpen, setVersionsOpen] = useState(false)
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false)
   const [studioTemplates, setStudioTemplates] = useState<Template[]>([])
+  const [editStudioTemplate, setEditStudioTemplate] = useState<Template | null>(null)
   const [visibilityModalOpen, setVisibilityModalOpen] = useState(false)
   const [projects, setProjects] = useState<PresentationProjectSummary[]>([])
   const [projectsLoading, setProjectsLoading] = useState(false)
@@ -373,6 +399,14 @@ export function PresentationStudioPage() {
   const [onlineUsers, setOnlineUsers] = useState<Array<{ userId: string; name: string; color: string }>>([])
   const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
   const [remoteCode, setRemoteCode] = useState<string | null>(null)
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false)
+  const [remoteBusy, setRemoteBusy] = useState(false)
+  const [collabModalOpen, setCollabModalOpen] = useState(false)
+  const [collabInviteEmail, setCollabInviteEmail] = useState('')
+  const [collabInviteRole, setCollabInviteRole] = useState<'edit' | 'view'>('edit')
+  const [collabInviteLink, setCollabInviteLink] = useState<string | null>(null)
+  const [collabNotice, setCollabNotice] = useState<string | null>(null)
+  const [collabBusy, setCollabBusy] = useState(false)
   const [shareToast, setShareToast] = useState<string | null>(null)
   const [cropPendingImage, setCropPendingImage] = useState<{ file: File; asLogo: boolean } | null>(null)
   const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
@@ -380,9 +414,13 @@ export function PresentationStudioPage() {
   const currentSlide = deck.slides[activeSlideIdx] ?? deck.slides[0]
   const selectedLayer = currentSlide?.layers.find((l) => l.id === selectedLayerId) ?? null
 
-  // Hydrate deck from URL (?deck=..., ?song=..., ?template=..., ?blank=1) or last active saved draft without writing on mount
+  const { id: routeDeckId } = useParams<{ id?: string }>()
+  const [pubActionBusy, setPubActionBusy] = useState(false)
+  const [reviewHistory, setReviewHistory] = useState<PresentationReviewHistoryItem[]>([])
+
+  // Hydrate deck from URL (/studio/:id, ?deck=..., ?song=..., ?template=..., ?blank=1) or last active saved draft without writing on mount
   useEffect(() => {
-    const deckIdParam = searchParams.get('deck')
+    const deckIdParam = routeDeckId || searchParams.get('deck')
     const songIdParam = searchParams.get('song')
     const templateIdParam = searchParams.get('template')
     const blankParam = searchParams.get('blank')
@@ -425,7 +463,7 @@ export function PresentationStudioPage() {
         const found = await fetchDeckById(deckIdParam, userId)
         if (hydrationEpochRef.current !== targetEpoch) return
         if (found) {
-          await completeWithDeck(found, found.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
+          await completeWithDeck(found, 'Saved')
           return
         }
       }
@@ -442,7 +480,8 @@ export function PresentationStudioPage() {
           )
           let lyricSlides: StudioSlide[] = []
           if (detail.sections.length > 0) {
-            const raw = detail.sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+            const arranged = expandSongSectionsByArrangement(detail.sections, detail.arrangement)
+            const raw = arranged.map((item) => `[${item.section.section_label}]\n${item.section.content}`).join('\n\n')
             lyricSlides = blocksToStudioSlides(parseLyricsToBlocks(raw), 3)
           }
           const created: PresentationDeck = {
@@ -465,14 +504,14 @@ export function PresentationStudioPage() {
           setSearchParams({ deck: savedDeck.id }, { replace: true })
           await completeWithDeck(
             savedDeck,
-            saveRes?.syncedToCloud ? 'Synced to Cloud' : saveRes?.savedLocally ? 'Saved Locally' : 'Ready (Unsaved Blank)'
+            saveRes?.syncedToCloud || saveRes?.savedLocally ? 'Saved' : 'Ready (Unsaved Blank)'
           )
           return
         }
       }
 
       if (templateIdParam) {
-        const allTemplates = await listTemplatesUnified()
+        const allTemplates = await listTemplatesUnified(userId)
         if (hydrationEpochRef.current !== targetEpoch) return
         const tpl = allTemplates.find((t) => t.id === templateIdParam)
         if (tpl) {
@@ -525,7 +564,7 @@ export function PresentationStudioPage() {
           setSearchParams({ deck: savedDeck.id }, { replace: true })
           await completeWithDeck(
             savedDeck,
-            saveRes?.syncedToCloud ? 'Synced to Cloud' : saveRes?.savedLocally ? 'Saved Locally' : 'Ready (Unsaved Blank)'
+            saveRes?.syncedToCloud || saveRes?.savedLocally ? 'Saved' : 'Ready (Unsaved Blank)'
           )
           return
         }
@@ -536,7 +575,7 @@ export function PresentationStudioPage() {
         const prev = await fetchDeckById(lastId, userId)
         if (hydrationEpochRef.current !== targetEpoch) return
         if (prev && prev.slides.length > 0) {
-          await completeWithDeck(prev, prev.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
+          await completeWithDeck(prev, 'Saved')
           return
         }
       }
@@ -547,15 +586,12 @@ export function PresentationStudioPage() {
     void init()
   }, [searchParams, setSearchParams, userId])
 
-  // Update Studio save indicator when background reconnect sync completes or detects conflict for this deck
+  // Track background conflict state silently unless conflict requires user decision
   useEffect(() => {
     return appSyncCoordinator.subscribe((snap) => {
       const hasConflict = snap.items.some((i) => i.entityType === 'presentation' && i.recordId === deck.id && i.status === 'conflict')
-      const hasPending = snap.items.some((i) => i.entityType === 'presentation' && i.recordId === deck.id && i.status !== 'conflict')
-      if (hasConflict) setSaveStatus('Sync Conflict')
-      else if (!hasPending && snap.lastSyncedAt) {
-        setSaveStatus((cur) => (cur === 'Saved Locally' ? 'Synced to Cloud' : cur))
-      }
+      if (hasConflict) setSaveStatus('Version Conflict')
+      else setSaveStatus((cur) => (cur === 'Version Conflict' ? 'Saved' : cur))
     })
   }, [deck.id])
 
@@ -595,15 +631,39 @@ export function PresentationStudioPage() {
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
           await channel.track({ name: myName, color: myColor })
+          await upsertCollaborationPresence({
+            resourceType: 'presentation',
+            resourceId: deck.id,
+            userId: user.id,
+            cursorColor: myColor,
+          })
         }
       })
 
+    const liveRemoteChannel = supabase
+      .channel(`live:${deck.id}`)
+      .on('broadcast', { event: 'remote_cmd' }, ({ payload }) => {
+        if (payload && typeof payload.slideIdx === 'number') {
+          setActiveSlideIdx(payload.slideIdx)
+        }
+      })
+      .subscribe()
+
     realtimeChannelRef.current = channel
     return () => {
+      void leaveCollaborationPresence({
+        resourceType: 'presentation',
+        resourceId: deck.id,
+        userId: user.id,
+      })
       void supabase?.removeChannel(channel)
+      void supabase?.removeChannel(liveRemoteChannel)
       realtimeChannelRef.current = null
     }
-  }, [deck.id, user, profile?.display_name])
+  }, [deck.id, user, profile?.display_name, setActiveSlideIdx])
+
+  const publicationStatus = getPresentationPublicationStatus(deck)
+  const contentLock = isPresentationContentLocked({ deck, userId })
 
   const commitDeck = useCallback(
     (
@@ -611,6 +671,10 @@ export function PresentationStudioPage() {
       pushUndo = true,
       navOpts: { nextSlideIdx?: number; nextSelectedLayerId?: string | null } = {}
     ) => {
+      if (contentLock.locked) {
+        setShareToast(contentLock.reason)
+        return
+      }
       setSession((prev) =>
         applyStudioEdit(prev, updater, {
           pushUndo,
@@ -619,12 +683,18 @@ export function PresentationStudioPage() {
         })
       )
     },
-    []
+    [contentLock.locked, contentLock.reason]
   )
 
   const handleSaveChanges = useCallback(
     async (explicitDeck?: PresentationDeck): Promise<boolean> => {
       if (savingRef.current) return false
+      if (contentLock.locked && !explicitDeck) {
+        const msg = contentLock.reason || 'This presentation is locked in its current publication state.'
+        setSaveError(msg)
+        setShareToast(msg)
+        return false
+      }
       if (!userId) {
         const msg = 'Sign in required to save presentations.'
         setSaveError(msg)
@@ -654,18 +724,11 @@ export function PresentationStudioPage() {
         setSearchParams({ deck: savedDeck.id }, { replace: true })
 
         if (res.conflict) {
-          setSaveStatus('Sync Conflict')
-          setShareToast('Saved locally on this device, but a cloud sync conflict needs resolution.')
-        } else if (res.syncedToCloud) {
-          setSaveStatus('Synced to Cloud')
-          setShareToast('Changes saved locally and synced to cloud.')
+          setSaveStatus('Version Conflict')
+          setShareToast('Saved on device, but a newer/older version conflict needs your choice in Notifications.')
         } else {
-          setSaveStatus('Saved Locally')
-          setShareToast(
-            res.error
-              ? `Saved locally on this device (cloud sync paused: ${res.error})`
-              : 'Saved locally on this device (queued for cloud sync).'
-          )
+          setSaveStatus('Saved')
+          setShareToast('Presentation saved.')
         }
         return true
       } catch (err) {
@@ -686,11 +749,11 @@ export function PresentationStudioPage() {
   const handleConfirmDiscard = useCallback(() => {
     setSession((prev) => discardStudioChanges(prev))
     setSaveError(null)
-    setSaveStatus(session.savedSnapshot.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
+    setSaveStatus('Saved')
     setDiscardConfirmOpen(false)
     setShareToast('Unsaved changes discarded. Restored last saved version.')
     setTimeout(() => setShareToast(null), 3000)
-  }, [session.savedSnapshot.remoteUpdatedAt])
+  }, [])
 
   const loadDeckIntoSession = useCallback(
     (loadedDeck: PresentationDeck, isNewBlank = false) => {
@@ -708,9 +771,7 @@ export function PresentationStudioPage() {
       setSaveStatus(
         isNewBlank
           ? 'Ready (Unsaved Blank)'
-          : normalized.remoteUpdatedAt
-            ? 'Synced to Cloud'
-            : 'Saved Locally'
+          : 'Saved'
       )
       if (!isNewBlank && userId) {
         setActiveDeckId(normalized.id, userId)
@@ -1108,25 +1169,94 @@ export function PresentationStudioPage() {
   }
 
   const handleLaunchRemote = async () => {
+    setRemoteModalOpen(true)
+    if (remoteCode) return
     if (isDirty) {
       const savedOk = await handleSaveChanges()
       if (!savedOk) return
     }
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase()
-    setRemoteCode(code)
-    if (supabase && user) {
-      await supabase.from('live_presentation_sessions').upsert({
-        presentation_id: deck.id,
-        host_user_id: user.id,
-        remote_code: code,
-        current_slide_index: activeSlideIdx,
-        is_active: true,
-      })
+    if (!user) {
+      setShareToast('Sign in required to create a mobile remote session.')
+      return
     }
-    const url = `${getShareOrigin()}/remote/${code}?deck=${deck.id}`
-    await navigator.clipboard?.writeText(url)
-    setShareToast(`Remote pairing code ${code} copied!`)
+    setRemoteBusy(true)
+    const res = await startLiveRemoteSession({
+      presentationId: deck.id,
+      hostUserId: user.id,
+      currentSlideIndex: activeSlideIdx,
+    })
+    setRemoteBusy(false)
+    if (!res.ok || !res.code) {
+      setShareToast(res.error || 'Could not start remote pairing session. Make sure this deck is synced to cloud.')
+      setTimeout(() => setShareToast(null), 4500)
+      return
+    }
+    setRemoteCode(res.code)
+    await navigator.clipboard?.writeText(res.code)
+    setShareToast(`Remote pairing code ${res.code} is active and copied!`)
     setTimeout(() => setShareToast(null), 4000)
+  }
+
+  const handleRegenerateRemote = async () => {
+    if (!user) return
+    if (isDirty) {
+      const savedOk = await handleSaveChanges()
+      if (!savedOk) return
+    }
+    setRemoteBusy(true)
+    const res = await startLiveRemoteSession({
+      presentationId: deck.id,
+      hostUserId: user.id,
+      currentSlideIndex: activeSlideIdx,
+    })
+    setRemoteBusy(false)
+    if (!res.ok || !res.code) {
+      setShareToast(res.error || 'Could not generate pairing code.')
+      setTimeout(() => setShareToast(null), 4000)
+      return
+    }
+    setRemoteCode(res.code)
+    await navigator.clipboard?.writeText(res.code)
+    setShareToast(`New remote pairing code ${res.code} copied.`)
+    setTimeout(() => setShareToast(null), 3500)
+  }
+
+  const handleStopRemote = async () => {
+    if (!user) return
+    await endLiveRemoteSession({ presentationId: deck.id, hostUserId: user.id, code: remoteCode })
+    setRemoteCode(null)
+    setRemoteModalOpen(false)
+    setShareToast('Mobile remote pairing ended.')
+    setTimeout(() => setShareToast(null), 3000)
+  }
+
+  const handleCreateCollabInvite = async () => {
+    if (!user) return
+    if (isDirty || !deck.remoteUpdatedAt) {
+      const savedOk = await handleSaveChanges()
+      if (!savedOk) {
+        setCollabNotice('Save and sync this presentation to cloud first before inviting teammates.')
+        return
+      }
+    }
+    setCollabBusy(true)
+    setCollabNotice(null)
+    const res = await createPresentationCollabInvitation({
+      presentationId: deck.id,
+      invitedBy: user.id,
+      invitedEmail: collabInviteEmail,
+      role: collabInviteRole,
+      workspaceId: deck.workspaceId ?? null,
+    })
+    setCollabBusy(false)
+    if (!res.ok || !res.inviteUrl) {
+      setCollabNotice(res.error || 'Could not send session invite.')
+      return
+    }
+    setCollabInviteLink(res.inviteUrl)
+    await navigator.clipboard?.writeText(res.inviteUrl)
+    setCollabNotice(`Dedicated collaboration invite created for ${collabInviteEmail.trim().toLowerCase()} and copied!`)
+    setCollabInviteEmail('')
   }
 
   const handleShareDeck = async () => {
@@ -1194,7 +1324,7 @@ export function PresentationStudioPage() {
 
   const openTemplatesGallery = async () => {
     setTemplatesModalOpen(true)
-    const list = await listTemplatesUnified()
+    const list = await listTemplatesUnified(userId)
     setStudioTemplates(list)
   }
 
@@ -1211,11 +1341,20 @@ export function PresentationStudioPage() {
       {/* Top Studio Toolbar */}
       <div className="lc-card p-3 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <GuardedLink
+            to="/presentations"
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-xs font-semibold text-[#C4A5FF] transition"
+            title="Return to Presentation Library"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Library</span>
+          </GuardedLink>
           <input
             aria-label="Presentation title"
             value={deck.title}
+            disabled={contentLock.locked}
             onChange={(e) => commitDeck((p) => ({ ...p, title: e.target.value }))}
-            className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-sm font-bold max-w-[210px]"
+            className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-sm font-bold max-w-[210px] disabled:opacity-65"
           />
 
           <button
@@ -1281,23 +1420,48 @@ export function PresentationStudioPage() {
 
           <button
             type="button"
-            onClick={() => setVisibilityModalOpen(true)}
+            onClick={() => {
+              setVisibilityModalOpen(true)
+              if (deck.id && deck.remoteUpdatedAt) {
+                void fetchPresentationReviewHistory(deck.id).then(setReviewHistory)
+              } else {
+                setReviewHistory([])
+              }
+            }}
             className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              deck.isPublic
+              publicationStatus === 'published'
                 ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
-                : 'border-[var(--lc-border)] bg-[var(--lc-bg)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6]'
+                : publicationStatus === 'under_review'
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                  : publicationStatus === 'rejected'
+                    ? 'border-red-500/45 bg-red-500/15 text-red-300'
+                    : 'border-[var(--lc-border)] bg-[var(--lc-bg)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6]'
             }`}
-            title="Manage Draft vs Global read availability"
+            title="Manage publication lifecycle (Draft, Review, Published)"
           >
-            {deck.isPublic ? <Globe className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-            <span>{deck.isPublic ? 'Global URL' : 'Private Draft'}</span>
+            {publicationStatus === 'published' ? (
+              <Globe className="h-3 w-3" />
+            ) : publicationStatus === 'under_review' ? (
+              <Clock3 className="h-3 w-3" />
+            ) : (
+              <Lock className="h-3 w-3" />
+            )}
+            <span>
+              {publicationStatus === 'published'
+                ? 'Published'
+                : publicationStatus === 'under_review'
+                  ? 'Under Review'
+                  : publicationStatus === 'rejected'
+                    ? 'Changes Requested'
+                    : 'Private Draft'}
+            </span>
           </button>
 
           <span
             className={`text-[11px] font-medium inline-flex items-center gap-1 ${
               isDirty
                 ? 'text-amber-300'
-                : saveStatus === 'Save Failed' || saveStatus === 'Sync Conflict'
+                : saveStatus === 'Save Failed' || saveStatus === 'Version Conflict'
                   ? 'text-red-300'
                   : 'text-emerald-400'
             }`}
@@ -1331,6 +1495,16 @@ export function PresentationStudioPage() {
             title="Version history"
           >
             <History className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCollabModalOpen(true)}
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-xs font-medium"
+            title="Start or manage dedicated live collaboration session"
+          >
+            <Users className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Collab{onlineUsers.length > 0 ? ` (${onlineUsers.length})` : ''}
           </button>
 
           <button
@@ -1390,6 +1564,47 @@ export function PresentationStudioPage() {
       {shareToast ? (
         <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-4 py-2 text-xs text-emerald-300">
           {shareToast}
+        </div>
+      ) : null}
+
+      {contentLock.locked ? (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Lock className="h-4 w-4 shrink-0 text-amber-300" />
+            <span>{contentLock.reason}</span>
+          </div>
+          {canWithdrawPresentation({
+            deck,
+            userId,
+            isOnline: typeof navigator === 'undefined' ? true : navigator.onLine,
+            isSuspended,
+          }).allowed ? (
+            <button
+              type="button"
+              disabled={pubActionBusy}
+              onClick={async () => {
+                setPubActionBusy(true)
+                try {
+                  const res = await withdrawPresentationPublication(deck, userId)
+                  if (res.ok && res.updatedDeck) {
+                    setSession((prev) => markStudioSaved(prev, res.updatedDeck!, serializeDeckForDirtyCheck(res.updatedDeck!)))
+                    setShareToast('Returned presentation to private draft. Editing unlocked.')
+                  } else if (res.error) {
+                    setShareToast(res.error)
+                  }
+                } finally {
+                  setPubActionBusy(false)
+                }
+              }}
+              className="rounded-lg bg-amber-500/20 border border-amber-400/50 px-3 py-1 font-semibold hover:bg-amber-500/30 transition"
+            >
+              {pubActionBusy ? 'Withdrawing...' : 'Withdraw to Draft'}
+            </button>
+          ) : null}
+        </div>
+      ) : publicationStatus === 'rejected' && deck.reviewNote ? (
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">
+          <strong>Reviewer Feedback:</strong> {deck.reviewNote}
         </div>
       ) : null}
 
@@ -2697,25 +2912,11 @@ export function PresentationStudioPage() {
                             >
                               {item.isPublic ? 'Global URL' : 'Draft'}
                             </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                item.syncStatus === 'cloud_synced'
-                                  ? 'bg-emerald-500/15 text-emerald-300'
-                                  : item.syncStatus === 'conflict'
-                                    ? 'bg-amber-500/20 text-amber-300'
-                                    : item.syncStatus === 'pending_sync'
-                                      ? 'bg-[#7041A5]/25 text-[#C4A5FF]'
-                                      : 'bg-white/5 text-[var(--lc-text-muted)]'
-                              }`}
-                            >
-                              {item.syncStatus === 'cloud_synced'
-                                ? 'Cloud Synced'
-                                : item.syncStatus === 'conflict'
-                                  ? 'Sync Conflict'
-                                  : item.syncStatus === 'pending_sync'
-                                    ? 'Local (Queued)'
-                                    : 'Local Only'}
-                            </span>
+                            {item.syncStatus === 'conflict' ? (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/20 text-amber-300">
+                                Version Conflict
+                              </span>
+                            ) : null}
                           </div>
                           <p className="text-[11px] text-[var(--lc-text-muted)]">
                             {d.slides.length} {d.slides.length === 1 ? 'slide' : 'slides'} • {d.aspectRatio} • Updated{' '}
@@ -2927,7 +3128,7 @@ export function PresentationStudioPage() {
         </div>
       ) : null}
 
-      {/* Draft vs Global Visibility Modal */}
+      {/* Publication Lifecycle Modal (Draft -> Under Review -> Published / Rejected) */}
       {visibilityModalOpen ? (
         (() => {
           const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine
@@ -2937,16 +3138,29 @@ export function PresentationStudioPage() {
             isSuspended,
             deckCreatedBy: deck.createdBy,
           })
+          const submitCheck = canSubmitPresentationForReview({
+            deck,
+            userId,
+            isOnline,
+            isSuspended,
+            isDirty: false,
+          })
+          const withdrawCheck = canWithdrawPresentation({
+            deck,
+            userId,
+            isOnline,
+            isSuspended,
+          })
           return (
             <div
               role="dialog"
               aria-modal="true"
-              aria-label="Presentation Visibility"
+              aria-label="Presentation Publication Lifecycle"
               className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
             >
-              <div className="lc-card max-w-md w-full p-6 space-y-4">
+              <div className="lc-card max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
                 <div className="flex items-center justify-between">
-                  <h2 className="font-bold text-base">Draft vs Global Read Visibility</h2>
+                  <h2 className="font-bold text-base">Presentation Publication Lifecycle</h2>
                   <button
                     type="button"
                     onClick={() => setVisibilityModalOpen(false)}
@@ -2959,51 +3173,114 @@ export function PresentationStudioPage() {
                 <div className="space-y-2.5 text-xs text-[var(--lc-text-muted)]">
                   <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 space-y-1">
                     <p className="font-bold text-[var(--lc-text)] flex items-center gap-1.5">
-                      <Lock className="h-3.5 w-3.5 text-[#C4A5FF]" /> Save as Draft (Private)
+                      <Lock className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                      Current Status: <span className="uppercase">{publicationStatus.replace('_', ' ')}</span>
                     </p>
                     <p>
-                      Saves privately to your account (and shared workspace/invitees). Not publicly accessible by link. Default for all Studio saves and offline work.
+                      Decks start as Private Drafts (`draft`). Submitting moves the deck to `under_review` (content locked) until an authorized administrator approves (`published`) or returns feedback (`rejected`).
                     </p>
                   </div>
-                  <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 space-y-1">
-                    <p className="font-bold text-[var(--lc-text)] flex items-center gap-1.5">
-                      <Globe className="h-3.5 w-3.5 text-amber-400" /> Save Globally (Disabled Pending Migration)
-                    </p>
-                    <p>
-                      Global presentation visibility is locked until a reviewed database migration adds owner-only visibility enforcement and moderation controls. Save decks as Private Drafts for now.
-                    </p>
+
+                  {deck.reviewNote ? (
+                    <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-red-200">
+                      <strong>Latest Reviewer Note:</strong> {deck.reviewNote}
+                    </div>
+                  ) : null}
+
+                  <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-amber-200">
+                    {permCheck.reason}
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  {permCheck.reason || 'Global presentation publishing is currently disabled pending backend RLS enforcement.'}
-                </div>
+                {reviewHistory.length > 0 ? (
+                  <div className="space-y-1.5 text-xs">
+                    <p className="font-semibold">Review History</p>
+                    <div className="max-h-36 overflow-y-auto space-y-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5">
+                      {reviewHistory.map((h) => (
+                        <div key={h.id} className="text-[11px] flex flex-col gap-0.5 border-b border-[var(--lc-border)] last:border-b-0 pb-1.5 last:pb-0">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold capitalize">{h.action.replace('_', ' ')} ({h.previous_status} → {h.new_status})</span>
+                            <span className="text-[var(--lc-text-muted)]">{new Date(h.created_at).toLocaleString()}</span>
+                          </div>
+                          {h.note ? <p className="text-[var(--lc-text-muted)]">{h.note}</p> : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
 
                 <div className="flex flex-wrap justify-end gap-2 text-xs pt-1">
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={async () => {
-                      const nextDeck: PresentationDeck = { ...deck, isPublic: false }
-                      const ok = await handleSaveChanges(nextDeck)
-                      if (ok) {
-                        setSession((prev) => ({
-                          ...prev,
-                          deck: { ...prev.deck, isPublic: false },
-                        }))
-                        setVisibilityModalOpen(false)
-                      }
-                    }}
-                    className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3.5 py-2 font-semibold"
-                  >
-                    Save as Draft (Private)
-                  </button>
+                  {submitCheck.allowed ? (
+                    <button
+                      type="button"
+                      disabled={pubActionBusy}
+                      onClick={async () => {
+                        setPubActionBusy(true)
+                        try {
+                          let deckToSubmit = deck
+                          if (isDirty) {
+                            const saved = await saveDeckExplicit(deck, userId)
+                            if (!saved.ok || !saved.savedDeck) {
+                              setShareToast(saved.error || 'Could not save changes before submitting.')
+                              return
+                            }
+                            deckToSubmit = saved.savedDeck
+                          }
+                          const res = await submitPresentationForReview(deckToSubmit, userId)
+                          if (res.ok && res.updatedDeck) {
+                            setSession((prev) => markStudioSaved(prev, res.updatedDeck!, serializeDeckForDirtyCheck(res.updatedDeck!)))
+                            setShareToast('Submitted presentation for administrator review.')
+                            setVisibilityModalOpen(false)
+                          } else if (res.error) {
+                            setShareToast(res.error)
+                          }
+                        } finally {
+                          setPubActionBusy(false)
+                        }
+                      }}
+                      className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                    >
+                      {pubActionBusy
+                        ? 'Submitting...'
+                        : isDirty
+                          ? 'Save & Submit for Review'
+                          : publicationStatus === 'rejected'
+                            ? 'Resubmit for Review'
+                            : 'Submit for Review'}
+                    </button>
+                  ) : null}
+
+                  {withdrawCheck.allowed ? (
+                    <button
+                      type="button"
+                      disabled={pubActionBusy}
+                      onClick={async () => {
+                        setPubActionBusy(true)
+                        try {
+                          const res = await withdrawPresentationPublication(deck, userId)
+                          if (res.ok && res.updatedDeck) {
+                            setSession((prev) => markStudioSaved(prev, res.updatedDeck!, serializeDeckForDirtyCheck(res.updatedDeck!)))
+                            setShareToast('Presentation returned to private draft.')
+                            setVisibilityModalOpen(false)
+                          } else if (res.error) {
+                            setShareToast(res.error)
+                          }
+                        } finally {
+                          setPubActionBusy(false)
+                        }
+                      }}
+                      className="rounded-xl border border-amber-500/40 bg-amber-500/15 text-amber-200 px-3.5 py-2 font-semibold"
+                    >
+                      {pubActionBusy ? 'Withdrawing...' : 'Withdraw to Draft'}
+                    </button>
+                  ) : null}
+
                   <button
                     type="button"
                     disabled
                     aria-disabled="true"
-                    title="Global visibility is disabled until backend RLS enforcement is deployed"
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--lc-surface)] border border-[var(--lc-border)] text-[var(--lc-text-muted)] px-4 py-2 font-semibold opacity-50 cursor-not-allowed"
+                    title="Direct global visibility toggle is locked; submit for administrator review instead"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--lc-surface)] border border-[var(--lc-border)] text-[var(--lc-text-muted)] px-3.5 py-2 font-semibold opacity-50 cursor-not-allowed"
                   >
                     <Lock className="h-3.5 w-3.5" />
                     <span>Save Globally (Locked)</span>
@@ -3021,6 +3298,14 @@ export function PresentationStudioPage() {
           templates={studioTemplates}
           targetDeckTitle={deck.title}
           willReplaceContent={deckHasMeaningfulContent(deck)}
+          canEditTemplate={(tpl) =>
+            Boolean(
+              userId &&
+                !isSuspended &&
+                (canGlobalEditTemplates || (!isStarterTemplateId(tpl.id) && tpl.creator_id === userId && !tpl.is_featured && !tpl.is_platform_approved))
+            )
+          }
+          onEditTemplate={(tpl) => setEditStudioTemplate(tpl)}
           onApplyTemplate={(tpl) => {
             commitDeck(
               (prev) => applyTemplateToDeck(prev, tpl),
@@ -3031,6 +3316,35 @@ export function PresentationStudioPage() {
             setTimeout(() => setShareToast(null), 4000)
           }}
           onClose={() => setTemplatesModalOpen(false)}
+        />
+      ) : null}
+
+      {editStudioTemplate && userId ? (
+        <TemplateEditorModal
+          initialTemplate={editStudioTemplate}
+          canEditOriginal={Boolean(
+            canGlobalEditTemplates ||
+              (!isStarterTemplateId(editStudioTemplate.id) &&
+                editStudioTemplate.creator_id === userId &&
+                !editStudioTemplate.is_featured &&
+                !editStudioTemplate.is_platform_approved)
+          )}
+          isAdminMode={canGlobalEditTemplates}
+          onClose={() => setEditStudioTemplate(null)}
+          onSave={async (input, asNewCopy) => {
+            const saved = await saveUserTemplateUnified(
+              { ...input, id: asNewCopy ? undefined : input.id },
+              userId,
+              { isAdmin: canGlobalEditTemplates }
+            )
+            const overriddenSeedId = getSeedOverrideTargetId(saved)
+            setStudioTemplates((prev) => [
+              saved,
+              ...prev.filter((item) => item.id !== saved.id && (!overriddenSeedId || item.id !== overriddenSeedId)),
+            ])
+            setShareToast(asNewCopy ? `Created template "${saved.title}".` : `Updated template "${saved.title}".`)
+            setTimeout(() => setShareToast(null), 3500)
+          }}
         />
       ) : null}
 
@@ -3188,11 +3502,7 @@ export function PresentationStudioPage() {
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
-              {saveStatus === 'Synced to Cloud' ? (
-                <Cloud className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-              )}
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               {saveStatus}
               {deck.updatedAt ? ` • Last saved ${new Date(deck.updatedAt).toLocaleTimeString()}` : ''}
             </span>
@@ -3241,6 +3551,207 @@ export function PresentationStudioPage() {
             }
           }}
         />
+      ) : null}
+
+      {/* Mobile Remote Control Pairing Modal */}
+      {remoteModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <Smartphone className="h-4 w-4 text-[#C4A5FF]" />
+                Mobile Remote Pairing
+              </h2>
+              <button
+                type="button"
+                onClick={() => setRemoteModalOpen(false)}
+                className="text-xs text-[var(--lc-text-muted)]"
+              >
+                Close
+              </button>
+            </div>
+
+            {remoteBusy ? (
+              <div className="py-6 text-center text-xs text-[var(--lc-text-muted)] flex flex-col items-center gap-2">
+                <Loader2 className="h-5 w-5 animate-spin text-[#C4A5FF]" />
+                <span>Creating live mobile remote session...</span>
+              </div>
+            ) : remoteCode ? (
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 p-4 text-center space-y-2">
+                  <p className="text-[11px] uppercase tracking-wider text-[var(--lc-text-muted)] font-semibold">
+                    6-Character Pairing Code
+                  </p>
+                  <p className="text-3xl font-mono font-extrabold tracking-[0.25em] text-[#C4A5FF] select-all">
+                    {remoteCode}
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(remoteCode)
+                        setShareToast(`Copied pairing code ${remoteCode}.`)
+                        setTimeout(() => setShareToast(null), 2500)
+                      }}
+                      className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-1.5 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> Copy Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const url = buildMobileRemoteUrl(remoteCode, deck.id)
+                        await navigator.clipboard?.writeText(url)
+                        setShareToast('Copied direct mobile remote URL.')
+                        setTimeout(() => setShareToast(null), 2500)
+                      }}
+                      className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <Share2 className="h-3.5 w-3.5" /> Copy Mobile Link
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 text-xs text-[var(--lc-text-muted)] space-y-1">
+                  <p className="font-semibold text-[var(--lc-text)]">How to connect on mobile:</p>
+                  <p>1. Open LyricalChurch on your phone and go to <strong>/remote</strong> (or Collaboration → Join Remote).</p>
+                  <p>2. Tap <strong>Paste</strong> or enter <strong>{remoteCode}</strong> and tap <strong>Connect</strong>.</p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1">
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/present/${deck.id}?slide=${activeSlideIdx}&code=${remoteCode}`)}
+                      className="rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3 py-1.5 font-semibold"
+                    >
+                      Launch Live Screen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRegenerateRemote()}
+                      className="rounded-xl border border-[var(--lc-border)] px-3 py-1.5 font-semibold"
+                    >
+                      New Code
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleStopRemote()}
+                    className="rounded-xl border border-red-500/40 text-red-300 px-3 py-1.5 font-semibold"
+                  >
+                    End Session
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <p className="text-[var(--lc-text-muted)]">
+                  Click below to generate a live 6-character pairing code synced to this presentation.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRegenerateRemote()}
+                  className="w-full rounded-xl bg-[#7041A5] text-white py-2 font-semibold"
+                >
+                  Generate Mobile Pairing Code
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Dedicated Collaboration Session Modal */}
+      {collabModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-lg w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <Users className="h-4 w-4 text-[#C4A5FF]" />
+                Dedicated Collaboration Session
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCollabModalOpen(false)}
+                className="text-xs text-[var(--lc-text-muted)]"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">Live Connected Teammates ({onlineUsers.length})</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const url = `${getShareOrigin()}/studio/${deck.id}`
+                    await navigator.clipboard?.writeText(url)
+                    setCollabNotice('Copied direct Studio session URL for existing workspace/invited members.')
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/45 px-2.5 py-1 text-[11px] font-semibold text-[#C4A5FF]"
+                >
+                  <Copy className="h-3 w-3" /> Copy Studio Link
+                </button>
+              </div>
+              {onlineUsers.length === 0 ? (
+                <p className="text-[var(--lc-text-muted)]">No other teammates active on this deck right now.</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {onlineUsers.map((u) => (
+                    <span
+                      key={u.userId}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2.5 py-1"
+                    >
+                      <span className="h-2 w-2 rounded-full" style={{ backgroundColor: u.color }} />
+                      {u.name}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <p className="font-semibold">Invite Teammate to Co-Edit This Presentation</p>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <input
+                  type="email"
+                  value={collabInviteEmail}
+                  onChange={(e) => setCollabInviteEmail(e.target.value)}
+                  placeholder="teammate@church.org"
+                  className="sm:col-span-3 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+                <select
+                  aria-label="Collaborator permission"
+                  value={collabInviteRole}
+                  onChange={(e) => setCollabInviteRole(e.target.value as 'edit' | 'view')}
+                  className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                >
+                  <option value="edit">Can Edit</option>
+                  <option value="view">View Only</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={collabBusy || !collabInviteEmail.trim()}
+                onClick={() => void handleCreateCollabInvite()}
+                className="w-full rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-2 font-semibold disabled:opacity-45"
+              >
+                {collabBusy ? 'Creating Invite...' : 'Generate Dedicated Session Invite'}
+              </button>
+
+              {collabInviteLink ? (
+                <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 space-y-1.5">
+                  <p className="font-semibold text-emerald-300">Session Invite Ready</p>
+                  <p className="font-mono text-[11px] break-all text-emerald-100">{collabInviteLink}</p>
+                </div>
+              ) : null}
+
+              {collabNotice ? <p className="text-[11px] text-[#C4A5FF]">{collabNotice}</p> : null}
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   )

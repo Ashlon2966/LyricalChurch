@@ -1,4 +1,5 @@
 import type { SyncOperationRecord } from '../services/localCache.ts'
+import type { PresentationPublicationStatus } from '../types/database.ts'
 import type { PresentationDeck } from '../types/studio.ts'
 
 export type DeckSyncStatus = 'cloud_synced' | 'pending_sync' | 'conflict' | 'local_only'
@@ -9,6 +10,7 @@ export interface PresentationProjectSummary {
   syncStatus: DeckSyncStatus
   syncError: string | null
   isPublic: boolean
+  publicationStatus: PresentationPublicationStatus
 }
 
 export function buildDeckProjectSummaries(
@@ -54,11 +56,15 @@ export function buildDeckProjectSummaries(
       syncStatus = 'cloud_synced'
     }
 
+    const publicationStatus: PresentationPublicationStatus =
+      deck.publicationStatus ?? (deck.isPublic ? 'published' : 'draft')
+
     summaries.push({
       deck,
       syncStatus,
       syncError: op?.errorMessage ?? null,
-      isPublic: Boolean(deck.isPublic),
+      isPublic: publicationStatus === 'published' && Boolean(deck.isPublic),
+      publicationStatus,
     })
   }
 
@@ -95,6 +101,11 @@ export function createDuplicatedDeck(
     id: crypto.randomUUID(),
     title: `${cleanTitle} (Copy)`,
     isPublic: false,
+    publicationStatus: 'draft',
+    reviewNote: '',
+    submittedAt: null,
+    reviewedAt: null,
+    publishedAt: null,
     createdBy: userId ?? null,
     remoteUpdatedAt: null,
     updatedAt: new Date().toISOString(),
@@ -147,6 +158,89 @@ export function canToggleGlobalVisibility(params: {
   return {
     allowed: false,
     reason:
-      'Global presentation visibility is disabled until backend moderation and creator-only visibility RLS enforcement are deployed. Presentations remain saved as private drafts.',
+      'Global presentation visibility requires creator submission and platform administrator approval (draft -> under_review -> published). Presentations stay private drafts until approved.',
   }
+}
+
+export function getPresentationPublicationStatus(deck: Pick<PresentationDeck, 'publicationStatus' | 'isPublic'>): PresentationPublicationStatus {
+  if (deck.publicationStatus) return deck.publicationStatus
+  return deck.isPublic ? 'published' : 'draft'
+}
+
+export function isPresentationContentLocked(params: {
+  deck: Pick<PresentationDeck, 'publicationStatus' | 'isPublic' | 'createdBy'>
+  userId?: string | null
+}): { locked: boolean; reason: string | null } {
+  const status = getPresentationPublicationStatus(params.deck)
+  if (status === 'under_review') {
+    return {
+      locked: true,
+      reason: 'Content is locked while awaiting administrator publication review. Withdraw submission to draft to make edits.',
+    }
+  }
+  if (status === 'published') {
+    return {
+      locked: true,
+      reason: 'Published presentation content is locked. Withdraw to draft to edit and resubmit.',
+    }
+  }
+  if (status === 'rejected' && params.deck.createdBy && params.userId && params.deck.createdBy !== params.userId) {
+    return {
+      locked: true,
+      reason: 'Rejected presentations can only be edited and resubmitted by the original creator.',
+    }
+  }
+  return { locked: false, reason: null }
+}
+
+export type DeckLibraryFilter = 'all' | 'draft' | 'in_progress' | 'submitted' | PresentationPublicationStatus
+
+export function matchesDeckLibraryFilter(
+  status: PresentationPublicationStatus,
+  filter: DeckLibraryFilter
+): boolean {
+  if (filter === 'all') return true
+  if (filter === 'in_progress') return status === 'under_review' || status === 'rejected'
+  if (filter === 'submitted') return status === 'published'
+  return status === filter
+}
+
+export function canSubmitPresentationForReview(params: {
+  deck: Pick<PresentationDeck, 'publicationStatus' | 'isPublic' | 'createdBy' | 'remoteUpdatedAt'>
+  userId?: string | null
+  isOnline: boolean
+  isSuspended: boolean
+  isDirty?: boolean
+}): { allowed: boolean; reason: string | null } {
+  if (!params.userId) return { allowed: false, reason: 'Sign in required.' }
+  if (params.isSuspended) return { allowed: false, reason: 'Suspended accounts cannot submit presentations for review.' }
+  if (!params.isOnline) return { allowed: false, reason: 'Submitting for review requires an internet connection.' }
+  if (params.isDirty) return { allowed: false, reason: 'Save local changes before submitting for review.' }
+  if (params.deck.createdBy && params.deck.createdBy !== params.userId) {
+    return { allowed: false, reason: 'Only the original creator may submit this presentation for review.' }
+  }
+  const status = getPresentationPublicationStatus(params.deck)
+  if (status !== 'draft' && status !== 'rejected') {
+    return { allowed: false, reason: `Cannot submit from "${status}" status.` }
+  }
+  return { allowed: true, reason: null }
+}
+
+export function canWithdrawPresentation(params: {
+  deck: Pick<PresentationDeck, 'publicationStatus' | 'isPublic' | 'createdBy'>
+  userId?: string | null
+  isOnline: boolean
+  isSuspended: boolean
+}): { allowed: boolean; reason: string | null } {
+  if (!params.userId) return { allowed: false, reason: 'Sign in required.' }
+  if (params.isSuspended) return { allowed: false, reason: 'Suspended accounts cannot change publication status.' }
+  if (!params.isOnline) return { allowed: false, reason: 'Withdrawing a presentation requires an internet connection.' }
+  if (params.deck.createdBy && params.deck.createdBy !== params.userId) {
+    return { allowed: false, reason: 'Only the original creator may withdraw this presentation.' }
+  }
+  const status = getPresentationPublicationStatus(params.deck)
+  if (status !== 'under_review' && status !== 'published' && status !== 'rejected') {
+    return { allowed: false, reason: 'Presentation is already a private draft.' }
+  }
+  return { allowed: true, reason: null }
 }

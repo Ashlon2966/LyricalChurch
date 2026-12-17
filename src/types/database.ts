@@ -29,6 +29,7 @@ export interface Profile {
   suspended_by?: string | null
   notification_prefs?: NotificationPreferences
   is_public: boolean
+  share_bible_progress?: boolean
   preferred_theme: ThemeMode
   preferred_language: string
   created_at: string
@@ -46,6 +47,7 @@ export interface PublicCreatorProfile {
   country_region: string
   ministry_interests: string[]
   is_public: boolean
+  share_bible_progress?: boolean
   created_at: string
 }
 
@@ -126,6 +128,7 @@ export interface Song {
   moderated_by?: string | null
   moderated_at?: string | null
   popularity_score: number
+  arrangement_order?: string[]
   workspace_id: string | null
   created_by: string | null
   created_at: string
@@ -244,6 +247,9 @@ export interface Template {
   creator_id: string | null
   is_public: boolean
   is_featured: boolean
+  is_platform_approved?: boolean
+  approved_by?: string | null
+  approved_at?: string | null
   moderation_status?: ModerationStatus
   moderation_note?: string
   moderated_by?: string | null
@@ -427,4 +433,58 @@ export interface CommentItem {
   parent_comment_id: string | null
   created_at: string
   updated_at: string
+}
+
+export type PresentationPublicationStatus = 'draft' | 'under_review' | 'published' | 'rejected'
+
+export interface PresentationReviewHistoryItem {
+  id: string
+  presentation_id: string
+  actor_id: string | null
+  previous_status: PresentationPublicationStatus | 'none'
+  new_status: PresentationPublicationStatus
+  action:
+    | 'submitted'
+    | 'resubmitted'
+    | 'approved'
+    | 'rejected'
+    | 'withdrawn'
+    | 'cancelled_submission'
+    | 'returned_to_draft'
+    | 'service_sync'
+  note: string
+  metadata: Record<string, unknown>
+  created_at: string
+}
+
+export interface MasterSlideTemplateRecord {
+  id: string
+  workspace_id: string | null
+  owner_id: string | null
+  title: string
+  category: string
+  layout_config: Record<string, unknown>
+  is_public: boolean
+  is_builtin?: boolean
+  is_platform_approved?: boolean
+  approved_by?: string | null
+  approved_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface BackgroundAssetRecord {
+  id: string
+  owner_id: string | null
+  workspace_id: string | null
+  title: string
+  category: string
+  config: Record<string, unknown>
+  thumbnail_url: string
+  is_builtin: boolean
+  is_platform_approved?: boolean
+  approved_by?: string | null
+  approved_at?: string | null
+  created_at: string
+  updated_at?: string
 }

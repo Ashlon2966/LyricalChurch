@@ -31,7 +31,8 @@ export function SyncStatusIndicator() {
     return appSyncCoordinator.subscribe(setSnap)
   }, [])
 
-  if (!user) return null
+  // Background sync stays completely invisible unless a manual version-conflict resolution is required
+  if (!user || snap.conflictCount === 0) return null
 
   const badgeConfig = (() => {
     switch (snap.overallState) {

@@ -1,8 +1,13 @@
 import { useState, type FormEvent } from 'react'
-import { Loader2, PlayCircle, Plus, Trash2 } from 'lucide-react'
+import { Check, Image as ImageIcon, Loader2, PlayCircle, Plus, Trash2 } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
-import { getYouTubeEmbedUrl } from '../../lib/youtube'
+import {
+  collectYouTubeThumbnailCandidates,
+  getYouTubeEmbedUrl,
+  getYouTubeThumbnailUrl,
+  type YouTubeThumbnailCandidate,
+} from '../../lib/youtube'
 import { getBibleLocalKV, setBibleLocalKV } from '../../services/localCache'
 import type { YoutubeVideoRef } from '../../types/database'
 
@@ -18,13 +23,17 @@ export function YouTubeIntegration({
   primaryUrl,
   videos,
   canEdit,
+  currentCoverUrl = '',
   onUpdated,
+  onApplyCoverThumbnail,
 }: {
   songId: string
   primaryUrl: string
   videos: YoutubeVideoRef[]
   canEdit: boolean
+  currentCoverUrl?: string
   onUpdated: (primaryUrl: string, videos: YoutubeVideoRef[]) => void
+  onApplyCoverThumbnail?: (thumbUrl: string, attribution: string) => Promise<void> | void
 }) {
   const { user } = useAuth()
   const combinedVideos: YoutubeVideoRef[] =
@@ -39,6 +48,8 @@ export function YouTubeIntegration({
   const [newUrl, setNewUrl] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [thumbPromptCandidates, setThumbPromptCandidates] = useState<YouTubeThumbnailCandidate[] | null>(null)
+  const [applyingThumb, setApplyingThumb] = useState(false)
 
   const activeVideo = combinedVideos[selectedIdx] ?? combinedVideos[0]
   const embedUrl = activeVideo ? getYouTubeEmbedUrl(activeVideo.url) : null
@@ -80,10 +91,25 @@ export function YouTubeIntegration({
       setError('Please enter a valid YouTube URL (e.g. https://www.youtube.com/watch?v=... or https://youtu.be/...).')
       return
     }
-    const next = [...combinedVideos, { label: newLabel, url: newUrl.trim() }]
+    const addedUrl = newUrl.trim()
+    const next = [...combinedVideos, { label: newLabel, url: addedUrl }]
     await saveVideos(next)
     setNewUrl('')
     setSelectedIdx(next.length - 1)
+
+    if (onApplyCoverThumbnail) {
+      const addedThumb = getYouTubeThumbnailUrl(addedUrl)
+      if (addedThumb) {
+        if (!currentCoverUrl.trim()) {
+          await onApplyCoverThumbnail(addedThumb, `YouTube Thumbnail (${newLabel})`)
+        } else {
+          const allCandidates = collectYouTubeThumbnailCandidates(next)
+          if (allCandidates.length > 0) {
+            setThumbPromptCandidates(allCandidates)
+          }
+        }
+      }
+    }
   }
 
   const handleRemove = async (idx: number) => {
@@ -149,6 +175,72 @@ export function YouTubeIntegration({
 
       {error ? (
         <p className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-300">{error}</p>
+      ) : null}
+
+      {thumbPromptCandidates && currentCoverUrl && onApplyCoverThumbnail ? (
+        <div className="rounded-2xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-bold text-sm flex items-center gap-1.5">
+                <ImageIcon className="h-4 w-4 text-[#C4A5FF]" />
+                Update Song Cover Image from YouTube?
+              </p>
+              <p className="text-[11px] text-[var(--lc-text-muted)]">
+                This song already has artwork. Keep your existing picture or select a thumbnail from one of the attached YouTube videos.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={applyingThumb}
+              onClick={() => setThumbPromptCandidates(null)}
+              className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
+            >
+              Keep Existing Image
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="rounded-xl border border-emerald-500/40 bg-[var(--lc-bg)] p-2 space-y-1.5">
+              <img
+                src={currentCoverUrl}
+                alt="Existing song cover"
+                className="w-full h-24 rounded-lg object-cover border border-white/10"
+              />
+              <button
+                type="button"
+                disabled={applyingThumb}
+                onClick={() => setThumbPromptCandidates(null)}
+                className="w-full inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600/25 border border-emerald-500/40 text-emerald-200 py-1 font-semibold"
+              >
+                <Check className="h-3 w-3" /> Keep Existing
+              </button>
+            </div>
+            {thumbPromptCandidates.map((cand) => (
+              <div key={cand.videoId} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2 space-y-1.5">
+                <img
+                  src={cand.thumbUrl}
+                  alt={cand.label}
+                  className="w-full h-24 rounded-lg object-cover border border-white/10"
+                />
+                <button
+                  type="button"
+                  disabled={applyingThumb}
+                  onClick={async () => {
+                    setApplyingThumb(true)
+                    try {
+                      await onApplyCoverThumbnail(cand.thumbUrl, `YouTube Thumbnail (${cand.label})`)
+                      setThumbPromptCandidates(null)
+                    } finally {
+                      setApplyingThumb(false)
+                    }
+                  }}
+                  className="w-full rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-1 font-semibold truncate px-2"
+                >
+                  Use {cand.label} Thumbnail
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
       ) : null}
 
       {canEdit ? (

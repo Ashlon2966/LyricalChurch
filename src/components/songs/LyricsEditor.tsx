@@ -1,19 +1,51 @@
 import { useState } from 'react'
-import { ArrowDown, ArrowUp, GripVertical, Loader2, Plus, Save, Trash2 } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  GripVertical,
+  ListOrdered,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react'
+import {
+  duplicateLabelCandidate,
+  encodeArrangementNotes,
+  normalizeArrangementLabel,
+} from '../../lib/songArrangement'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
-import { saveLocalSongSections } from '../../services/songStore'
+import { saveLocalSongArrangement, saveLocalSongSections } from '../../services/songStore'
 import type { LyricSection, LyricSectionType } from '../../types/database'
 
-const SECTION_TYPES: { value: LyricSectionType; defaultLabel: string }[] = [
-  { value: 'intro', defaultLabel: 'Intro' },
-  { value: 'verse', defaultLabel: 'Verse' },
-  { value: 'pre_chorus', defaultLabel: 'Pre-Chorus' },
-  { value: 'chorus', defaultLabel: 'Chorus' },
-  { value: 'bridge', defaultLabel: 'Bridge' },
-  { value: 'tag', defaultLabel: 'Tag' },
-  { value: 'interlude', defaultLabel: 'Interlude' },
-  { value: 'outro', defaultLabel: 'Outro' },
-  { value: 'ending', defaultLabel: 'Ending' },
+const SECTION_PRESETS: Array<{ value: LyricSectionType; buttonLabel: string; defaultLabel: string }> = [
+  { value: 'intro', buttonLabel: 'Intro', defaultLabel: 'Intro' },
+  { value: 'verse', buttonLabel: 'Verse', defaultLabel: 'Verse' },
+  { value: 'pre_chorus', buttonLabel: 'Pre-Chorus', defaultLabel: 'Pre-Chorus' },
+  { value: 'chorus', buttonLabel: 'Chorus', defaultLabel: 'Chorus' },
+  { value: 'interlude', buttonLabel: 'Instrumental', defaultLabel: 'Instrumental' },
+  { value: 'bridge', buttonLabel: 'Bridge', defaultLabel: 'Bridge' },
+  { value: 'interlude', buttonLabel: 'Interlude', defaultLabel: 'Interlude' },
+  { value: 'tag', buttonLabel: 'Tag', defaultLabel: 'Tag' },
+  { value: 'outro', buttonLabel: 'Outro', defaultLabel: 'Outro' },
+  { value: 'ending', buttonLabel: 'Ending', defaultLabel: 'Ending' },
+]
+
+const SELECT_SECTION_TYPES: Array<{ value: LyricSectionType; label: string }> = [
+  { value: 'intro', label: 'Intro' },
+  { value: 'verse', label: 'Verse' },
+  { value: 'pre_chorus', label: 'Pre-Chorus' },
+  { value: 'chorus', label: 'Chorus' },
+  { value: 'interlude', label: 'Instrumental / Interlude' },
+  { value: 'bridge', label: 'Bridge' },
+  { value: 'tag', label: 'Tag' },
+  { value: 'outro', label: 'Outro' },
+  { value: 'ending', label: 'Ending' },
 ]
 
 interface DraftSection {
@@ -27,14 +59,16 @@ export function LyricsEditor({
   songId,
   language,
   initialSections,
+  initialArrangement = [],
   userId,
   onSaved,
 }: {
   songId: string
   language: string
   initialSections: LyricSection[]
+  initialArrangement?: string[]
   userId: string
-  onSaved: (sections: LyricSection[]) => void
+  onSaved: (sections: LyricSection[], arrangement: string[]) => void
 }) {
   const [sections, setSections] = useState<DraftSection[]>(() =>
     initialSections.length > 0
@@ -49,25 +83,52 @@ export function LyricsEditor({
           { id: crypto.randomUUID(), section_type: 'chorus', section_label: 'Chorus', content: '' },
         ]
   )
+  const [arrangement, setArrangement] = useState<string[]>(() => initialArrangement)
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [savedNotice, setSavedNotice] = useState<string | null>(null)
 
-  const addSection = (type: LyricSectionType) => {
-    const typeMeta = SECTION_TYPES.find((t) => t.value === type)
-    const count = sections.filter((s) => s.section_type === type).length + 1
+  const addSection = (type: LyricSectionType, defaultLabel: string) => {
+    const matching = sections.filter(
+      (s) =>
+        s.section_type === type &&
+        (type !== 'interlude' || s.section_label.toLowerCase().startsWith(defaultLabel.toLowerCase()))
+    ).length
+    const count = matching + 1
     const label =
-      type === 'verse' || type === 'chorus' || type === 'bridge'
-        ? count > 1 || type === 'verse'
-          ? `${typeMeta?.defaultLabel || 'Section'} ${count}`
-          : typeMeta?.defaultLabel || 'Section'
-        : typeMeta?.defaultLabel || 'Section'
+      type === 'verse' || count > 1
+        ? `${defaultLabel} ${count}`
+        : defaultLabel
 
-    setSections((prev) => [
-      ...prev,
-      { id: crypto.randomUUID(), section_type: type, section_label: label, content: '' },
-    ])
+    const newSec: DraftSection = {
+      id: crypto.randomUUID(),
+      section_type: type,
+      section_label: label,
+      content: defaultLabel === 'Instrumental' ? '(Instrumental — chords / solo cues)' : '',
+    }
+    setSections((prev) => [...prev, newSec])
+  }
+
+  const duplicateSection = (index: number) => {
+    const source = sections[index]
+    if (!source) return
+    const nextLabel = duplicateLabelCandidate(
+      source.section_label,
+      sections.map((s) => s.section_label)
+    )
+    const duplicated: DraftSection = {
+      id: crypto.randomUUID(),
+      section_type: source.section_type,
+      section_label: nextLabel,
+      content: source.content,
+    }
+    setSections((prev) => {
+      const next = [...prev]
+      next.splice(index + 1, 0, duplicated)
+      return next
+    })
+    setSavedNotice(`Duplicated "${source.section_label}" as "${nextLabel}". Click Save Lyrics to persist.`)
   }
 
   const moveSection = (index: number, delta: -1 | 1) => {
@@ -93,11 +154,49 @@ export function LyricsEditor({
   }
 
   const removeSection = (id: string) => {
+    const target = sections.find((s) => s.id === id)
     setSections((prev) => prev.filter((s) => s.id !== id))
+    setArrangement((prev) =>
+      prev.filter(
+        (token) =>
+          token !== id &&
+          (!target || normalizeArrangementLabel(token) !== normalizeArrangementLabel(target.section_label))
+      )
+    )
   }
 
   const updateSection = (id: string, patch: Partial<DraftSection>) => {
     setSections((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)))
+  }
+
+  const resolveOrderSection = (token: string): DraftSection | undefined => {
+    return (
+      sections.find((s) => s.id === token) ??
+      sections.find((s) => normalizeArrangementLabel(s.section_label) === normalizeArrangementLabel(token))
+    )
+  }
+
+  const appendToArrangement = (sectionId: string) => {
+    setArrangement((prev) => [...prev, sectionId])
+  }
+
+  const moveArrangementSlot = (index: number, delta: -1 | 1) => {
+    const target = index + delta
+    if (target < 0 || target >= arrangement.length) return
+    setArrangement((prev) => {
+      const next = [...prev]
+      const [moved] = next.splice(index, 1)
+      next.splice(target, 0, moved)
+      return next
+    })
+  }
+
+  const removeArrangementSlot = (index: number) => {
+    setArrangement((prev) => prev.filter((_, idx) => idx !== index))
+  }
+
+  const populateSequentialArrangement = () => {
+    setArrangement(sections.map((s) => s.id))
   }
 
   const handleSave = async () => {
@@ -106,8 +205,25 @@ export function LyricsEditor({
     setSavedNotice(null)
     try {
       const nonEmpty = sections.filter((s) => s.content.trim().length > 0 || s.section_label.trim().length > 0)
+      const normalizedSections = nonEmpty.map((s) => ({
+        ...s,
+        id: /^[0-9a-f-]{36}$/i.test(s.id) ? s.id : crypto.randomUUID(),
+      }))
+
+      // Normalize arrangement to current IDs so labels/IDs stay valid after save
+      const validIds = new Set(normalizedSections.map((s) => s.id))
+      const cleanArrangement = arrangement
+        .map((token) => {
+          if (validIds.has(token)) return token
+          const matched = normalizedSections.find(
+            (s) => normalizeArrangementLabel(s.section_label) === normalizeArrangementLabel(token)
+          )
+          return matched?.id ?? null
+        })
+        .filter((id): id is string => Boolean(id))
+
       const now = new Date().toISOString()
-      let savedRows: LyricSection[] = nonEmpty.map((s, idx) => ({
+      let savedRows: LyricSection[] = normalizedSections.map((s, idx) => ({
         id: s.id,
         lyrics_id: songId,
         song_id: songId,
@@ -123,12 +239,13 @@ export function LyricsEditor({
       if (supabase && navigator.onLine && isUuid && userId && userId !== 'local') {
         const { data: existingLyrics, error: fetchErr } = await supabase
           .from('lyrics')
-          .select('id')
+          .select('id, notes')
           .eq('song_id', songId)
           .limit(1)
           .maybeSingle()
         if (fetchErr) throw fetchErr
 
+        const encodedNotes = encodeArrangementNotes(existingLyrics?.notes as string | undefined, cleanArrangement)
         let lyricsId = existingLyrics?.id as string | undefined
         if (!lyricsId) {
           const { data: createdLyrics, error: createErr } = await supabase
@@ -137,6 +254,7 @@ export function LyricsEditor({
               song_id: songId,
               language,
               version_name: 'Standard',
+              notes: encodedNotes,
               created_by: userId,
               updated_by: userId,
             })
@@ -145,15 +263,19 @@ export function LyricsEditor({
           if (createErr) throw createErr
           lyricsId = createdLyrics?.id as string | undefined
         } else {
-          const { error: updErr } = await supabase.from('lyrics').update({ updated_by: userId }).eq('id', lyricsId)
+          const { error: updErr } = await supabase
+            .from('lyrics')
+            .update({ updated_by: userId, notes: encodedNotes })
+            .eq('id', lyricsId)
           if (updErr) throw updErr
         }
 
         if (lyricsId) {
           const { error: delErr } = await supabase.from('lyric_sections').delete().eq('lyrics_id', lyricsId)
           if (delErr) throw delErr
-          if (nonEmpty.length > 0) {
-            const rows = nonEmpty.map((s, idx) => ({
+          if (normalizedSections.length > 0) {
+            const rows = normalizedSections.map((s, idx) => ({
+              id: s.id,
               lyrics_id: lyricsId!,
               song_id: songId,
               section_type: s.section_type,
@@ -174,9 +296,15 @@ export function LyricsEditor({
       }
 
       await saveLocalSongSections(songId, savedRows, userId)
+      await saveLocalSongArrangement(songId, cleanArrangement, userId)
+      setArrangement(cleanArrangement)
 
-      setSavedNotice('Lyrics sections saved.')
-      onSaved(savedRows)
+      setSavedNotice(
+        cleanArrangement.length > 0
+          ? `Lyrics sections & worship arrangement (${cleanArrangement.length} parts) saved.`
+          : 'Lyrics sections saved.'
+      )
+      onSaved(savedRows, cleanArrangement)
     } catch (err) {
       setError(getSupabaseErrorMessage(err, 'Failed to save lyrics.'))
     } finally {
@@ -188,15 +316,15 @@ export function LyricsEditor({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
-          {SECTION_TYPES.map((st) => (
+          {SECTION_PRESETS.map((st) => (
             <button
-              key={st.value}
+              key={st.buttonLabel}
               type="button"
-              onClick={() => addSection(st.value)}
+              onClick={() => addSection(st.value, st.defaultLabel)}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-[11px] font-medium transition"
             >
               <Plus className="h-3 w-3 text-[#C4A5FF]" />
-              {st.defaultLabel}
+              {st.buttonLabel}
             </button>
           ))}
         </div>
@@ -208,8 +336,107 @@ export function LyricsEditor({
           className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold shadow"
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-          Save Lyrics
+          Save Lyrics & Order
         </button>
+      </div>
+
+      {/* Worship Arrangement / Repeat Order Builder */}
+      <div className="rounded-2xl border border-[#8B5CF6]/35 bg-[#7041A5]/10 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF] flex items-center gap-1.5">
+              <ListOrdered className="h-3.5 w-3.5" />
+              Worship Order / Repeat Arrangement ({arrangement.length} steps)
+            </h3>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Type Chorus once, then click section badges below to set exact repeat order (applied to Lyrics, Chords & Slides). Or click Duplicate on any section for alternate chords.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={populateSequentialArrangement}
+              className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] hover:border-[#8B5CF6] px-2.5 py-1 text-[11px] font-semibold"
+            >
+              Fill 1x Sequence
+            </button>
+            {arrangement.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setArrangement([])}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] hover:border-red-400/50 px-2.5 py-1 text-[11px] text-[var(--lc-text-muted)]"
+              >
+                <RotateCcw className="h-3 w-3" /> Clear Custom Order
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Clickable Add-to-Order Palette */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold text-[var(--lc-text-muted)] mr-1">Append to order:</span>
+          {sections.map((sec) => (
+            <button
+              key={`add-order-${sec.id}`}
+              type="button"
+              onClick={() => appendToArrangement(sec.id)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/40 bg-[var(--lc-surface)] hover:bg-[#7041A5]/25 px-2.5 py-1 text-[11px] font-semibold text-[#C4A5FF] transition"
+            >
+              <Plus className="h-3 w-3" />
+              {sec.section_label || 'Section'}
+            </button>
+          ))}
+        </div>
+
+        {arrangement.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            {arrangement.map((token, idx) => {
+              const sec = resolveOrderSection(token)
+              return (
+                <div
+                  key={`arr-slot-${idx}-${token}`}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#8B5CF6]/50 bg-[var(--lc-surface)] pl-2.5 pr-1 py-1 text-xs"
+                >
+                  <span className="text-[10px] font-mono text-[var(--lc-text-muted)]">{idx + 1}.</span>
+                  <span className="font-semibold text-[#C4A5FF]">{sec?.section_label || token}</span>
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => moveArrangementSlot(idx, -1)}
+                    title="Move earlier in song"
+                    aria-label="Move earlier in song"
+                    className="p-0.5 rounded hover:bg-[#7041A5]/20 disabled:opacity-30"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === arrangement.length - 1}
+                    onClick={() => moveArrangementSlot(idx, 1)}
+                    title="Move later in song"
+                    aria-label="Move later in song"
+                    className="p-0.5 rounded hover:bg-[#7041A5]/20 disabled:opacity-30"
+                  >
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeArrangementSlot(idx)}
+                    title="Remove step"
+                    aria-label="Remove step"
+                    className="p-0.5 rounded hover:bg-red-500/20 text-red-300"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="text-[11px] text-[var(--lc-text-muted)] italic">
+            Using standard section definition order (top to bottom). Click section pills above to build a custom repeat sequence.
+          </p>
+        )}
       </div>
 
       {error ? (
@@ -240,9 +467,9 @@ export function LyricsEditor({
                   onChange={(e) => updateSection(sec.id, { section_type: e.target.value as LyricSectionType })}
                   className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2 py-1 text-xs"
                 >
-                  {SECTION_TYPES.map((st) => (
+                  {SELECT_SECTION_TYPES.map((st) => (
                     <option key={st.value} value={st.value}>
-                      {st.defaultLabel}
+                      {st.label}
                     </option>
                   ))}
                 </select>
@@ -250,12 +477,21 @@ export function LyricsEditor({
                   type="text"
                   value={sec.section_label}
                   onChange={(e) => updateSection(sec.id, { section_label: e.target.value })}
-                  placeholder="Section label (e.g. Verse 1)"
+                  placeholder="Section label (e.g. Verse 1, Chorus, Instrumental)"
                   className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2.5 py-1 text-xs font-semibold"
                 />
               </div>
 
               <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => duplicateSection(idx)}
+                  title="Duplicate section (for alternate chords or lyrics)"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--lc-border)] hover:border-[#8B5CF6] text-[11px] font-medium"
+                >
+                  <Copy className="h-3 w-3 text-[#C4A5FF]" />
+                  Duplicate
+                </button>
                 <button
                   type="button"
                   onClick={() => moveSection(idx, -1)}
@@ -289,7 +525,7 @@ export function LyricsEditor({
               rows={4}
               value={sec.content}
               onChange={(e) => updateSection(sec.id, { content: e.target.value })}
-              placeholder="Enter worship lyrics for this section..."
+              placeholder="Enter worship lyrics or instrumental cues for this section..."
               className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] p-3 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50"
             />
           </div>

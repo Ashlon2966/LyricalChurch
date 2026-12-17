@@ -31,3 +31,38 @@ export function getYouTubeEmbedUrl(url: string): string | null {
   const id = extractYouTubeVideoId(url)
   return id ? `https://www.youtube-nocookie.com/embed/${id}?rel=0` : null
 }
+
+export function getYouTubeThumbnailUrl(
+  url: string,
+  quality: 'hqdefault' | 'mqdefault' | 'maxresdefault' = 'hqdefault'
+): string | null {
+  const id = extractYouTubeVideoId(url)
+  return id ? `https://i.ytimg.com/vi/${id}/${quality}.jpg` : null
+}
+
+export interface YouTubeThumbnailCandidate {
+  videoId: string
+  label: string
+  videoUrl: string
+  thumbUrl: string
+}
+
+export function collectYouTubeThumbnailCandidates(
+  videos: Array<{ label?: string; url: string }>
+): YouTubeThumbnailCandidate[] {
+  const seen = new Set<string>()
+  const out: YouTubeThumbnailCandidate[] = []
+  for (const item of videos) {
+    if (!item?.url) continue
+    const videoId = extractYouTubeVideoId(item.url)
+    if (!videoId || seen.has(videoId)) continue
+    seen.add(videoId)
+    out.push({
+      videoId,
+      label: item.label?.trim() || 'YouTube Video',
+      videoUrl: item.url.trim(),
+      thumbUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    })
+  }
+  return out
+}

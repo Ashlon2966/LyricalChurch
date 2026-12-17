@@ -1,6 +1,7 @@
 import { SEED_CHORDS_BY_SLUG, SEED_LYRICS_BY_SLUG, SEED_SONGS, SEED_TEMPLATES } from '../data/seedSongs.ts'
 import { optimizeImageForUpload } from '../lib/imageOptimizer.ts'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter.ts'
+import { decodeArrangementNotes } from '../lib/songArrangement.ts'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import { slugify } from '../lib/utils.ts'
 import type { Collection, LyricSection, Song, Template } from '../types/database.ts'
@@ -67,6 +68,19 @@ export function sortSongsList(songs: Song[], sort: SongSortMode): Song[] {
   return list.sort((a, b) => b.popularity_score - a.popularity_score)
 }
 
+function inferDbSectionType(label: string): LyricSection['section_type'] {
+  const lower = label.trim().toLowerCase()
+  if (lower.includes('pre-chorus') || lower.includes('pre chorus')) return 'pre_chorus'
+  if (lower.includes('chorus')) return 'chorus'
+  if (lower.includes('bridge')) return 'bridge'
+  if (lower.includes('intro')) return 'intro'
+  if (lower.includes('outro')) return 'outro'
+  if (lower.includes('ending')) return 'ending'
+  if (lower.includes('tag')) return 'tag'
+  if (lower.includes('instrumental') || lower.includes('interlude') || lower.includes('solo')) return 'interlude'
+  return 'verse'
+}
+
 export async function listSongsUnified(
   userId?: string | null,
   options: { pageSize?: number; maxRows?: number; client?: SongQueryClient | null } = {}
@@ -115,6 +129,7 @@ export async function getSongDetailUnified(
   sections: LyricSection[]
   chordPro: string
   chordKey: string
+  arrangement: string[]
 }> {
   const localKey = userScopedKey(userId, 'local_songs')
   const localAdded = localKey ? ((await getBibleLocalKV<Song[]>(localKey)) ?? []) : []
@@ -140,18 +155,24 @@ export async function getSongDetailUnified(
   }
 
   const song = localMatch ?? cloudMatch ?? seedMatch ?? null
-  if (!song) return { song: null, sections: [], chordPro: '', chordKey: 'C' }
+  if (!song) return { song: null, sections: [], chordPro: '', chordKey: 'C', arrangement: [] }
 
   const lyrKey = userScopedKey(userId, 'local_lyrics')
   const chKey = userScopedKey(userId, 'local_chords')
+  const arrKey = userScopedKey(userId, 'local_arrangements')
   const localLyricsMap = lyrKey ? ((await getBibleLocalKV<Record<string, LyricSection[]>>(lyrKey)) ?? {}) : {}
   const localChordsMap = chKey
     ? ((await getBibleLocalKV<Record<string, { key: string; chordPro: string }>>(chKey)) ?? {})
     : {}
+  const localArrMap = arrKey ? ((await getBibleLocalKV<Record<string, string[]>>(arrKey)) ?? {}) : {}
 
   let sections = localLyricsMap[song.id] ?? localLyricsMap[song.slug] ?? []
   let chordPro = localChordsMap[song.id]?.chordPro ?? localChordsMap[song.slug]?.chordPro ?? ''
   let chordKey = localChordsMap[song.id]?.key ?? localChordsMap[song.slug]?.key ?? song.original_key ?? 'C'
+  let arrangement: string[] =
+    localArrMap[song.id] ??
+    localArrMap[song.slug] ??
+    (Array.isArray(song.arrangement_order) ? song.arrangement_order : [])
 
   if (client && supabase && options.client === undefined) {
     try {
@@ -162,6 +183,18 @@ export async function getSongDetailUnified(
           .eq('song_id', song.id)
           .order('sort_order', { ascending: true })
         if (secData && secData.length > 0) sections = secData as LyricSection[]
+      }
+      if (arrangement.length === 0) {
+        const { data: lyrMeta } = await supabase
+          .from('lyrics')
+          .select('notes')
+          .eq('song_id', song.id)
+          .limit(1)
+          .maybeSingle()
+        if (lyrMeta && typeof lyrMeta.notes === 'string') {
+          const decoded = decodeArrangementNotes(lyrMeta.notes)
+          if (decoded.arrangement.length > 0) arrangement = decoded.arrangement
+        }
       }
       if (!chordPro) {
         const { data: chData } = await supabase
@@ -188,7 +221,7 @@ export async function getSongDetailUnified(
     chordKey = SEED_CHORDS_BY_SLUG[song.slug].key
   }
 
-  return { song, sections, chordPro, chordKey }
+  return { song, sections, chordPro, chordKey, arrangement }
 }
 
 export async function createSongUnified(
@@ -287,7 +320,7 @@ export async function createSongUnified(
           blocks.map((b, idx) => ({
             lyrics_id: lyr.id,
             song_id: newSong.id,
-            section_type: b.label.toLowerCase().includes('chorus') ? 'chorus' : 'verse',
+            section_type: inferDbSectionType(b.label),
             section_label: b.label,
             sort_order: idx + 1,
             content: b.lines.join('\n'),
@@ -322,11 +355,7 @@ export async function createSongUnified(
       id: crypto.randomUUID(),
       lyrics_id: id,
       song_id: id,
-      section_type: b.label.toLowerCase().includes('chorus')
-        ? 'chorus'
-        : b.label.toLowerCase().includes('bridge')
-          ? 'bridge'
-          : 'verse',
+      section_type: inferDbSectionType(b.label),
       section_label: b.label,
       sort_order: idx + 1,
       content: b.lines.join('\n'),
@@ -363,6 +392,14 @@ export async function saveLocalSongSections(songId: string, sections: LyricSecti
     existingLocal[idx] = { ...existingLocal[idx], has_lyrics: sections.length > 0, updated_at: new Date().toISOString() }
     await setBibleLocalKV(localKey, existingLocal)
   }
+}
+
+export async function saveLocalSongArrangement(songId: string, arrangement: string[], userId?: string | null) {
+  if (!userId) return
+  const arrKey = userScopedKey(userId, 'local_arrangements')!
+  const localArrMap = (await getBibleLocalKV<Record<string, string[]>>(arrKey)) ?? {}
+  localArrMap[songId] = arrangement
+  await setBibleLocalKV(arrKey, localArrMap)
 }
 
 export async function saveLocalSongChords(songId: string, key: string, chordPro: string, userId?: string | null) {
@@ -445,27 +482,269 @@ export async function toggleFavouriteSongUnified(songId: string, userId?: string
   return willAdd
 }
 
-export async function listTemplatesUnified(): Promise<Template[]> {
+export const SEED_OVERRIDE_PREFIX = 'seed-override:'
+
+export function isUuidString(id?: string | null): boolean {
+  return Boolean(id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
+}
+
+export function isStarterTemplateId(id?: string | null): boolean {
+  return Boolean(id && !isUuidString(id))
+}
+
+export function getSeedOverrideTargetId(tpl: Pick<Template, 'tags'>): string | null {
+  if (!Array.isArray(tpl.tags)) return null
+  const found = tpl.tags.find((t) => typeof t === 'string' && t.startsWith(SEED_OVERRIDE_PREFIX))
+  return found ? found.slice(SEED_OVERRIDE_PREFIX.length) : null
+}
+
+export function mergeTemplatesCatalog(
+  cloud: Template[],
+  local: Template[],
+  seeds: Template[] = SEED_TEMPLATES
+): Template[] {
+  const byId = new Map<string, Template>()
+  const overriddenSeedIds = new Set<string>()
+
+  for (const t of cloud) {
+    byId.set(t.id, t)
+    const targetSeed = getSeedOverrideTargetId(t)
+    if (targetSeed) overriddenSeedIds.add(targetSeed)
+  }
+  for (const lt of local) {
+    if (!byId.has(lt.id)) byId.set(lt.id, lt)
+    const targetSeed = getSeedOverrideTargetId(lt)
+    if (targetSeed) overriddenSeedIds.add(targetSeed)
+  }
+  for (const seed of seeds) {
+    if (!byId.has(seed.id) && !overriddenSeedIds.has(seed.id)) {
+      byId.set(seed.id, seed)
+    }
+  }
+  return Array.from(byId.values())
+}
+
+export async function getFavouriteTemplateIds(userId?: string | null): Promise<Set<string>> {
+  const favKey = userScopedKey(userId, 'local_template_favs')
+  const local = favKey ? new Set((await getBibleLocalKV<string[]>(favKey)) ?? []) : new Set<string>()
+  if (supabase && userId) {
+    try {
+      const { data } = await supabase.from('template_favourites').select('template_id').eq('user_id', userId)
+      if (data) data.forEach((r) => local.add(r.template_id as string))
+    } catch {
+      // fallback cleanly to local favourites
+    }
+  }
+  return local
+}
+
+export async function toggleFavouriteTemplateUnified(templateId: string, userId?: string | null): Promise<boolean> {
+  if (!userId) return false
+  const favs = await getFavouriteTemplateIds(userId)
+  const willAdd = !favs.has(templateId)
+  if (willAdd) favs.add(templateId)
+  else favs.delete(templateId)
+  await setBibleLocalKV(userScopedKey(userId, 'local_template_favs')!, Array.from(favs))
+
+  if (supabase && isUuidString(templateId)) {
+    try {
+      if (willAdd) await supabase.from('template_favourites').insert({ user_id: userId, template_id: templateId })
+      else await supabase.from('template_favourites').delete().eq('user_id', userId).eq('template_id', templateId)
+    } catch {
+      // fallback cleanly to local favourites
+    }
+  }
+  return willAdd
+}
+
+export async function listTemplatesUnified(userId?: string | null): Promise<Template[]> {
+  const localKey = userScopedKey(userId, 'local_templates')
+  const localTemplates = localKey ? ((await getBibleLocalKV<Template[]>(localKey)) ?? []) : []
+
   let cloud: Template[] = []
   if (supabase) {
     try {
       const { data, error } = await supabase
         .from('templates')
         .select('*')
-        .eq('is_public', true)
-        .order('use_count', { ascending: false })
+        .order('updated_at', { ascending: false })
       if (!error && data) cloud = data as Template[]
     } catch {
-      // fallback
+      // fallback cleanly to local + seed
     }
   }
-  if (cloud.length === 0) return SEED_TEMPLATES
-  const byId = new Map<string, Template>()
-  for (const t of cloud) byId.set(t.id, t)
-  for (const seed of SEED_TEMPLATES) {
-    if (!byId.has(seed.id)) byId.set(seed.id, seed)
+
+  return mergeTemplatesCatalog(cloud, localTemplates, SEED_TEMPLATES)
+}
+
+export async function saveUserTemplateUnified(
+  input: {
+    id?: string
+    title: string
+    description: string
+    category: string
+    template_type: Template['template_type']
+    aspectRatio: string
+    slides: unknown[]
+    is_public: boolean
+    tags?: string[]
+  },
+  userId: string,
+  options: { isAdmin?: boolean } = {}
+): Promise<Template> {
+  if (!userId) throw new Error('Sign in required to save custom templates.')
+  const now = new Date().toISOString()
+  const isSeedTarget = isStarterTemplateId(input.id)
+  const isEditingExistingUuid = Boolean(input.id && isUuidString(input.id))
+  const id = isEditingExistingUuid ? input.id! : crypto.randomUUID()
+  const slideCount = Math.max(1, input.slides.length)
+  const baseTags = Array.isArray(input.tags) ? [...input.tags] : []
+  if (options.isAdmin && isSeedTarget && input.id) {
+    const marker = `${SEED_OVERRIDE_PREFIX}${input.id}`
+    if (!baseTags.includes(marker)) baseTags.push(marker)
   }
-  return Array.from(byId.values())
+
+  const payload: Record<string, unknown> = {
+    aspectRatio: input.aspectRatio || '16:9',
+    width: input.aspectRatio === '9:16' ? 1080 : input.aspectRatio === '1:1' ? 1080 : 1920,
+    height:
+      input.aspectRatio === '9:16'
+        ? 1920
+        : input.aspectRatio === '1:1'
+          ? 1080
+          : input.aspectRatio === '4:3'
+            ? 1440
+            : input.aspectRatio === '16:10'
+              ? 1200
+              : 1080,
+    unit: 'px',
+    slides: input.slides,
+  }
+
+  const shouldPublishGlobally = options.isAdmin ? Boolean(input.is_public) : false
+
+  let savedRecord: Template = {
+    id,
+    title: input.title.trim(),
+    description: input.description.trim(),
+    category: input.category.trim() || 'Sunday Worship',
+    template_type: input.template_type,
+    preview_url: '',
+    slide_count: slideCount,
+    tags: baseTags,
+    included_song_ids: [],
+    source_presentation_id: null,
+    payload,
+    is_featured: false,
+    is_public: shouldPublishGlobally,
+    is_platform_approved: shouldPublishGlobally,
+    use_count: 0,
+    creator_id: options.isAdmin && isSeedTarget ? null : userId,
+    created_at: now,
+    updated_at: now,
+  }
+
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine
+  if (supabase && isOnline) {
+    if (isEditingExistingUuid) {
+      const updatePatch: Record<string, unknown> = {
+        title: savedRecord.title,
+        description: savedRecord.description,
+        category: savedRecord.category,
+        template_type: savedRecord.template_type,
+        slide_count: savedRecord.slide_count,
+        payload,
+      }
+      if (baseTags.length > 0) {
+        updatePatch.tags = baseTags
+      }
+      if (options.isAdmin) {
+        updatePatch.is_public = shouldPublishGlobally
+        updatePatch.is_platform_approved = shouldPublishGlobally
+        if (!shouldPublishGlobally) {
+          updatePatch.is_featured = false
+        }
+      }
+      let { data, error } = await supabase
+        .from('templates')
+        .update(updatePatch)
+        .eq('id', id)
+        .select('*')
+        .single()
+      if (error && /is_platform_approved/i.test(getSupabaseErrorMessage(error))) {
+        const { is_platform_approved: _omit, ...fallbackPatch } = updatePatch
+        const retry = await supabase.from('templates').update(fallbackPatch).eq('id', id).select('*').single()
+        data = retry.data
+        error = retry.error
+      }
+      if (error || !data) {
+        throw new Error(getSupabaseErrorMessage(error, 'Could not update template.'))
+      }
+      savedRecord = data as Template
+    } else {
+      const insertRow: Record<string, unknown> = {
+        id,
+        title: savedRecord.title,
+        description: savedRecord.description,
+        category: savedRecord.category,
+        template_type: savedRecord.template_type,
+        slide_count: savedRecord.slide_count,
+        tags: baseTags,
+        payload,
+        is_public: shouldPublishGlobally,
+        creator_id: options.isAdmin && isSeedTarget ? null : userId,
+      }
+      if (options.isAdmin) {
+        insertRow.is_platform_approved = shouldPublishGlobally
+      }
+      let { data, error } = await supabase
+        .from('templates')
+        .insert(insertRow)
+        .select('*')
+        .single()
+      if (error && /is_platform_approved/i.test(getSupabaseErrorMessage(error))) {
+        const { is_platform_approved: _omit, ...fallbackInsert } = insertRow
+        const retry = await supabase.from('templates').insert(fallbackInsert).select('*').single()
+        data = retry.data
+        error = retry.error
+      }
+      if (error || !data) {
+        throw new Error(getSupabaseErrorMessage(error, 'Could not save template to cloud.'))
+      }
+      savedRecord = data as Template
+    }
+  }
+
+  const localKey = userScopedKey(userId, 'local_templates')!
+  const existingLocal = (await getBibleLocalKV<Template[]>(localKey)) ?? []
+  const filteredLocal = existingLocal.filter((t) => t.id !== savedRecord.id && t.id !== input.id)
+  await setBibleLocalKV(localKey, [savedRecord, ...filteredLocal])
+
+  return savedRecord
+}
+
+export async function deleteUserTemplateUnified(
+  templateId: string,
+  userId: string,
+  options: { isAdmin?: boolean } = {}
+): Promise<void> {
+  if (!userId) return
+  if (supabase && (typeof navigator === 'undefined' || navigator.onLine) && isUuidString(templateId)) {
+    let query = supabase.from('templates').delete().eq('id', templateId)
+    if (!options.isAdmin) {
+      query = query.eq('creator_id', userId)
+    }
+    const { error } = await query
+    if (error) {
+      throw new Error(getSupabaseErrorMessage(error, 'Could not delete template.'))
+    }
+  }
+  const localKey = userScopedKey(userId, 'local_templates')!
+  const existingLocal = (await getBibleLocalKV<Template[]>(localKey)) ?? []
+  await setBibleLocalKV(
+    localKey,
+    existingLocal.filter((t) => t.id !== templateId)
+  )
 }
 
 export async function listCollectionsUnified(userId?: string | null): Promise<Collection[]> {

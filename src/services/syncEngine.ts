@@ -213,17 +213,7 @@ function buildPresentationUpdateFields(
     updated_by: authenticatedUserId,
   }
 
-  // Only send is_public when creating or when explicitly changed by the creator; preserve existing value on partial/collaborator updates
-  if ('isPublic' in p && p.isPublic !== undefined) {
-    const isCreatorOrNew = !existingRow || !existingRow.created_by || existingRow.created_by === authenticatedUserId
-    if (isCreatorOrNew) {
-      fields.is_public = Boolean(p.isPublic)
-    }
-  } else if (!existingRow) {
-    fields.is_public = false
-  }
-
-  // Only send workspace_id / song_id if present in payload; preserve existing DB value when omitted
+  // Never write is_public or publication lifecycle columns from ordinary offline/content sync
   if ('workspaceId' in p && p.workspaceId !== undefined) {
     fields.workspace_id = (p.workspaceId as string | null) ?? null
   } else if (!existingRow) {
@@ -240,7 +230,7 @@ function buildPresentationUpdateFields(
 }
 
 const PRESENTATION_SELECT_COLS =
-  'id, title, updated_at, is_public, theme_config, header_footer_config, content_category, aspect_ratio, canvas_width, canvas_height, dimension_unit, workspace_id, song_id, created_by'
+  'id, title, updated_at, is_public, publication_status, review_note, submitted_at, reviewed_at, published_at, theme_config, header_footer_config, content_category, aspect_ratio, canvas_width, canvas_height, dimension_unit, workspace_id, song_id, created_by'
 
 async function checkUpdatedAtConflict(
   client: SyncSupabaseClient,
@@ -318,6 +308,19 @@ async function updateExistingPresentationWithoutCreatorOverwrite(
   op: SyncOperationRecord,
   existingRow: Record<string, unknown>
 ): Promise<SyncExecutionOutcome> {
+  const remoteStatus = typeof existingRow.publication_status === 'string' ? existingRow.publication_status : null
+  if (remoteStatus === 'under_review' || remoteStatus === 'published') {
+    return {
+      status: 'error',
+      message:
+        remoteStatus === 'under_review'
+          ? 'Presentation is locked while awaiting publication review. Cancel submission to edit and sync.'
+          : 'Published presentation is locked. Withdraw to draft before syncing content changes.',
+      retryable: false,
+      sessionExpired: false,
+    }
+  }
+
   // Never pass created_by on UPDATE so workspace/invited collaborators preserve original creator attribution
   const updatePayload = buildPresentationUpdateFields(op.payload, op.userId, existingRow)
   const { error: updErr, count } = await client
@@ -653,6 +656,11 @@ export async function executeSupabaseSyncOperation(
             title: (it.title as string) || 'Section',
             sort_order: idx + 1,
             duration_minutes: Number(it.durationMinutes) || 5,
+            song_id:
+              typeof it.songId === 'string' &&
+              /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(it.songId)
+                ? it.songId
+                : null,
             bible_reference: (it.bibleReference as string) || '',
             assigned_to: (it.assignedTo as string) || '',
             notes: (it.notes as string) || '',

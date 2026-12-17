@@ -19,19 +19,32 @@ import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateView
 import { useAuth } from '../contexts/AuthContext'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { listSongsUnified, listTemplatesUnified } from '../services/songStore'
-import { resolveHeroBrandingConfig } from '../lib/heroBranding'
+import {
+  DEFAULT_HERO_BRANDING,
+  DEFAULT_HOMEPAGE_COPY,
+  fetchPublicHeroBranding,
+  fetchPublicHomepageContent,
+  hexToRgbTuple,
+  type HeroBrandingConfig,
+  type HomepageCopyConfig,
+} from '../lib/heroBranding'
 import { DEFAULT_MINISTRIES, WORSHIP_OCCASIONS } from '../lib/utils'
 import type { PublicCreatorProfile, Song, Template } from '../types/database'
 
 const MUSICAL_KEYS = ['All', 'C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
 
 export function LandingHomePage() {
-  const { user } = useAuth()
+  const { user, isSuperAdmin } = useAuth()
   const navigate = useNavigate()
 
   const [heroSearch, setHeroSearch] = useState('')
   const [heroImgFailed, setHeroImgFailed] = useState(false)
-  const heroBranding = useMemo(() => resolveHeroBrandingConfig(null), [])
+  const [heroBranding, setHeroBranding] = useState<HeroBrandingConfig>(() => ({
+    ...DEFAULT_HERO_BRANDING,
+  }))
+  const [heroCopy, setHeroCopy] = useState<HomepageCopyConfig>(() => ({
+    ...DEFAULT_HOMEPAGE_COPY,
+  }))
   const [songs, setSongs] = useState<Song[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
@@ -50,7 +63,7 @@ export function LandingHomePage() {
     setLoading(true)
     setError(null)
     try {
-      const [sList, tList] = await Promise.all([listSongsUnified(), listTemplatesUnified()])
+      const [sList, tList] = await Promise.all([listSongsUnified(user?.id), listTemplatesUnified(user?.id)])
       setSongs(sList)
       setTemplates(tList)
       const ids = [
@@ -70,6 +83,19 @@ export function LandingHomePage() {
   useEffect(() => {
     loadData()
   }, [loadData])
+
+  useEffect(() => {
+    let active = true
+    void Promise.all([fetchPublicHeroBranding(), fetchPublicHomepageContent()]).then(([cfg, copy]) => {
+      if (!active) return
+      setHeroImgFailed(false)
+      setHeroBranding(cfg)
+      setHeroCopy(copy)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
 
   const categories = useMemo(
     () => ['All', ...Array.from(new Set(songs.map((s) => s.category_name).filter(Boolean)))],
@@ -129,37 +155,55 @@ export function LandingHomePage() {
             alt=""
             aria-hidden="true"
             onError={() => setHeroImgFailed(true)}
-            className="absolute inset-0 h-full w-full object-cover object-center select-none pointer-events-none scale-[1.03]"
-            style={{ filter: `blur(${heroBranding.blurPx}px)` }}
+            className="absolute inset-0 h-full w-full object-cover select-none pointer-events-none scale-[1.03]"
+            style={{
+              filter: `blur(${heroBranding.blurPx}px)`,
+              objectPosition: heroBranding.focalPoint,
+            }}
           />
         ) : null}
         <div
           aria-hidden="true"
           className="absolute inset-0 pointer-events-none"
           style={{
-            background: `linear-gradient(105deg, rgba(14, 11, 22, ${Math.min(0.95, heroBranding.overlayOpacity + 0.18)}) 0%, rgba(26, 16, 46, ${heroBranding.overlayOpacity}) 54%, rgba(12, 10, 18, ${Math.max(0.55, heroBranding.overlayOpacity - 0.08)}) 100%)`,
+            background: `linear-gradient(105deg, rgba(${hexToRgbTuple(heroBranding.overlayColor)}, ${Math.min(0.95, heroBranding.overlayOpacity + 0.16)}) 0%, rgba(${hexToRgbTuple(heroBranding.overlayColor)}, ${heroBranding.overlayOpacity}) 54%, rgba(12, 10, 18, ${Math.max(0.55, heroBranding.overlayOpacity - 0.08)}) 100%)`,
           }}
         />
         <div className="absolute -top-28 -right-24 h-80 w-80 rounded-full bg-[#8B5CF6]/20 blur-3xl pointer-events-none" />
         <div className="absolute -bottom-24 -left-20 h-72 w-72 rounded-full bg-[#7041A5]/25 blur-3xl pointer-events-none" />
 
         <div className="relative z-10 max-w-3xl space-y-5 sm:space-y-6">
-          <div className="inline-flex items-center gap-2 rounded-full border border-[#C4A5FF]/30 bg-black/30 backdrop-blur-sm px-3.5 py-1 text-xs font-medium text-[#E2D4FF]">
-            <Sparkles className="h-3.5 w-3.5 text-[#C4A5FF] shrink-0" />
-            <span>Built exclusively for Christian church worship teams & ministries</span>
+          {heroCopy.announcementBanner ? (
+            <div className="rounded-xl border border-amber-300/35 bg-amber-500/15 backdrop-blur-sm px-3.5 py-2 text-xs font-medium text-amber-100">
+              {heroCopy.announcementBanner}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#C4A5FF]/30 bg-black/30 backdrop-blur-sm px-3.5 py-1 text-xs font-medium text-[#E2D4FF]">
+              <Sparkles className="h-3.5 w-3.5 text-[#C4A5FF] shrink-0" />
+              <span>{heroCopy.badgeText}</span>
+            </div>
+            {isSuperAdmin ? (
+              <Link
+                to="/admin?tab=settings#homepage-editor"
+                className="inline-flex items-center gap-1 rounded-full border border-white/25 bg-black/45 hover:bg-[#7041A5]/60 px-3 py-1 text-[11px] font-semibold text-white transition"
+              >
+                Edit Hero & Copy
+              </Link>
+            ) : null}
           </div>
 
           <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight leading-[1.12] drop-shadow-sm">
-            Worship Lyrics, Chords &{' '}
+            {heroCopy.headingLinePrefix}{' '}
             <span className="bg-gradient-to-r from-[#DEC9FF] via-[#C4A5FF] to-[#8B5CF6] bg-clip-text text-transparent">
-              Presentation Studio
-            </span>{' '}
-            in One Place.
+              {heroCopy.headingHighlight}
+            </span>
+            {heroCopy.headingLineSuffix ? ` ${heroCopy.headingLineSuffix}` : ''}
           </h1>
 
           <p className="text-sm sm:text-base text-zinc-200/90 max-w-2xl leading-relaxed">
-            Discover worship anthems and hymns, transpose aligned chord sheets across 24 major & minor keys,
-            project scripture from the 66-book Bible reader, and design sanctuary slides with your ministry team.
+            {heroCopy.subtitle}
           </p>
 
           {/* 2. SEARCH BAR FOR WORSHIP SONGS */}
@@ -171,7 +215,7 @@ export function LandingHomePage() {
                 aria-label="Search worship songs, hymns, artists, or scripture references"
                 value={heroSearch}
                 onChange={(e) => setHeroSearch(e.target.value)}
-                placeholder="Search worship songs, hymns, artists, or scripture references..."
+                placeholder={heroCopy.searchPlaceholder}
                 className="w-full rounded-2xl border border-white/20 bg-black/45 backdrop-blur-sm pl-11 pr-4 py-3.5 text-sm text-white placeholder:text-zinc-300/75 focus:outline-none focus:ring-2 focus:ring-[#C4A5FF]/70"
               />
             </div>
@@ -190,14 +234,14 @@ export function LandingHomePage() {
               className="inline-flex items-center gap-2 rounded-xl bg-white text-[#101014] px-4 py-2.5 text-xs sm:text-sm font-semibold hover:bg-[#F7F6FA] shadow transition"
             >
               <Presentation className="h-4 w-4 text-[#7041A5]" />
-              Open Presentation Studio
+              {heroCopy.primaryCtaLabel}
             </Link>
             <Link
               to="/songs"
               className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-black/30 backdrop-blur-sm hover:bg-white/15 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition"
             >
               <Music2 className="h-4 w-4 text-[#C4A5FF]" />
-              Browse Song Library
+              {heroCopy.secondaryCtaLabel}
             </Link>
             <Link
               to={user ? '/workspaces' : '/auth'}
@@ -218,10 +262,10 @@ export function LandingHomePage() {
           <div>
             <h2 className="text-xl font-bold flex items-center gap-2">
               <Sparkles className="h-5 w-5 text-[#8B5CF6]" />
-              Featured Worship Songs
+              {heroCopy.featuredTitle}
             </h2>
             <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-              Curated worship anthems and public-domain hymns ready for Sunday service.
+              {heroCopy.featuredSubtitle}
             </p>
           </div>
           <Link to="/songs" className="text-xs font-semibold text-[#8B5CF6] hover:text-[#C4A5FF] inline-flex items-center gap-1">
@@ -457,10 +501,10 @@ export function LandingHomePage() {
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {templates.map((tpl) => (
+            {templates.slice(0, 8).map((tpl) => (
               <Link
                 key={tpl.id}
-                to={`/templates?highlight=${tpl.id}`}
+                to={`/studio?template=${tpl.id}`}
                 className="lc-card p-4 flex flex-col justify-between gap-3 hover:border-[#8B5CF6]/55 transition"
               >
                 <div className="space-y-2">

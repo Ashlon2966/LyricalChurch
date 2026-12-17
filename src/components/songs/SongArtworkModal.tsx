@@ -6,6 +6,7 @@ import {
   ImagePlus,
   Link2,
   Loader2,
+  PlayCircle,
   Search,
   ShieldCheck,
   Trash2,
@@ -17,15 +18,17 @@ import {
   validateArtworkImageUrl,
   type ArtworkCandidate,
 } from '../../lib/artworkSuggestions'
+import type { YouTubeThumbnailCandidate } from '../../lib/youtube'
 import { ImageCropperModal } from '../media/ImageCropperModal'
 
-type ArtworkTab = 'search' | 'upload' | 'url'
+type ArtworkTab = 'search' | 'upload' | 'url' | 'youtube'
 
 export function SongArtworkModal({
   songTitle,
   artistName = '',
   currentCoverUrl = '',
   currentAttribution = '',
+  youtubeThumbnails = [],
   busy = false,
   onClose,
   onSelectUrl,
@@ -36,6 +39,7 @@ export function SongArtworkModal({
   artistName?: string
   currentCoverUrl?: string
   currentAttribution?: string
+  youtubeThumbnails?: YouTubeThumbnailCandidate[]
   busy?: boolean
   onClose: () => void
   onSelectUrl: (url: string, attribution: string) => Promise<void> | void
@@ -201,6 +205,18 @@ export function SongArtworkModal({
                 <Link2 className="h-3.5 w-3.5" />
                 Paste Image URL
               </button>
+              {youtubeThumbnails.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setTab('youtube')}
+                  className={`rounded-lg px-3 py-1.5 font-semibold inline-flex items-center gap-1.5 ${
+                    tab === 'youtube' ? 'bg-[#7041A5] text-white' : 'text-[var(--lc-text-muted)]'
+                  }`}
+                >
+                  <PlayCircle className="h-3.5 w-3.5" />
+                  YouTube Thumbnails ({youtubeThumbnails.length})
+                </button>
+              ) : null}
             </div>
 
             {currentCoverUrl && onRemoveArtwork ? (
@@ -221,6 +237,35 @@ export function SongArtworkModal({
               </button>
             ) : null}
           </div>
+
+          {tab === 'youtube' && youtubeThumbnails.length > 0 ? (
+            <div className="space-y-3 text-xs">
+              <p className="text-[var(--lc-text-muted)]">
+                Choose a thumbnail directly from any attached YouTube reference video for this song:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {youtubeThumbnails.map((cand) => (
+                  <button
+                    key={cand.videoId}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void onSelectUrl(cand.thumbUrl, `YouTube Thumbnail (${cand.label})`)}
+                    className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] bg-[var(--lc-bg)] p-2.5 text-left space-y-2 transition"
+                  >
+                    <img
+                      src={cand.thumbUrl}
+                      alt={cand.label}
+                      className="w-full h-32 rounded-lg object-cover border border-white/10"
+                    />
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold truncate">{cand.label}</span>
+                      <span className="text-[11px] text-[#C4A5FF] font-semibold">Use Thumbnail</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           {tab === 'search' ? (
             <div className="space-y-4">

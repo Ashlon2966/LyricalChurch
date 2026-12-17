@@ -1,3 +1,4 @@
+import { buildBibleProfileSummary, type BibleHistoryEntry, type BibleProfileSummary } from '../lib/bibleProgress.ts'
 import {
   ensureVerifiedCallerProfile,
   formatForeignKeyViolationMessage,
@@ -161,6 +162,47 @@ export async function fetchPublicCreatorContacts(userId: string): Promise<Public
   return (row as PublicCreatorContactView) ?? null
 }
 
+export async function fetchPublicCreatorBibleProgress(userId: string): Promise<BibleProfileSummary | null> {
+  if (!supabase || !isUuidValue(userId)) return null
+  try {
+    const { data, error } = await supabase.rpc('get_public_creator_bible_progress', {
+      p_user_id: userId,
+    })
+    if (error || !data || typeof data !== 'object') return null
+    const raw = data as {
+      shareOnProfile?: boolean
+      completedChapterKeys?: unknown
+      currentPoint?: {
+        bookId?: number
+        bookName?: string
+        chapter?: number
+        translation?: 'KJV' | 'BBE'
+        updatedAt?: string
+      } | null
+      recentHistory?: BibleHistoryEntry[]
+    }
+    if (!raw.shareOnProfile) return null
+    const chapterKeys = Array.isArray(raw.completedChapterKeys)
+      ? raw.completedChapterKeys.filter((x): x is string => typeof x === 'string')
+      : []
+    const cp = raw.currentPoint
+    return buildBibleProfileSummary({
+      progress: {
+        translation: cp?.translation === 'BBE' ? 'BBE' : 'KJV',
+        bookId: Number(cp?.bookId) || 1,
+        chapter: Number(cp?.chapter) || 1,
+        readingMode: 'digital',
+        updatedAt: cp?.updatedAt,
+      },
+      completedChapterKeys: chapterKeys,
+      history: Array.isArray(raw.recentHistory) ? raw.recentHistory : [],
+      shareOnProfile: true,
+    })
+  } catch {
+    return null
+  }
+}
+
 export async function fetchOwnCreatorContacts(userId: string): Promise<CreatorContacts> {
   const empty: CreatorContacts = {
     user_id: userId,
@@ -273,11 +315,17 @@ export async function saveOwnCreatorContacts(
 // SEPARATE LIKES & PRIVATE-DOWNVOTE VOTING
 // ============================================================================
 
+export type EngageableContentType = 'song' | 'template' | 'quote' | 'presentation' | 'comment'
+
+function isUuidValue(id?: string | null): boolean {
+  return Boolean(id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
+}
+
 export async function fetchLikeSummaries(
-  contentType: 'song' | 'template' | 'quote' | 'presentation',
+  contentType: EngageableContentType,
   contentIds: string[]
 ): Promise<Record<string, LikeSummary>> {
-  const uniqueIds = Array.from(new Set(contentIds.filter(Boolean)))
+  const uniqueIds = Array.from(new Set(contentIds.filter(isUuidValue)))
   if (!supabase || uniqueIds.length === 0) return {}
   const { data, error } = await supabase.rpc('get_content_like_counts', {
     p_content_type: contentType,
@@ -295,13 +343,41 @@ export async function fetchLikeSummaries(
   return map
 }
 
+export async function getUserLikedContentIds(
+  userId: string | null | undefined,
+  contentType: 'song' | 'template'
+): Promise<Set<string>> {
+  if (!supabase || !userId) return new Set<string>()
+  try {
+    const { data, error } = await supabase
+      .from('content_likes')
+      .select('content_id')
+      .eq('user_id', userId)
+      .eq('content_type', contentType)
+    if (error || !Array.isArray(data)) return new Set<string>()
+    return new Set(
+      data
+        .map((row) => String((row as { content_id?: unknown }).content_id ?? ''))
+        .filter(Boolean)
+    )
+  } catch {
+    return new Set<string>()
+  }
+}
+
 export async function toggleContentLike(
-  contentType: 'song' | 'template' | 'quote' | 'presentation',
+  contentType: EngageableContentType,
   contentId: string,
   userId: string,
   currentlyLiked: boolean
 ): Promise<{ liked: boolean; error: string | null }> {
   if (!supabase) return { liked: currentlyLiked, error: 'Supabase not configured.' }
+  if (!isUuidValue(contentId)) {
+    return {
+      liked: currentlyLiked,
+      error: 'Save or customize this starter item to cloud to enable public likes.',
+    }
+  }
   if (currentlyLiked) {
     const { error } = await supabase
       .from('content_likes')
@@ -315,7 +391,13 @@ export async function toggleContentLike(
   const { error } = await supabase
     .from('content_likes')
     .insert({ user_id: userId, content_type: contentType, content_id: contentId })
-  if (error) return { liked: currentlyLiked, error: getSupabaseErrorMessage(error) }
+  if (error) {
+    const msg = getSupabaseErrorMessage(error)
+    if (contentType === 'comment' && /content_likes_content_type_check|23514/i.test(msg)) {
+      return { liked: currentlyLiked, error: 'Comment likes require Migration 019 in Supabase.' }
+    }
+    return { liked: currentlyLiked, error: msg }
+  }
   return { liked: true, error: null }
 }
 
@@ -323,7 +405,7 @@ export async function fetchVoteSummaries(
   contentType: 'song' | 'template' | 'quote' | 'presentation',
   contentIds: string[]
 ): Promise<Record<string, VoteSummary>> {
-  const uniqueIds = Array.from(new Set(contentIds.filter(Boolean)))
+  const uniqueIds = Array.from(new Set(contentIds.filter(isUuidValue)))
   if (!supabase || uniqueIds.length === 0) return {}
   const { data, error } = await supabase.rpc('get_content_vote_summary', {
     p_content_type: contentType,
@@ -347,6 +429,9 @@ export async function castVote(
   vote: -1 | 0 | 1
 ): Promise<{ vote: -1 | 0 | 1; error: string | null }> {
   if (!supabase) return { vote: 0, error: 'Supabase not configured.' }
+  if (!isUuidValue(contentId)) {
+    return { vote: 0, error: 'Voting is supported on saved cloud items.' }
+  }
   const { data, error } = await supabase.rpc('cast_content_vote', {
     p_content_type: contentType,
     p_content_id: contentId,
@@ -362,7 +447,7 @@ export async function castVote(
 // ============================================================================
 
 export async function fetchSongSuggestions(songId: string): Promise<SongEditSuggestion[]> {
-  if (!supabase) return []
+  if (!supabase || !isUuidValue(songId)) return []
   const { data, error } = await supabase
     .from('song_edit_suggestions')
     .select('*')
@@ -426,6 +511,9 @@ export async function submitContentReport(input: {
   details?: string
 }): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
+  if (!isUuidValue(input.contentId)) {
+    return { error: 'Built-in starter items do not have community reports.' }
+  }
   const { error } = await supabase.from('content_reports').insert({
     reporter_id: input.reporterId,
     content_type: input.contentType,

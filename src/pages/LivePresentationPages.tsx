@@ -1,21 +1,34 @@
-import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Clock,
+  Copy,
   EyeOff,
+  Loader2,
   Maximize2,
   Monitor,
   Pause,
   Play,
   RotateCcw,
+  Smartphone,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react'
 import { SlideStageCanvas } from '../components/studio/SlideStageCanvas'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
+import {
+  buildMobileRemoteUrl,
+  lookupLiveRemoteSession,
+  normalizeRemoteCode,
+  startLiveRemoteSession,
+} from '../services/collaborationService'
 import { fetchDeckById } from '../services/studioStore'
 import type { PresentationDeck } from '../types/studio'
 
@@ -38,10 +51,14 @@ export function LivePresenterPage() {
   const [autoPlay, setAutoPlay] = useState(false)
   const [countdownSec, setCountdownSec] = useState(0)
   const [countdownRunning, setCountdownRunning] = useState(false)
+  const [remoteCode, setRemoteCode] = useState<string | null>(() => searchParams.get('code'))
+  const [remoteBusy, setRemoteBusy] = useState(false)
+  const [codeCopied, setCodeCopied] = useState(false)
   const [stageWidth, setStageWidth] = useState(() =>
     typeof window !== 'undefined' ? Math.min(window.innerWidth - 32, 1280) : 960
   )
   const touchStartX = useRef<number | null>(null)
+  const liveChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
 
   useEffect(() => {
     if (!id || authLoading) return
@@ -67,11 +84,10 @@ export function LivePresenterPage() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // BroadcastChannel + Supabase Realtime state sync
+  // Persistent BroadcastChannel + Supabase Realtime listener (never torn down per slide change)
   useEffect(() => {
     if (!id) return
     const bc = new BroadcastChannel(`lc-live:${id}`)
-    bc.postMessage({ type: 'state', slideIdx, blackout, countdownSec, countdownRunning })
     bc.onmessage = (e) => {
       if (e.data?.type === 'cmd') {
         if (typeof e.data.slideIdx === 'number') setSlideIdx(e.data.slideIdx)
@@ -93,11 +109,26 @@ export function LivePresenterPage() {
           if (typeof payload.countdownRunning === 'boolean') setCountdownRunning(payload.countdownRunning)
         })
         .subscribe()
+      liveChannelRef.current = channel
     }
 
     return () => {
       bc.close()
       if (channel && supabase) void supabase.removeChannel(channel)
+      liveChannelRef.current = null
+    }
+  }, [id])
+
+  // Broadcast live slide/timer state out whenever slideIdx/blackout/countdown changes
+  useEffect(() => {
+    if (!id) return
+    const payload = { slideIdx, blackout, countdownSec, countdownRunning }
+    const bc = new BroadcastChannel(`lc-live:${id}`)
+    bc.postMessage({ type: 'state', ...payload })
+    bc.close()
+
+    if (liveChannelRef.current) {
+      void liveChannelRef.current.send({ type: 'broadcast', event: 'state_sync', payload })
     }
   }, [id, slideIdx, blackout, countdownSec, countdownRunning])
 
@@ -146,6 +177,23 @@ export function LivePresenterPage() {
     }, 1000)
     return () => clearInterval(t)
   }, [countdownRunning, countdownSec])
+
+  const handleEnableRemote = async () => {
+    if (!deck || !user || remoteBusy) return
+    setRemoteBusy(true)
+    const res = await startLiveRemoteSession({
+      presentationId: deck.id,
+      hostUserId: user.id,
+      currentSlideIndex: slideIdx,
+    })
+    setRemoteBusy(false)
+    if (res.ok && res.code) {
+      setRemoteCode(res.code)
+      await navigator.clipboard?.writeText(res.code)
+      setCodeCopied(true)
+      setTimeout(() => setCodeCopied(false), 2500)
+    }
+  }
 
   if (authLoading || !deckResolved) return <LoadingState label="Preparing live presentation..." />
   if (!deck) {
@@ -214,7 +262,7 @@ export function LivePresenterPage() {
       )}
 
       {/* Subtle Floating Control Bar */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-2xl bg-[#191920]/90 backdrop-blur-xl border border-white/15 px-3 py-2 flex items-center gap-2 text-xs text-white shadow-2xl">
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-2xl bg-[#191920]/90 backdrop-blur-xl border border-white/15 px-3 py-2 flex flex-wrap items-center justify-center gap-2 text-xs text-white shadow-2xl max-w-[95vw]">
         <button
           type="button"
           onClick={() => setSlideIdx((i) => Math.max(0, i - 1))}
@@ -235,7 +283,7 @@ export function LivePresenterPage() {
           <ChevronRight className="h-4 w-4" />
         </button>
 
-        <div className="h-4 w-px bg-white/15 mx-1" />
+        <div className="h-4 w-px bg-white/15 mx-0.5" />
 
         <button
           type="button"
@@ -271,6 +319,35 @@ export function LivePresenterPage() {
           <Clock className="h-3.5 w-3.5" /> 5m
         </button>
 
+        {user ? (
+          remoteCode ? (
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard?.writeText(remoteCode)
+                setCodeCopied(true)
+                setTimeout(() => setCodeCopied(false), 2000)
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#7041A5]/35 border border-[#8B5CF6]/50 text-[#C4A5FF] inline-flex items-center gap-1 font-mono"
+              title="Copy mobile remote pairing code (open /remote on mobile)"
+            >
+              {codeCopied ? <Check className="h-3 w-3" /> : <Smartphone className="h-3 w-3" />}
+              {remoteCode}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={remoteBusy}
+              onClick={handleEnableRemote}
+              className="px-2.5 py-1 rounded-lg hover:bg-white/10 inline-flex items-center gap-1"
+              title="Generate 6-character pairing code for mobile remote"
+            >
+              {remoteBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Smartphone className="h-3.5 w-3.5" />}
+              Pair Mobile
+            </button>
+          )
+        ) : null}
+
         <button
           type="button"
           onClick={() => document.documentElement.requestFullscreen?.()}
@@ -303,6 +380,7 @@ export function StageDisplayPage() {
   const [blackout, setBlackout] = useState(false)
   const [countdownSec, setCountdownSec] = useState(0)
   const [clock, setClock] = useState(() => new Date().toLocaleTimeString())
+  const liveChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
 
   useEffect(() => {
     const t = setInterval(() => setClock(new Date().toLocaleTimeString()), 1000)
@@ -326,7 +404,32 @@ export function StageDisplayPage() {
         if (typeof e.data.countdownSec === 'number') setCountdownSec(e.data.countdownSec)
       }
     }
-    return () => bc.close()
+
+    let ch: ReturnType<NonNullable<typeof supabase>['channel']> | null = null
+    if (supabase) {
+      ch = supabase
+        .channel(`live:${id}`)
+        .on('broadcast', { event: 'remote_cmd' }, ({ payload }) => {
+          if (!payload) return
+          if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
+          if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
+          if (typeof payload.countdownSec === 'number') setCountdownSec(payload.countdownSec)
+        })
+        .on('broadcast', { event: 'state_sync' }, ({ payload }) => {
+          if (!payload) return
+          if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
+          if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
+          if (typeof payload.countdownSec === 'number') setCountdownSec(payload.countdownSec)
+        })
+        .subscribe()
+      liveChannelRef.current = ch
+    }
+
+    return () => {
+      bc.close()
+      if (ch && supabase) void supabase.removeChannel(ch)
+      liveChannelRef.current = null
+    }
   }, [id, user?.id, authLoading])
 
   const sendCmd = (patch: Record<string, unknown>) => {
@@ -334,6 +437,9 @@ export function StageDisplayPage() {
     const bc = new BroadcastChannel(`lc-live:${id}`)
     bc.postMessage({ type: 'cmd', ...patch })
     bc.close()
+    if (liveChannelRef.current) {
+      void liveChannelRef.current.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
+    }
     if (typeof patch.slideIdx === 'number') setSlideIdx(patch.slideIdx)
     if (typeof patch.blackout === 'boolean') setBlackout(patch.blackout)
   }
@@ -446,111 +552,333 @@ export function StageDisplayPage() {
 }
 
 export function RemoteControlPage() {
-  const { code } = useParams<{ code: string }>()
-  const { user } = useAuth()
+  const { code: routeCode } = useParams<{ code?: string }>()
+  const { user, loading: authLoading } = useAuth()
   const [searchParams] = useSearchParams()
-  const deckId = searchParams.get('deck')
+  const navigate = useNavigate()
+  const queryDeckId = searchParams.get('deck')
 
+  const [codeInput, setCodeInput] = useState(() => normalizeRemoteCode(routeCode || ''))
+  const [activeCode, setActiveCode] = useState(() => normalizeRemoteCode(routeCode || ''))
+  const [resolvedDeckId, setResolvedDeckId] = useState<string | null>(queryDeckId)
   const [deck, setDeck] = useState<PresentationDeck | null>(null)
+  const [resolving, setResolving] = useState(false)
+  const [requiresAuth, setRequiresAuth] = useState(false)
+  const [pairError, setPairError] = useState<string | null>(null)
   const [slideIdx, setSlideIdx] = useState(0)
   const [blackout, setBlackout] = useState(false)
+  const [realtimeReady, setRealtimeReady] = useState(false)
+
+  const remoteChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
+
+  const pairSession = useCallback(
+    async (targetCode: string, fallbackDeckId?: string | null) => {
+      const clean = normalizeRemoteCode(targetCode)
+      if (!clean) {
+        setPairError('Enter or paste the 6-character pairing code displayed on the host.')
+        return
+      }
+      setResolving(true)
+      setPairError(null)
+      setRequiresAuth(false)
+
+      const res = await lookupLiveRemoteSession({ code: clean, userId: user?.id })
+      const targetDeckId = res.session?.presentation_id ?? fallbackDeckId ?? null
+
+      if (res.session) {
+        setSlideIdx(Number(res.session.current_slide_index) || 0)
+        setBlackout(Boolean(res.session.is_blackout))
+      }
+
+      if (!targetDeckId) {
+        setResolving(false)
+        setDeck(null)
+        setResolvedDeckId(null)
+        setRequiresAuth(Boolean(res.requiresAuth))
+        setPairError(res.error || 'Could not find an active presentation for this pairing code.')
+        return
+      }
+
+      setActiveCode(clean)
+      setResolvedDeckId(targetDeckId)
+      const loadedDeck = await fetchDeckById(targetDeckId, user?.id)
+      setDeck(loadedDeck)
+      if (!loadedDeck) {
+        setRequiresAuth(!user)
+        setPairError(
+          user
+            ? 'Paired with session, but you do not have read access to this presentation yet.'
+            : 'Sign in with your worship account on mobile to load and control this private presentation.'
+        )
+      }
+      setResolving(false)
+    },
+    [user]
+  )
 
   useEffect(() => {
-    if (deckId) fetchDeckById(deckId, user?.id).then((d) => d && setDeck(d))
-  }, [deckId, user?.id])
+    if (authLoading) return
+    const nextRouteCode = normalizeRemoteCode(routeCode || '')
+    if (nextRouteCode) {
+      setCodeInput(nextRouteCode)
+      void pairSession(nextRouteCode, queryDeckId)
+    } else if (queryDeckId) {
+      setResolvedDeckId(queryDeckId)
+      void fetchDeckById(queryDeckId, user?.id).then((d) => d && setDeck(d))
+    }
+  }, [routeCode, queryDeckId, authLoading, user?.id, pairSession])
+
+  // Subscribe persistently to live:${resolvedDeckId} so broadcasts are sent over an active socket
+  useEffect(() => {
+    if (!resolvedDeckId || !supabase) {
+      setRealtimeReady(false)
+      return
+    }
+    const ch = supabase
+      .channel(`live:${resolvedDeckId}`)
+      .on('broadcast', { event: 'state_sync' }, ({ payload }) => {
+        if (!payload) return
+        if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
+        if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
+      })
+      .subscribe((status) => {
+        setRealtimeReady(status === 'SUBSCRIBED')
+      })
+
+    remoteChannelRef.current = ch
+    return () => {
+      setRealtimeReady(false)
+      void supabase?.removeChannel(ch)
+      remoteChannelRef.current = null
+    }
+  }, [resolvedDeckId])
+
+  const handleSubmitCode = (e: FormEvent) => {
+    e.preventDefault()
+    const clean = normalizeRemoteCode(codeInput)
+    if (!clean) {
+      setPairError('Enter or paste a 6-character code.')
+      return
+    }
+    navigate(`/remote/${encodeURIComponent(clean)}`)
+  }
+
+  const handlePasteCode = async () => {
+    try {
+      const text = await navigator.clipboard?.readText()
+      if (!text) return
+      const clean = normalizeRemoteCode(text)
+      setCodeInput(clean)
+      if (clean.length >= 4) {
+        navigate(`/remote/${encodeURIComponent(clean)}`)
+      }
+    } catch {
+      setPairError('Clipboard permission blocked by browser. Paste directly into the code box.')
+    }
+  }
 
   const sendRemoteCmd = async (patch: Record<string, unknown>) => {
     if (typeof patch.slideIdx === 'number') setSlideIdx(patch.slideIdx)
     if (typeof patch.blackout === 'boolean') setBlackout(patch.blackout)
 
-    if (deckId) {
-      const bc = new BroadcastChannel(`lc-live:${deckId}`)
-      bc.postMessage({ type: 'cmd', ...patch })
-      bc.close()
-      if (supabase) {
-        const ch = supabase.channel(`live:${deckId}`)
-        await ch.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
+    if (!resolvedDeckId) return
+    const bc = new BroadcastChannel(`lc-live:${resolvedDeckId}`)
+    bc.postMessage({ type: 'cmd', ...patch })
+    bc.close()
+
+    if (remoteChannelRef.current) {
+      await remoteChannelRef.current.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
+    } else if (supabase) {
+      const ch = supabase.channel(`live:${resolvedDeckId}`)
+      await ch.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
+    }
+
+    if (supabase && activeCode && user) {
+      const dbPatch: Record<string, unknown> = {}
+      if (typeof patch.slideIdx === 'number') dbPatch.current_slide_index = patch.slideIdx
+      if (typeof patch.blackout === 'boolean') dbPatch.is_blackout = patch.blackout
+      if (typeof patch.countdownSec === 'number') dbPatch.countdown_seconds_remaining = patch.countdownSec
+      if (typeof patch.countdownRunning === 'boolean') dbPatch.countdown_running = patch.countdownRunning
+      if (Object.keys(dbPatch).length > 0) {
+        await supabase
+          .from('live_presentation_sessions')
+          .update(dbPatch)
+          .eq('remote_code', activeCode)
+          .eq('is_active', true)
       }
     }
   }
 
+  const handleCopyCode = async () => {
+    if (!activeCode) return
+    await navigator.clipboard?.writeText(buildMobileRemoteUrl(activeCode, resolvedDeckId))
+  }
+
   return (
-    <div className="max-w-md mx-auto py-6 space-y-5">
-      <div className="lc-card p-6 space-y-4">
-        <div className="text-center space-y-1">
-          <span className="rounded-lg bg-[#7041A5]/25 text-[#C4A5FF] px-3 py-1 text-xs font-mono font-bold">
-            REMOTE CODE: {code}
-          </span>
-          <h1 className="text-lg font-bold pt-2">{deck?.title || 'Live Remote Controller'}</h1>
+    <div className="max-w-md mx-auto py-6 px-3 space-y-5">
+      {/* Code Entry & Pairing Card */}
+      <div className="lc-card p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Smartphone className="h-5 w-5 text-[#8B5CF6]" />
+            <div>
+              <h1 className="text-base font-bold">Mobile Remote Control</h1>
+              <p className="text-[11px] text-[var(--lc-text-muted)]">
+                Enter or paste the host’s 6-character pairing code
+              </p>
+            </div>
+          </div>
+          {resolvedDeckId ? (
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold border ${
+                realtimeReady
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+              }`}
+            >
+              {realtimeReady ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+              {realtimeReady ? 'Live Connected' : 'Local Channel'}
+            </span>
+          ) : null}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
+        <form onSubmit={handleSubmitCode} className="flex gap-2">
+          <input
+            type="text"
+            value={codeInput}
+            onChange={(e) => setCodeInput(normalizeRemoteCode(e.target.value))}
+            placeholder="Paste 6-char code (e.g. A7F9C2)"
+            maxLength={12}
+            className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm font-mono uppercase tracking-widest focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50"
+          />
           <button
             type="button"
-            onClick={() => sendRemoteCmd({ slideIdx: Math.max(0, slideIdx - 1) })}
-            className="rounded-2xl border border-[var(--lc-border)] bg-[var(--lc-bg)] py-6 text-sm font-bold flex flex-col items-center gap-1"
+            onClick={handlePasteCode}
+            title="Paste code from clipboard"
+            className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold inline-flex items-center gap-1"
           >
-            <ChevronLeft className="h-6 w-6" />
-            Previous
+            <ClipboardPaste className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Paste
           </button>
           <button
-            type="button"
-            onClick={() =>
-              sendRemoteCmd({ slideIdx: Math.min((deck?.slides.length || 1) - 1, slideIdx + 1) })
-            }
-            className="rounded-2xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-6 text-sm font-bold flex flex-col items-center gap-1 shadow-lg"
+            type="submit"
+            disabled={resolving}
+            className="rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
           >
-            <ChevronRight className="h-6 w-6" />
-            Next Slide
+            {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Connect'}
           </button>
-        </div>
+        </form>
 
-        <div className="grid grid-cols-3 gap-2 text-xs">
-          <button
-            type="button"
-            onClick={() => sendRemoteCmd({ blackout: !blackout })}
-            className={`rounded-xl py-3 font-semibold border ${
-              blackout ? 'bg-red-500/25 border-red-500/50 text-red-300' : 'border-[var(--lc-border)]'
-            }`}
-          >
-            {blackout ? 'Resume' : 'Blackout'}
-          </button>
-          <button
-            type="button"
-            onClick={() => sendRemoteCmd({ countdownSec: 300, countdownRunning: true })}
-            className="rounded-xl border border-[var(--lc-border)] py-3 font-semibold"
-          >
-            5m Timer
-          </button>
-          <button
-            type="button"
-            onClick={() => sendRemoteCmd({ countdownSec: 0, countdownRunning: false })}
-            className="rounded-xl border border-[var(--lc-border)] py-3 font-semibold inline-flex items-center justify-center gap-1"
-          >
-            <RotateCcw className="h-3.5 w-3.5" /> Clear
-          </button>
-        </div>
-
-        {deck ? (
-          <div className="space-y-1.5 pt-2 border-t border-[var(--lc-border)] max-h-64 overflow-y-auto">
-            <p className="text-xs font-semibold text-[var(--lc-text-muted)]">Jump to Slide</p>
-            {deck.slides.map((s, idx) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => sendRemoteCmd({ slideIdx: idx })}
-                className={`w-full text-left rounded-xl px-3 py-2 text-xs font-medium flex justify-between ${
-                  idx === slideIdx ? 'bg-[#7041A5] text-white' : 'bg-[var(--lc-bg)]'
-                }`}
+        {pairError ? (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 space-y-2">
+            <p>{pairError}</p>
+            {requiresAuth && activeCode ? (
+              <Link
+                to={`/auth?redirect=${encodeURIComponent(`/remote/${activeCode}`)}`}
+                className="inline-block rounded-lg bg-[#7041A5] text-white px-3 py-1.5 font-semibold"
               >
-                <span>
-                  {idx + 1}. {s.label}
-                </span>
-              </button>
-            ))}
+                Sign In to Connect Remote
+              </Link>
+            ) : null}
           </div>
         ) : null}
       </div>
+
+      {/* Active Remote Controls */}
+      {resolvedDeckId ? (
+        <div className="lc-card p-6 space-y-4">
+          <div className="text-center space-y-1">
+            <div className="flex items-center justify-center gap-2">
+              <span className="rounded-lg bg-[#7041A5]/25 text-[#C4A5FF] px-3 py-1 text-xs font-mono font-bold">
+                PAIRING CODE: {activeCode || 'DIRECT'}
+              </span>
+              {activeCode ? (
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  title="Copy pairing link"
+                  className="rounded-lg border border-[var(--lc-border)] p-1.5 hover:border-[#8B5CF6]"
+                >
+                  <Copy className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                </button>
+              ) : null}
+            </div>
+            <h2 className="text-lg font-bold pt-2">{deck?.title || 'Live Remote Controller'}</h2>
+            {deck ? (
+              <p className="text-xs text-[var(--lc-text-muted)]">
+                Slide {slideIdx + 1} of {deck.slides.length}
+              </p>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => sendRemoteCmd({ slideIdx: Math.max(0, slideIdx - 1) })}
+              className="rounded-2xl border border-[var(--lc-border)] bg-[var(--lc-bg)] py-6 text-sm font-bold flex flex-col items-center gap-1 active:scale-95 transition"
+            >
+              <ChevronLeft className="h-6 w-6" />
+              Previous
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                sendRemoteCmd({ slideIdx: Math.min((deck?.slides.length || 1) - 1, slideIdx + 1) })
+              }
+              className="rounded-2xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-6 text-sm font-bold flex flex-col items-center gap-1 shadow-lg active:scale-95 transition"
+            >
+              <ChevronRight className="h-6 w-6" />
+              Next Slide
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => sendRemoteCmd({ blackout: !blackout })}
+              className={`rounded-xl py-3 font-semibold border ${
+                blackout ? 'bg-red-500/25 border-red-500/50 text-red-300' : 'border-[var(--lc-border)]'
+              }`}
+            >
+              {blackout ? 'Resume' : 'Blackout'}
+            </button>
+            <button
+              type="button"
+              onClick={() => sendRemoteCmd({ countdownSec: 300, countdownRunning: true })}
+              className="rounded-xl border border-[var(--lc-border)] py-3 font-semibold"
+            >
+              5m Timer
+            </button>
+            <button
+              type="button"
+              onClick={() => sendRemoteCmd({ countdownSec: 0, countdownRunning: false })}
+              className="rounded-xl border border-[var(--lc-border)] py-3 font-semibold inline-flex items-center justify-center gap-1"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Clear
+            </button>
+          </div>
+
+          {deck ? (
+            <div className="space-y-1.5 pt-2 border-t border-[var(--lc-border)] max-h-64 overflow-y-auto">
+              <p className="text-xs font-semibold text-[var(--lc-text-muted)]">Jump to Slide</p>
+              {deck.slides.map((s, idx) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => sendRemoteCmd({ slideIdx: idx })}
+                  className={`w-full text-left rounded-xl px-3 py-2 text-xs font-medium flex justify-between ${
+                    idx === slideIdx ? 'bg-[#7041A5] text-white' : 'bg-[var(--lc-bg)]'
+                  }`}
+                >
+                  <span>
+                    {idx + 1}. {s.label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }

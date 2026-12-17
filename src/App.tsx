@@ -14,6 +14,7 @@ import { CreatorProfilePage } from './pages/CreatorProfilePage'
 import { JournalPage } from './pages/JournalPage'
 import { LandingHomePage } from './pages/LandingHomePage'
 import { LivePresenterPage, RemoteControlPage, StageDisplayPage } from './pages/LivePresentationPages'
+import { PresentationsLibraryPage } from './pages/PresentationsLibraryPage'
 import { PresentationStudioPage } from './pages/PresentationStudioPage'
 import { QuotesLibraryPage } from './pages/QuotesLibraryPage'
 import {
@@ -24,6 +25,7 @@ import {
   WorkspacesPage,
 } from './pages/SectionPages'
 import { ServicePlannerPage } from './pages/ServicePlannerPage'
+import { SettingsPage } from './pages/SettingsPage'
 import { SharedResourcePage } from './pages/SharedResourcePage'
 import { SongDetailPage } from './pages/SongDetailPage'
 import { SongsLibraryPage } from './pages/SongsLibraryPage'
@@ -52,6 +54,7 @@ export function App() {
                     <Route path="/auth/callback" element={<AuthCallbackPage />} />
                     <Route path="/share/:token" element={<SharedResourcePage />} />
                     <Route path="/creator/:username" element={<CreatorProfilePage />} />
+                    <Route path="/remote" element={<RemoteControlPage />} />
                     <Route path="/remote/:code" element={<RemoteControlPage />} />
 
                     {/* Super Admin & Moderation Console (DB role verified) */}
@@ -62,7 +65,9 @@ export function App() {
                     <Route path="/songs" element={<RequireAuth><SongsLibraryPage /></RequireAuth>} />
                     <Route path="/songs/:id" element={<RequireAuth><SongDetailPage /></RequireAuth>} />
                     <Route path="/bible" element={<RequireAuth><BiblePage /></RequireAuth>} />
+                    <Route path="/presentations" element={<RequireAuth><PresentationsLibraryPage /></RequireAuth>} />
                     <Route path="/studio" element={<RequireAuth><PresentationStudioPage /></RequireAuth>} />
+                    <Route path="/studio/:id" element={<RequireAuth><PresentationStudioPage /></RequireAuth>} />
                     <Route path="/service-planner" element={<RequireAuth><ServicePlannerPage /></RequireAuth>} />
                     <Route path="/workspaces" element={<RequireAuth><WorkspacesPage /></RequireAuth>} />
                     <Route path="/templates" element={<RequireAuth><TemplatesPage /></RequireAuth>} />
@@ -71,6 +76,7 @@ export function App() {
                     <Route path="/journal" element={<RequireAuth><JournalPage /></RequireAuth>} />
                     <Route path="/collaboration" element={<RequireAuth><CollaborationPage /></RequireAuth>} />
                     <Route path="/account" element={<RequireAuth><AccountPage /></RequireAuth>} />
+                    <Route path="/settings" element={<RequireAuth><SettingsPage /></RequireAuth>} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
                 </AppShell>

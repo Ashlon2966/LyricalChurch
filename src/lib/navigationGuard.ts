@@ -74,7 +74,7 @@ export function buildProfileMenuTargets(profile: { username?: string | null; is_
   return {
     viewProfileTo: hasPublicCreator ? `/creator/${cleanUsername}` : '/account?section=profile#profile',
     editProfileTo: '/account?section=profile#profile',
-    settingsTo: '/account?section=preferences#preferences',
+    settingsTo: '/settings',
     myAccountTo: '/account',
     hasPublicCreator,
   }

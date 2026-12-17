@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import {
+  AlertTriangle,
   Bell,
   BookHeart,
   BookOpen,
   CalendarClock,
-  Compass,
   Download,
   FolderKanban,
   Home,
@@ -17,44 +17,51 @@ import {
   Presentation,
   Quote,
   Search,
+  Settings,
   ShieldCheck,
   Sun,
   UserCircle2,
   Users,
   Sparkles,
   X,
-  Church,
 } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import { GuardedLink, GuardedNavLink, useNavigationGuard } from '../../contexts/NavigationGuardContext'
 import { useTheme } from '../../contexts/ThemeContext'
+import { useToast } from '../../contexts/ToastContext'
 import { usePwaInstall } from '../../hooks/usePwaInstall'
 import { supabase } from '../../lib/supabase'
 import { cn } from '../../lib/utils'
+import { loadStudioDraft, saveStudioDraft, type SyncOperationRecord } from '../../services/localCache'
+import { appSyncCoordinator, type SyncSnapshot } from '../../services/syncEngine'
 import type { NotificationItem } from '../../types/database'
 import { SupabaseSetupBanner } from '../ui/StateViews'
 import { SyncStatusIndicator } from '../ui/SyncStatusIndicator'
 import { ProfileDropdown } from './ProfileDropdown'
 
-const NAV_ITEMS = [
+const PRIMARY_NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, exact: true },
-  { to: '/discover', label: 'Discover', icon: Compass },
   { to: '/songs', label: 'Song Library', icon: Music2 },
   { to: '/bible', label: 'The Bible', icon: BookOpen },
+  { to: '/presentations', label: 'Presentations', icon: FolderKanban },
   { to: '/studio', label: 'Presentation Studio', icon: Presentation },
-  { to: '/service-planner', label: 'Service Planner', icon: CalendarClock },
-  { to: '/workspaces', label: 'Workspaces', icon: FolderKanban },
   { to: '/templates', label: 'Templates', icon: LayoutTemplate },
-  { to: '/ministries', label: 'Ministries', icon: Church },
-  { to: '/quotes', label: 'Christian Quotes', icon: Quote },
-  { to: '/journal', label: 'My Journal', icon: BookHeart },
+  { to: '/service-planner', label: 'Service Planner', icon: CalendarClock },
+]
+
+const SECONDARY_NAV_ITEMS = [
+  { to: '/workspaces', label: 'Workspaces', icon: FolderKanban },
   { to: '/collaboration', label: 'Collaboration', icon: Users },
+  { to: '/journal', label: 'My Journal', icon: BookHeart },
+  { to: '/quotes', label: 'Christian Quotes', icon: Quote },
   { to: '/account', label: 'My Account', icon: UserCircle2 },
+  { to: '/settings', label: 'Settings', icon: Settings },
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
   const { user, profile, isConfigured, isPlatformModerator, signOut } = useAuth()
   const { resolvedTheme, toggleTheme } = useTheme()
+  const { showToast } = useToast()
   const { canInstall, isInstalled, promptInstall } = usePwaInstall()
   const { requestNavigation } = useNavigationGuard()
   const location = useLocation()
@@ -64,7 +71,102 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false)
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
+  const [updateReady, setUpdateReady] = useState(false)
+  const [syncSnap, setSyncSnap] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null)
   const notifContainerRef = useRef<HTMLDivElement | null>(null)
+  const notifiedConflictIdsRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    return appSyncCoordinator.subscribe(setSyncSnap)
+  }, [])
+
+  const syncConflicts = user ? syncSnap.items.filter((op) => op.status === 'conflict') : []
+
+  useEffect(() => {
+    for (const conflict of syncConflicts) {
+      if (!notifiedConflictIdsRef.current.has(conflict.operationId)) {
+        notifiedConflictIdsRef.current.add(conflict.operationId)
+        showToast(
+          'A newer and older version need your decision. Open Notifications to choose which version to keep.',
+          'warning'
+        )
+      }
+    }
+  }, [syncConflicts, showToast])
+
+  const resolveConflictFromNotif = useCallback(
+    async (op: SyncOperationRecord, choice: 'keep_local' | 'use_remote') => {
+      if (!user) return
+      setResolvingConflictId(op.operationId)
+      try {
+        const res = await appSyncCoordinator.resolveConflict(op.operationId, user.id, choice)
+        if (choice === 'use_remote' && res.resolved && op.entityType === 'presentation' && res.remoteSnapshot) {
+          const cached = await loadStudioDraft<Record<string, unknown>>(op.recordId, user.id)
+          if (cached) {
+            const themeCfg = res.remoteSnapshot.theme_config as { slidesSnapshot?: unknown[] } | undefined
+            await saveStudioDraft(
+              op.recordId,
+              {
+                ...cached,
+                title: (res.remoteSnapshot.title as string) || cached.title,
+                slides: themeCfg?.slidesSnapshot ?? cached.slides,
+                updatedAt: (res.remoteSnapshot.updated_at as string) || cached.updatedAt,
+                remoteUpdatedAt: (res.remoteSnapshot.updated_at as string) || null,
+              },
+              user.id
+            )
+          }
+        }
+        showToast(
+          choice === 'keep_local'
+            ? 'Kept your local version and scheduled background upload.'
+            : 'Restored the cloud version on this device.',
+          'success'
+        )
+      } finally {
+        setResolvingConflictId(null)
+      }
+    },
+    [user, showToast]
+  )
+
+  useEffect(() => {
+    const onSwUpdate = () => setUpdateReady(true)
+    window.addEventListener('lc:sw-update-available', onSwUpdate)
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistration()
+        .then((reg) => {
+          if (reg?.waiting && navigator.serviceWorker.controller) {
+            setUpdateReady(true)
+          }
+        })
+        .catch(() => {})
+    }
+    return () => window.removeEventListener('lc:sw-update-available', onSwUpdate)
+  }, [])
+
+  const applyAppUpdate = async () => {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration()
+        if (reg?.waiting) {
+          let reloaded = false
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+            if (reloaded) return
+            reloaded = true
+            window.location.reload()
+          })
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' })
+          return
+        }
+      } catch {
+        // fallback reload
+      }
+    }
+    window.location.reload()
+  }
 
   useEffect(() => {
     setMobileMenuOpen(false)
@@ -105,12 +207,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       })
   }, [user])
 
-  const unreadCount = notifications.filter((n) => !n.is_read).length
+  const unreadCount = notifications.filter((n) => !n.is_read).length + syncConflicts.length
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault()
     const trimmed = searchQuery.trim()
-    requestNavigation(trimmed ? `/discover?q=${encodeURIComponent(trimmed)}` : '/discover')
+    requestNavigation(trimmed ? `/songs?q=${encodeURIComponent(trimmed)}` : '/songs')
   }
 
   const handleInstallClick = async () => {
@@ -139,7 +241,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary Navigation">
-          {NAV_ITEMS.map((item) => {
+          {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon
             return (
               <GuardedNavLink
@@ -148,7 +250,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 end={item.exact}
                 className={({ isActive }) =>
                   cn(
-                    'flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all',
+                    'flex items-center gap-3 rounded-xl px-3.5 py-2 text-sm font-medium transition-all',
                     isActive
                       ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white shadow-md shadow-[#7041A5]/25'
                       : 'text-[var(--lc-text-muted)] hover:bg-[#7041A5]/10 hover:text-[var(--lc-text)]'
@@ -160,6 +262,31 @@ export function AppShell({ children }: { children: ReactNode }) {
               </GuardedNavLink>
             )
           })}
+          <div className="pt-3 mt-2 border-t border-[var(--lc-border)] space-y-0.5">
+            <p className="px-3.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--lc-text-muted)]/70">
+              Team &amp; Account
+            </p>
+            {SECONDARY_NAV_ITEMS.map((item) => {
+              const Icon = item.icon
+              return (
+                <GuardedNavLink
+                  key={item.to}
+                  to={item.to}
+                  className={({ isActive }) =>
+                    cn(
+                      'flex items-center gap-3 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all',
+                      isActive
+                        ? 'bg-[#7041A5]/25 text-[#C4A5FF]'
+                        : 'text-[var(--lc-text-muted)] hover:bg-[#7041A5]/10 hover:text-[var(--lc-text)]'
+                    )
+                  }
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{item.label}</span>
+                </GuardedNavLink>
+              )
+            })}
+          </div>
           {isPlatformModerator ? (
             <GuardedNavLink
               to="/admin"
@@ -191,7 +318,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           ) : null}
 
           <GuardedLink
-            to={user ? '/studio' : '/auth'}
+            to={user ? '/studio?blank=1' : '/auth'}
             className="flex items-center justify-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-2.5 text-xs font-semibold transition shadow-sm"
           >
             <Sparkles className="h-4 w-4" />
@@ -284,8 +411,46 @@ export function AppShell({ children }: { children: ReactNode }) {
                       </button>
                     ) : null}
                   </div>
-                  <div className="max-h-64 overflow-y-auto divide-y divide-[var(--lc-border)]">
-                    {notifications.length === 0 ? (
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[var(--lc-border)]">
+                    {syncConflicts.map((conflict) => {
+                      const localMs = Date.parse(conflict.localUpdatedAt)
+                      const remoteMs = conflict.conflictInfo?.remoteUpdatedAt
+                        ? Date.parse(conflict.conflictInfo.remoteUpdatedAt)
+                        : 0
+                      const remoteNewer = !Number.isNaN(remoteMs) && !Number.isNaN(localMs) && remoteMs > localMs
+                      return (
+                        <div key={conflict.operationId} className="py-2.5 text-xs space-y-2 bg-amber-500/5 -mx-2 px-2 rounded-lg">
+                          <div className="flex items-start gap-1.5 font-semibold text-amber-300">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                            <span>Version Decision Needed ({conflict.entityType.replace('_', ' ')})</span>
+                          </div>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            Your device: {new Date(conflict.localUpdatedAt).toLocaleString()} {!remoteNewer ? '(Newer)' : '(Older)'}
+                            {' • '}
+                            Cloud: {conflict.conflictInfo?.remoteUpdatedAt ? `${new Date(conflict.conflictInfo.remoteUpdatedAt).toLocaleString()} ${remoteNewer ? '(Newer)' : '(Older)'}` : 'Deleted'}
+                          </p>
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              disabled={resolvingConflictId === conflict.operationId}
+                              onClick={() => void resolveConflictFromNotif(conflict, 'keep_local')}
+                              className="flex-1 rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-1 text-[11px] font-semibold"
+                            >
+                              Keep Local
+                            </button>
+                            <button
+                              type="button"
+                              disabled={resolvingConflictId === conflict.operationId}
+                              onClick={() => void resolveConflictFromNotif(conflict, 'use_remote')}
+                              className="flex-1 rounded-lg border border-[var(--lc-border)] hover:border-[#8B5CF6] py-1 text-[11px] font-semibold"
+                            >
+                              Use Cloud
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                    {notifications.length === 0 && syncConflicts.length === 0 ? (
                       <p className="py-6 text-center text-xs text-[var(--lc-text-muted)]">
                         {user ? 'No notifications yet.' : 'Sign in to receive collaboration and team notifications.'}
                       </p>
@@ -333,6 +498,32 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         ) : null}
 
+        {updateReady ? (
+          <div className="px-4 sm:px-6 pt-3">
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2.5 text-xs text-emerald-100 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">
+                A new version of LyricalChurch is ready to activate. Refresh now to apply the latest update.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void applyAppUpdate()}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1 font-semibold"
+                >
+                  Refresh &amp; Update
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateReady(false)}
+                  className="text-[11px] underline text-emerald-200/80"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {/* Page Body */}
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-[1440px] w-full mx-auto">{children}</main>
       </div>
@@ -346,8 +537,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           { to: '/', label: 'Home', icon: Home, exact: true },
           { to: '/songs', label: 'Songs', icon: Music2 },
           { to: '/bible', label: 'Bible', icon: BookOpen },
-          { to: '/studio', label: 'Studio', icon: Presentation },
-          { to: '/workspaces', label: 'Teams', icon: FolderKanban },
+          { to: '/presentations', label: 'Decks', icon: FolderKanban },
+          { to: '/studio', label: 'Editor', icon: Presentation },
         ].map((item) => {
           const Icon = item.icon
           return (
@@ -401,7 +592,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </form>
 
             <div className="mt-4 flex-1 overflow-y-auto space-y-1">
-              {NAV_ITEMS.map((item) => {
+              {PRIMARY_NAV_ITEMS.map((item) => {
                 const Icon = item.icon
                 return (
                   <GuardedNavLink
@@ -410,7 +601,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                     end={item.exact}
                     className={({ isActive }) =>
                       cn(
-                        'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium',
+                        'flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium',
                         isActive
                           ? 'bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white'
                           : 'text-[var(--lc-text-muted)]'
@@ -422,6 +613,29 @@ export function AppShell({ children }: { children: ReactNode }) {
                   </GuardedNavLink>
                 )
               })}
+              <div className="pt-2 mt-2 border-t border-[var(--lc-border)] space-y-0.5">
+                <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--lc-text-muted)]/70">
+                  Team &amp; Account
+                </p>
+                {SECONDARY_NAV_ITEMS.map((item) => {
+                  const Icon = item.icon
+                  return (
+                    <GuardedNavLink
+                      key={item.to}
+                      to={item.to}
+                      className={({ isActive }) =>
+                        cn(
+                          'flex items-center gap-3 rounded-xl px-3 py-1.5 text-xs font-medium',
+                          isActive ? 'bg-[#7041A5]/25 text-[#C4A5FF]' : 'text-[var(--lc-text-muted)]'
+                        )
+                      }
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{item.label}</span>
+                    </GuardedNavLink>
+                  )
+                })}
+              </div>
               {isPlatformModerator ? (
                 <GuardedNavLink
                   to="/admin"

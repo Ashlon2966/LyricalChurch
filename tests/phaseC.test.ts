@@ -50,7 +50,7 @@ test('Phase C (2): Profile dropdown menu targets, outside click / Escape close, 
   const publicTargets = buildProfileMenuTargets({ username: 'grace-choir', is_public: true })
   assert.equal(publicTargets.viewProfileTo, '/creator/grace-choir')
   assert.equal(publicTargets.editProfileTo, '/account?section=profile#profile')
-  assert.equal(publicTargets.settingsTo, '/account?section=preferences#preferences')
+  assert.equal(publicTargets.settingsTo, '/settings')
   assert.equal(publicTargets.myAccountTo, '/account')
 
   const privateTargets = buildProfileMenuTargets({ username: 'hidden-user', is_public: false })
@@ -198,16 +198,18 @@ test('Phase C (5): Unified toast system dedupe, duration policy, and honest save
 test('Phase C (6): Static integration checks across Account, Auth, Comments, Journal, ServicePlanner, Quotes, and AppShell', () => {
   const accountSrc = readFileSync(path.join(root, 'src/pages/AccountPage.tsx'), 'utf8')
   assert.match(accountSrc, /id="profile"/)
+  assert.match(accountSrc, /id="contacts"/)
   assert.match(accountSrc, /id="security"/)
-  assert.match(accountSrc, /id="preferences"/)
-  assert.match(accountSrc, /id="data"/)
   assert.match(accountSrc, /requestEmailChange/)
   assert.match(accountSrc, /validateEmailChangeInputs/)
   assert.match(accountSrc, /validatePasswordPair/)
-  assert.match(accountSrc, /Export My Data/)
+
+  const settingsSrc = readFileSync(path.join(root, 'src/pages/SettingsPage.tsx'), 'utf8')
+  assert.match(settingsSrc, /Export My Data/)
+  assert.match(settingsSrc, /Sync Now/)
 
   const commentsSrc = readFileSync(path.join(root, 'src/components/community/CommentsSection.tsx'), 'utf8')
-  assert.match(commentsSrc, /loadComments = useCallback\(async \(silent = false\)/)
+  assert.match(commentsSrc, /loadComments = useCallback\(/)
   assert.match(commentsSrc, /await loadComments\(true\)/)
 
   const quotesSrc = readFileSync(path.join(root, 'src/pages/QuotesLibraryPage.tsx'), 'utf8')

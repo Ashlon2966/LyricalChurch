@@ -1,4 +1,4 @@
-import type { AspectRatioPreset } from './database.ts'
+import type { AspectRatioPreset, PresentationPublicationStatus } from './database.ts'
 
 export type StudioLayerType = 'text' | 'image' | 'shape' | 'logo' | 'video' | 'decorative_graphic' | 'metadata_tag'
 
@@ -175,6 +175,11 @@ export interface PresentationDeck {
   workspaceId?: string | null
   songId?: string | null
   isPublic?: boolean
+  publicationStatus?: PresentationPublicationStatus
+  reviewNote?: string
+  submittedAt?: string | null
+  reviewedAt?: string | null
+  publishedAt?: string | null
   createdBy?: string | null
   headerFooter: {
     churchName?: string

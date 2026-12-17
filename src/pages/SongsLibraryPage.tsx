@@ -10,6 +10,7 @@ import { ALL_MUSICAL_KEYS, MAJOR_KEY_OPTIONS, MINOR_KEY_OPTIONS } from '../lib/c
 import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { buildSongFilterParams, parseSortParam } from '../lib/songFilters'
+import { collectYouTubeThumbnailCandidates, getYouTubeThumbnailUrl } from '../lib/youtube'
 import {
   createSongUnified,
   listSongsUnified,
@@ -53,6 +54,7 @@ export function SongsLibraryPage() {
   const [newCoverAttribution, setNewCoverAttribution] = useState('')
   const [newCoverFile, setNewCoverFile] = useState<File | null>(null)
   const [newCoverPreviewDataUrl, setNewCoverPreviewDataUrl] = useState('')
+  const [ytThumbPromptUrl, setYtThumbPromptUrl] = useState<string | null>(null)
   const [artworkModalOpen, setArtworkModalOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
@@ -171,6 +173,7 @@ export function SongsLibraryPage() {
       setNewCoverAttribution('')
       setNewCoverFile(null)
       setNewCoverPreviewDataUrl('')
+      setYtThumbPromptUrl(null)
       showToast(`Song "${finalCreated.title}" created.`, 'success')
       navigate(`/songs/${finalCreated.slug}`)
     } catch (err) {
@@ -445,21 +448,103 @@ export function SongsLibraryPage() {
                   <input
                     type="url"
                     value={newYoutubeUrl}
-                    onChange={(e) => setNewYoutubeUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value
+                      setNewYoutubeUrl(nextUrl)
+                      const thumb = getYouTubeThumbnailUrl(nextUrl)
+                      if (!thumb) {
+                        setYtThumbPromptUrl(null)
+                        return
+                      }
+                      const hasExistingCover = Boolean(
+                        newCoverPreviewDataUrl ||
+                          (newCoverUrl.trim() && newCoverAttribution !== 'YouTube Video Thumbnail')
+                      )
+                      if (!hasExistingCover) {
+                        setNewCoverUrl(thumb)
+                        setNewCoverAttribution('YouTube Video Thumbnail')
+                        setYtThumbPromptUrl(null)
+                      } else if (newCoverUrl.trim() !== thumb) {
+                        setYtThumbPromptUrl(thumb)
+                      }
+                    }}
                     placeholder="https://youtu.be/..."
                     className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
                   />
                 </div>
               </div>
 
+              {ytThumbPromptUrl ? (
+                <div className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 p-3 space-y-2 text-xs">
+                  <p className="font-semibold">
+                    You already have artwork selected. Keep existing image or use this YouTube thumbnail?
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={newCoverPreviewDataUrl || newCoverUrl}
+                        alt="Existing artwork"
+                        className="h-12 w-12 rounded-lg object-cover border border-white/15"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setYtThumbPromptUrl(null)}
+                        className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-3 py-1.5 font-semibold"
+                      >
+                        Keep Existing Image
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={ytThumbPromptUrl}
+                        alt="YouTube thumbnail"
+                        className="h-12 w-16 rounded-lg object-cover border border-white/15"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewCoverUrl(ytThumbPromptUrl)
+                          setNewCoverAttribution('YouTube Video Thumbnail')
+                          setNewCoverFile(null)
+                          setNewCoverPreviewDataUrl('')
+                          setYtThumbPromptUrl(null)
+                          showToast('Using YouTube video thumbnail as song cover.', 'success')
+                        }}
+                        className="rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-1.5 font-semibold"
+                      >
+                        Use YouTube Thumbnail
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="font-medium">Lyrics (use [Verse 1], [Chorus], [Bridge])</label>
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <label className="font-medium">Lyrics ([Intro], [Verse 1], [Chorus], [Instrumental], [Bridge])</label>
+                    <div className="flex flex-wrap gap-1">
+                      {['Intro', 'Verse 1', 'Chorus', 'Instrumental', 'Bridge', 'Outro'].map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() =>
+                            setNewLyricsText((prev) =>
+                              prev.trim() ? `${prev.trimEnd()}\n\n[${tag}]\n` : `[${tag}]\n`
+                            )
+                          }
+                          className="rounded border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] px-1.5 py-0.5 text-[10px] font-medium text-[#C4A5FF]"
+                        >
+                          +{tag}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <textarea
                     rows={5}
                     value={newLyricsText}
                     onChange={(e) => setNewLyricsText(e.target.value)}
-                    placeholder={`[Verse 1]\nEnter worship lyrics...\n\n[Chorus]\n...`}
+                    placeholder={`[Intro]\n(Instrumental cues)\n\n[Verse 1]\nEnter worship lyrics...\n\n[Chorus]\n...`}
                     className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
                   />
                 </div>
@@ -534,6 +619,9 @@ export function SongsLibraryPage() {
           artistName={newArtist}
           currentCoverUrl={newCoverPreviewDataUrl || newCoverUrl}
           currentAttribution={newCoverAttribution}
+          youtubeThumbnails={collectYouTubeThumbnailCandidates(
+            newYoutubeUrl ? [{ label: 'YouTube Video', url: newYoutubeUrl }] : []
+          )}
           onClose={() => setArtworkModalOpen(false)}
           onSelectUrl={(url, attribution) => {
             setNewCoverUrl(url)
