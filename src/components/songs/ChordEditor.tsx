@@ -1,7 +1,9 @@
 import { useMemo, useRef, useState } from 'react'
 import { Loader2, Save } from 'lucide-react'
 import {
-  ALL_MUSICAL_KEYS,
+  MAJOR_KEY_OPTIONS,
+  MINOR_KEY_OPTIONS,
+  WORSHIP_INSTRUMENTS,
   getDiatonicChordsForKey,
   getSemitoneDiff,
   parseChordProToAlignedLines,
@@ -27,13 +29,21 @@ export function ChordSheetDisplay({
   const lines = useMemo(() => parseChordProToAlignedLines(transposed), [transposed])
 
   return (
-    <div className="rounded-2xl bg-[var(--lc-bg)] border border-[var(--lc-border)] p-5 overflow-x-auto space-y-1.5 font-mono text-xs sm:text-sm">
+    <div className="rounded-2xl bg-[var(--lc-bg)] border border-[var(--lc-border)] p-4 sm:p-5 overflow-x-auto space-y-1.5 font-mono text-xs sm:text-sm">
       {lines.map((line, idx) => (
         <div key={idx} className="leading-snug min-h-[1.25rem]">
           {line.hasChords ? (
             <div className="text-[#C4A5FF] font-bold whitespace-pre">{line.chordsLine || ' '}</div>
           ) : null}
-          <div className="whitespace-pre text-[var(--lc-text)]">{line.lyricsLine || ' '}</div>
+          <div
+            className={`whitespace-pre ${
+              line.isSectionHeader
+                ? 'text-xs uppercase tracking-wider font-sans font-bold text-[#C4A5FF] pt-2'
+                : 'text-[var(--lc-text)]'
+            }`}
+          >
+            {line.lyricsLine || ' '}
+          </div>
         </div>
       ))}
     </div>
@@ -57,7 +67,7 @@ export function ChordEditor({
   const [chordProText, setChordProText] = useState(
     initialChordPro || '[C]Enter lyrics with [G]chords in [Am]square [F]brackets'
   )
-  const [instrument, setInstrument] = useState('Guitar / Piano')
+  const [instrument, setInstrument] = useState<string>('Guitar')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -153,20 +163,35 @@ export function ChordEditor({
             onChange={(e) => handleTransposeSource(e.target.value)}
             className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-xs font-semibold"
           >
-            {ALL_MUSICAL_KEYS.map((k) => (
-              <option key={k} value={k}>
-                {k}
+            <optgroup label="Major Keys">
+              {MAJOR_KEY_OPTIONS.map((k) => (
+                <option key={k.value} value={k.value}>
+                  {k.label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Minor Keys">
+              {MINOR_KEY_OPTIONS.map((k) => (
+                <option key={k.value} value={k.value}>
+                  {k.label}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+
+          <label className="text-xs font-medium ml-1">Instrument:</label>
+          <select
+            aria-label="Instrument reference"
+            value={WORSHIP_INSTRUMENTS.includes(instrument as (typeof WORSHIP_INSTRUMENTS)[number]) ? instrument : 'Guitar'}
+            onChange={(e) => setInstrument(e.target.value)}
+            className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-xs font-medium"
+          >
+            {WORSHIP_INSTRUMENTS.map((inst) => (
+              <option key={inst} value={inst}>
+                {inst}
               </option>
             ))}
           </select>
-
-          <input
-            type="text"
-            value={instrument}
-            onChange={(e) => setInstrument(e.target.value)}
-            aria-label="Instrument"
-            className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-xs w-36"
-          />
         </div>
 
         <button

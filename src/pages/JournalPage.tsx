@@ -3,7 +3,10 @@ import { Link } from 'react-router-dom'
 import { BookHeart, Lock, Plus, Search, Share2, Trash2 } from 'lucide-react'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { useToast } from '../contexts/ToastContext'
+import { validateRequiredText } from '../lib/formValidation'
 import { supabase } from '../lib/supabase'
+import { formatSaveOutcomeMessage, isQuotaExceededError } from '../lib/toastMessages'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
 import { appSyncCoordinator } from '../services/syncEngine'
 
@@ -21,8 +24,10 @@ interface JournalEntry {
 
 export function JournalPage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const [entries, setEntries] = useState<JournalEntry[]>([])
   const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
   const [search, setSearch] = useState('')
   const [filterType, setFilterType] = useState('All')
 
@@ -94,53 +99,85 @@ export function JournalPage() {
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault()
-    if (!user || !title.trim()) return
-    const item: JournalEntry = {
-      id: crypto.randomUUID(),
-      title: title.trim(),
-      body: body.trim(),
-      entryType,
-      scriptureRef: scriptureRef.trim(),
-      tags: tagsInput
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean),
-      isPrivate,
-      createdAt: new Date().toISOString(),
-      remoteUpdatedAt: null,
+    if (!user || saving) return
+    const titleCheck = validateRequiredText(title, 'Entry title', { minLength: 1, maxLength: 160 })
+    if (!titleCheck.ok) {
+      showToast(titleCheck.error || 'Please enter a journal title.', 'error')
+      return
     }
-    const next = [item, ...entries]
-    setEntries(next)
-    await setBibleLocalKV(`journal:${user.id}`, next)
+    setSaving(true)
+    try {
+      const item: JournalEntry = {
+        id: crypto.randomUUID(),
+        title: titleCheck.value,
+        body: body.trim(),
+        entryType,
+        scriptureRef: scriptureRef.trim(),
+        tags: tagsInput
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        isPrivate,
+        createdAt: new Date().toISOString(),
+        remoteUpdatedAt: null,
+      }
+      const next = [item, ...entries]
+      const cacheRes = await setBibleLocalKV(`journal:${user.id}`, next)
+      if (!cacheRes.ok) {
+        const outcome = formatSaveOutcomeMessage({
+          savedLocally: false,
+          localError: cacheRes.error || (isQuotaExceededError(cacheRes.error) ? 'QuotaExceededError' : null),
+          itemLabel: 'Journal entry',
+        })
+        showToast(outcome.text, 'error')
+        return
+      }
+      setEntries(next)
 
-    await appSyncCoordinator.enqueueOperation({
-      userId: user.id,
-      entityType: 'journal_entry',
-      recordId: item.id,
-      operationType: 'upsert',
-      baseUpdatedAt: null,
-      payload: {
-        title: item.title,
-        body: item.scriptureRef ? `[${item.scriptureRef}]\n\n${item.body}` : item.body,
-        entryType: item.entryType,
-        tags: item.tags,
-        isPrivate: item.isPrivate,
-      },
-    })
+      const syncRes = await appSyncCoordinator.enqueueOperation({
+        userId: user.id,
+        entityType: 'journal_entry',
+        recordId: item.id,
+        operationType: 'upsert',
+        baseUpdatedAt: null,
+        payload: {
+          title: item.title,
+          body: item.scriptureRef ? `[${item.scriptureRef}]\n\n${item.body}` : item.body,
+          entryType: item.entryType,
+          tags: item.tags,
+          isPrivate: item.isPrivate,
+        },
+      })
 
-    setTitle('')
-    setBody('')
-    setScriptureRef('')
-    setTagsInput('')
+      const outcome = formatSaveOutcomeMessage({
+        savedLocally: true,
+        syncedToCloud: syncRes.syncedImmediately,
+        queued: !syncRes.syncedImmediately && !syncRes.conflict,
+        conflict: syncRes.conflict,
+        itemLabel: 'Journal entry',
+      })
+      showToast(outcome.text, outcome.tone)
+
+      setTitle('')
+      setBody('')
+      setScriptureRef('')
+      setTagsInput('')
+    } finally {
+      setSaving(false)
+    }
   }
 
   const handleDelete = async (id: string) => {
     if (!user) return
     const existing = entries.find((e) => e.id === id)
     const next = entries.filter((e) => e.id !== id)
+    const cacheRes = await setBibleLocalKV(`journal:${user.id}`, next)
+    if (!cacheRes.ok) {
+      showToast(cacheRes.error || 'Could not update local journal storage.', 'error')
+      return
+    }
     setEntries(next)
-    await setBibleLocalKV(`journal:${user.id}`, next)
-    await appSyncCoordinator.enqueueOperation({
+    const syncRes = await appSyncCoordinator.enqueueOperation({
       userId: user.id,
       entityType: 'journal_entry',
       recordId: id,
@@ -148,6 +185,14 @@ export function JournalPage() {
       baseUpdatedAt: existing?.remoteUpdatedAt ?? null,
       payload: {},
     })
+    const outcome = formatSaveOutcomeMessage({
+      savedLocally: true,
+      syncedToCloud: syncRes.syncedImmediately,
+      queued: !syncRes.syncedImmediately && !syncRes.conflict,
+      conflict: syncRes.conflict,
+      itemLabel: 'Journal entry',
+    })
+    showToast(outcome.text, outcome.tone)
   }
 
   const filtered = useMemo(() => {
@@ -244,9 +289,10 @@ export function JournalPage() {
           </label>
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-2.5 font-semibold"
+            disabled={saving}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white py-2.5 font-semibold disabled:opacity-50"
           >
-            <Plus className="h-4 w-4" /> Save Journal Entry
+            <Plus className="h-4 w-4" /> {saving ? 'Saving...' : 'Save Journal Entry'}
           </button>
         </form>
 

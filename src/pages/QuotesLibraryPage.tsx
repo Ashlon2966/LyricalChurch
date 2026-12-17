@@ -4,7 +4,9 @@ import { MessageSquare, Plus, Presentation, Quote, Search } from 'lucide-react'
 import { CommentsSection } from '../components/community/CommentsSection'
 import { LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
-import { supabase } from '../lib/supabase'
+import { useToast } from '../contexts/ToastContext'
+import { validateRequiredText } from '../lib/formValidation'
+import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { persistDeck } from '../services/studioStore'
 import { createDefaultSlide, createDefaultTextStyle, type PresentationDeck } from '../types/studio'
 
@@ -59,9 +61,11 @@ const FALLBACK_PD_QUOTES: QuoteItem[] = [
 
 export function QuotesLibraryPage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const navigate = useNavigate()
   const [quotes, setQuotes] = useState<QuoteItem[]>(FALLBACK_PD_QUOTES)
   const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
   const [search, setSearch] = useState('')
   const [quoteText, setQuoteText] = useState('')
   const [author, setAuthor] = useState('')
@@ -90,31 +94,60 @@ export function QuotesLibraryPage() {
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault()
-    if (!quoteText.trim() || !author.trim()) return
-    const item: QuoteItem = {
+    if (submitting) return
+    const textCheck = validateRequiredText(quoteText, 'Quote text', { minLength: 3, maxLength: 1000 })
+    if (!textCheck.ok) {
+      showToast(textCheck.error || 'Please enter a valid quote.', 'error')
+      return
+    }
+    const authorCheck = validateRequiredText(author, 'Author', { minLength: 2, maxLength: 120 })
+    if (!authorCheck.ok) {
+      showToast(authorCheck.error || 'Please enter the quote author.', 'error')
+      return
+    }
+    const draftItem: QuoteItem = {
       id: crypto.randomUUID(),
-      quote_text: quoteText.trim(),
-      author: author.trim(),
+      quote_text: textCheck.value,
+      author: authorCheck.value,
       source: source.trim(),
       category,
       language: 'English',
       tags: [],
     }
-    setQuotes((prev) => [item, ...prev])
-    if (supabase && user) {
-      await supabase.from('christian_quotes').insert({
-        quote_text: item.quote_text,
-        author: item.author,
-        source: item.source,
-        category: item.category,
-        language: 'English',
-        is_public: true,
-        created_by: user.id,
-      })
+    setSubmitting(true)
+    try {
+      if (supabase && user) {
+        const { data, error: insErr } = await supabase
+          .from('christian_quotes')
+          .insert({
+            quote_text: draftItem.quote_text,
+            author: draftItem.author,
+            source: draftItem.source,
+            category: draftItem.category,
+            language: 'English',
+            is_public: true,
+            created_by: user.id,
+          })
+          .select('*')
+          .single()
+        if (insErr) throw insErr
+        setQuotes((prev) => [(data as QuoteItem) || draftItem, ...prev])
+        showToast('Christian quote published to library.', 'success')
+      } else {
+        setQuotes((prev) => [draftItem, ...prev])
+        showToast('Added to current quote list.', 'info')
+      }
+      setQuoteText('')
+      setAuthor('')
+      setSource('')
+    } catch (err) {
+      showToast(
+        getSupabaseErrorMessage(err, 'Could not save quote. Please check your connection or permissions.'),
+        'error'
+      )
+    } finally {
+      setSubmitting(false)
     }
-    setQuoteText('')
-    setAuthor('')
-    setSource('')
   }
 
   const turnIntoSlide = async (q: QuoteItem) => {
@@ -213,9 +246,10 @@ export function QuotesLibraryPage() {
           </select>
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold"
+            disabled={submitting}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold disabled:opacity-50"
           >
-            <Plus className="h-4 w-4" /> Add Quote
+            <Plus className="h-4 w-4" /> {submitting ? 'Adding...' : 'Add Quote'}
           </button>
         </form>
 

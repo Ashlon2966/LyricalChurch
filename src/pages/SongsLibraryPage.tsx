@@ -1,31 +1,40 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Loader2, Music2, Plus, Search, X } from 'lucide-react'
+import { ImagePlus, Loader2, Music2, Plus, Search, X } from 'lucide-react'
+import { SongArtworkModal } from '../components/songs/SongArtworkModal'
 import { SongCard } from '../components/songs/SongCard'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
-import { ALL_MUSICAL_KEYS } from '../lib/chords'
+import { useToast } from '../contexts/ToastContext'
+import { ALL_MUSICAL_KEYS, MAJOR_KEY_OPTIONS, MINOR_KEY_OPTIONS } from '../lib/chords'
+import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
-import { createSongUnified, listSongsUnified } from '../services/songStore'
+import { buildSongFilterParams, parseSortParam } from '../lib/songFilters'
+import {
+  createSongUnified,
+  listSongsUnified,
+  sortSongsList,
+  uploadSongCoverImage,
+  type SongSortMode,
+} from '../services/songStore'
 import type { PublicCreatorProfile, Song } from '../types/database'
 
 export function SongsLibraryPage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
+  const songUserId = user?.id
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const initialQuery = searchParams.get('q') || ''
 
   const [songs, setSongs] = useState<Song[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [query, setQuery] = useState(initialQuery)
-  const [language, setLanguage] = useState('All')
-  const [category, setCategory] = useState('All')
-  const [keyFilter, setKeyFilter] = useState('All')
-  const [sort, setSort] = useState<'popularity' | 'recent'>(
-    searchParams.get('sort') === 'recent' ? 'recent' : 'popularity'
-  )
+  const [query, setQuery] = useState(() => searchParams.get('q') || '')
+  const [language, setLanguage] = useState(() => searchParams.get('lang') || 'All')
+  const [category, setCategory] = useState(() => searchParams.get('cat') || 'All')
+  const [keyFilter, setKeyFilter] = useState(() => searchParams.get('key') || 'All')
+  const [sort, setSort] = useState<SongSortMode>(() => parseSortParam(searchParams.get('sort')))
 
   const [createOpen, setCreateOpen] = useState(false)
   const [newTitle, setNewTitle] = useState('')
@@ -40,6 +49,11 @@ export function SongsLibraryPage() {
   const [newYoutubeUrl, setNewYoutubeUrl] = useState('')
   const [newLyricsText, setNewLyricsText] = useState('')
   const [newChordProText, setNewChordProText] = useState('')
+  const [newCoverUrl, setNewCoverUrl] = useState('')
+  const [newCoverAttribution, setNewCoverAttribution] = useState('')
+  const [newCoverFile, setNewCoverFile] = useState<File | null>(null)
+  const [newCoverPreviewDataUrl, setNewCoverPreviewDataUrl] = useState('')
+  const [artworkModalOpen, setArtworkModalOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
 
@@ -47,10 +61,7 @@ export function SongsLibraryPage() {
     setLoading(true)
     setError(null)
     try {
-      const list = await listSongsUnified(user?.id)
-      if (sort === 'recent') {
-        list.sort((a, b) => b.created_at.localeCompare(a.created_at))
-      }
+      const list = await listSongsUnified(songUserId)
       setSongs(list)
       const creatorIds = list.map((s) => s.created_by).filter((id): id is string => Boolean(id))
       if (creatorIds.length > 0) {
@@ -61,7 +72,7 @@ export function SongsLibraryPage() {
     } finally {
       setLoading(false)
     }
-  }, [sort, user?.id])
+  }, [songUserId])
 
   useEffect(() => {
     void fetchSongs()
@@ -69,7 +80,7 @@ export function SongsLibraryPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return songs.filter((s) => {
+    const matches = songs.filter((s) => {
       if (language !== 'All' && s.language !== language) return false
       if (category !== 'All' && s.category_name !== category) return false
       if (keyFilter !== 'All' && s.original_key !== keyFilter) return false
@@ -82,7 +93,8 @@ export function SongsLibraryPage() {
         s.category_name.toLowerCase().includes(q)
       )
     })
-  }, [songs, query, language, category, keyFilter])
+    return sortSongsList(matches, sort)
+  }, [songs, query, language, category, keyFilter, sort])
 
   const categories = useMemo(
     () => ['All', ...Array.from(new Set(songs.map((s) => s.category_name).filter(Boolean)))],
@@ -95,28 +107,58 @@ export function SongsLibraryPage() {
 
   const handleCreateSong = async (e: FormEvent) => {
     e.preventDefault()
-    if (!newTitle.trim()) return
+    if (creating) return
+    const titleCheck = validateRequiredText(newTitle, 'Song title', { minLength: 1, maxLength: 160 })
+    if (!titleCheck.ok) {
+      const msg = titleCheck.error || 'Song title is required.'
+      setCreateError(msg)
+      showToast(msg, 'error')
+      return
+    }
+    const bpmCheck = validateNumericRange(newBpm, 'Tempo (BPM)', 20, 300, { optional: true })
+    if (!bpmCheck.ok) {
+      const msg = bpmCheck.error || 'Tempo (BPM) must be between 20 and 300.'
+      setCreateError(msg)
+      showToast(msg, 'error')
+      return
+    }
+
     setCreating(true)
     setCreateError(null)
     try {
       const created = await createSongUnified(
         {
-          title: newTitle,
-          artist_name: newArtist,
-          worship_band: newBand,
+          title: titleCheck.value,
+          artist_name: newArtist.trim(),
+          worship_band: newBand.trim(),
           original_key: newKey,
-          tempo_bpm: newBpm ? Number(newBpm) : null,
+          tempo_bpm: bpmCheck.value,
           time_signature: newTimeSig,
           language: newLanguage,
           category_name: newCategory,
-          bible_references: newBibleRef,
-          youtube_url: newYoutubeUrl,
+          bible_references: newBibleRef.trim(),
+          youtube_url: newYoutubeUrl.trim(),
+          cover_url: newCoverUrl.trim(),
+          cover_attribution: newCoverAttribution.trim(),
           lyricsText: newLyricsText,
           chordProText: newChordProText,
         },
         user?.id
       )
-      setSongs((prev) => [created, ...prev])
+      let finalCreated = created
+      if (newCoverFile && user?.id) {
+        try {
+          finalCreated = await uploadSongCoverImage(created, newCoverFile, user.id, newCoverAttribution)
+        } catch (coverErr) {
+          showToast(
+            coverErr instanceof Error
+              ? `Song saved, but artwork upload failed: ${coverErr.message}`
+              : 'Song saved, but artwork upload failed.',
+            'warning'
+          )
+        }
+      }
+      setSongs((prev) => [finalCreated, ...prev])
       setCreateOpen(false)
       setNewTitle('')
       setNewArtist('')
@@ -125,9 +167,16 @@ export function SongsLibraryPage() {
       setNewYoutubeUrl('')
       setNewLyricsText('')
       setNewChordProText('')
-      navigate(`/songs/${created.slug}`)
+      setNewCoverUrl('')
+      setNewCoverAttribution('')
+      setNewCoverFile(null)
+      setNewCoverPreviewDataUrl('')
+      showToast(`Song "${finalCreated.title}" created.`, 'success')
+      navigate(`/songs/${finalCreated.slug}`)
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Could not create song.')
+      const msg = err instanceof Error ? err.message : 'Could not create song.'
+      setCreateError(msg)
+      showToast(msg, 'error')
     } finally {
       setCreating(false)
     }
@@ -161,8 +210,9 @@ export function SongsLibraryPage() {
             type="search"
             value={query}
             onChange={(e) => {
-              setQuery(e.target.value)
-              setSearchParams(e.target.value ? { q: e.target.value } : {})
+              const nextQ = e.target.value
+              setQuery(nextQ)
+              setSearchParams(buildSongFilterParams(searchParams, { q: nextQ }), { replace: true })
             }}
             placeholder="Filter by title, artist, Bible ref..."
             className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
@@ -171,7 +221,10 @@ export function SongsLibraryPage() {
         <select
           aria-label="Filter language"
           value={language}
-          onChange={(e) => setLanguage(e.target.value)}
+          onChange={(e) => {
+            setLanguage(e.target.value)
+            setSearchParams(buildSongFilterParams(searchParams, { lang: e.target.value }), { replace: true })
+          }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
         >
           {languages.map((l) => (
@@ -183,7 +236,10 @@ export function SongsLibraryPage() {
         <select
           aria-label="Filter category"
           value={category}
-          onChange={(e) => setCategory(e.target.value)}
+          onChange={(e) => {
+            setCategory(e.target.value)
+            setSearchParams(buildSongFilterParams(searchParams, { cat: e.target.value }), { replace: true })
+          }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
         >
           {categories.map((c) => (
@@ -195,7 +251,10 @@ export function SongsLibraryPage() {
         <select
           aria-label="Filter key"
           value={keyFilter}
-          onChange={(e) => setKeyFilter(e.target.value)}
+          onChange={(e) => {
+            setKeyFilter(e.target.value)
+            setSearchParams(buildSongFilterParams(searchParams, { key: e.target.value }), { replace: true })
+          }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
         >
           {['All', ...ALL_MUSICAL_KEYS].map((k) => (
@@ -207,11 +266,18 @@ export function SongsLibraryPage() {
         <select
           aria-label="Sort songs"
           value={sort}
-          onChange={(e) => setSort(e.target.value as 'popularity' | 'recent')}
+          onChange={(e) => {
+            const nextSort = e.target.value as SongSortMode
+            setSort(nextSort)
+            setSearchParams(buildSongFilterParams(searchParams, { sort: nextSort }), { replace: true })
+          }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
         >
           <option value="popularity">Popularity</option>
           <option value="recent">Recently Added</option>
+          <option value="updated">Recently Updated</option>
+          <option value="title_asc">Alphabetical (A–Z)</option>
+          <option value="title_desc">Alphabetical (Z–A)</option>
         </select>
       </div>
 
@@ -289,11 +355,20 @@ export function SongsLibraryPage() {
                     onChange={(e) => setNewKey(e.target.value)}
                     className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
                   >
-                    {[...ALL_MUSICAL_KEYS, 'Am', 'Bm', 'Cm', 'Dm', 'Em', 'Fm', 'Gm'].map((k) => (
-                      <option key={k} value={k}>
-                        {k}
-                      </option>
-                    ))}
+                    <optgroup label="Major Keys">
+                      {MAJOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Minor Keys">
+                      {MINOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                 </div>
                 <div className="space-y-1">
@@ -400,6 +475,37 @@ export function SongsLibraryPage() {
                 </div>
               </div>
 
+              {/* Optional Song Cover Artwork */}
+              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  {newCoverPreviewDataUrl || newCoverUrl ? (
+                    <img
+                      src={newCoverPreviewDataUrl || newCoverUrl}
+                      alt="Selected cover preview"
+                      className="h-12 w-12 rounded-lg object-cover border border-[var(--lc-border)]"
+                    />
+                  ) : (
+                    <div className="h-12 w-12 rounded-lg bg-[#7041A5]/20 flex items-center justify-center text-[#C4A5FF]">
+                      <Music2 className="h-5 w-5" />
+                    </div>
+                  )}
+                  <div>
+                    <p className="font-semibold">Cover Artwork (Optional)</p>
+                    <p className="text-[11px] text-[var(--lc-text-muted)] truncate max-w-[260px]">
+                      {newCoverAttribution || newCoverUrl || (newCoverFile ? newCoverFile.name : 'Search open-licensed art, paste URL, or upload & crop')}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setArtworkModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-3 py-1.5 font-semibold text-[#C4A5FF]"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  {newCoverPreviewDataUrl || newCoverUrl ? 'Change Artwork' : 'Choose Artwork'}
+                </button>
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -420,6 +526,43 @@ export function SongsLibraryPage() {
             </form>
           </div>
         </div>
+      ) : null}
+
+      {artworkModalOpen ? (
+        <SongArtworkModal
+          songTitle={newTitle || 'Christian worship light'}
+          artistName={newArtist}
+          currentCoverUrl={newCoverPreviewDataUrl || newCoverUrl}
+          currentAttribution={newCoverAttribution}
+          onClose={() => setArtworkModalOpen(false)}
+          onSelectUrl={(url, attribution) => {
+            setNewCoverUrl(url)
+            setNewCoverAttribution(attribution)
+            setNewCoverFile(null)
+            setNewCoverPreviewDataUrl('')
+            setArtworkModalOpen(false)
+            showToast('Artwork selected for new song.', 'success')
+          }}
+          onUploadCroppedFile={(file, attribution) => {
+            setNewCoverFile(file)
+            setNewCoverAttribution(attribution)
+            setNewCoverUrl('')
+            const reader = new FileReader()
+            reader.onload = () => {
+              if (typeof reader.result === 'string') setNewCoverPreviewDataUrl(reader.result)
+            }
+            reader.readAsDataURL(file)
+            setArtworkModalOpen(false)
+            showToast('Cropped artwork ready — will upload when song is created.', 'success')
+          }}
+          onRemoveArtwork={() => {
+            setNewCoverUrl('')
+            setNewCoverAttribution('')
+            setNewCoverFile(null)
+            setNewCoverPreviewDataUrl('')
+            setArtworkModalOpen(false)
+          }}
+        />
       ) : null}
     </div>
   )

@@ -1,34 +1,42 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  AlertCircle,
   AlignCenter,
   AlignLeft,
   AlignRight,
   ArrowDown,
   ArrowUp,
   Bold,
+  CheckCircle2,
+  Cloud,
   Copy,
   Download,
   Eye,
   EyeOff,
   FolderOpen,
+  Globe,
   GripVertical,
   History,
   ImagePlus,
   Italic,
   Layers,
   LayoutGrid,
+  LayoutTemplate,
+  Loader2,
   Lock,
   Maximize2,
   Monitor,
   Music2,
   Palette,
   Pause,
+  Pencil,
   Play,
   Plus,
   Redo2,
   RotateCcw,
   Save,
+  Search,
   Share2,
   Smartphone,
   Sparkles,
@@ -43,6 +51,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { SlideStageCanvas, type RemoteCursor } from '../components/studio/SlideStageCanvas'
+import { ImageCropperModal } from '../components/media/ImageCropperModal'
 import {
   BackgroundGeneratorModal,
   DimensionsModal,
@@ -51,14 +60,55 @@ import {
   NewPresentationWizardModal,
   WorldFontsModal,
 } from '../components/studio/StudioModals'
+import { StudioTemplateGalleryModal } from '../components/studio/TemplatePreviewModal'
 import { useAuth } from '../contexts/AuthContext'
-import { getAppOrigin } from '../lib/appOrigin'
+import { useRegisterNavigationGuard } from '../contexts/NavigationGuardContext'
+import { getShareOrigin } from '../lib/appOrigin'
+import {
+  canToggleGlobalVisibility,
+  filterAndSortDeckSummaries,
+  validateDeckRename,
+  type DeckSortMode,
+  type PresentationProjectSummary,
+} from '../lib/deckManager'
 import { optimizeImageForUpload } from '../lib/imageOptimizer'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../lib/lyricSplitter'
+import { applyTemplateToDeck, deckHasMeaningfulContent } from '../lib/templateLibrary'
+import {
+  applyStudioEdit,
+  beginStudioHydration,
+  clampSlideAndSelection,
+  createBlankDeck,
+  createBlankSlide,
+  createInitialStudioSession,
+  discardStudioChanges,
+  finishStudioHydration,
+  markStudioSaved,
+  pushStudioUndoCheckpoint,
+  redoStudioEdit,
+  removeLayerFromSlide,
+  resolveStudioKeyAction,
+  serializeDeckForDirtyCheck,
+  undoStudioEdit,
+  type StudioSessionState,
+} from '../lib/studioLifecycle'
 import { clampZoomPct, computeFitScale, MAX_ZOOM_PCT, MIN_ZOOM_PCT, stepZoomPct } from '../lib/studioZoom'
 import { supabase } from '../lib/supabase'
 import { getSongDetailUnified, listTemplatesUnified } from '../services/songStore'
-import { fetchDeckById, getActiveDeckId, listAllDecks, persistDeck } from '../services/studioStore'
+import {
+  deleteDeckExplicit,
+  duplicateDeckExplicit,
+  fetchDeckById,
+  getActiveDeckId,
+  listDeckProjectsUnified,
+  loadLocalDeckSnapshotsResult,
+  renameDeckExplicit,
+  saveDeckExplicit,
+  saveLocalDeckSnapshotResult,
+  setActiveDeckId,
+  type LocalStudioVersionSnapshot,
+} from '../services/studioStore'
+import type { Template } from '../types/database'
 import { appSyncCoordinator } from '../services/syncEngine'
 import {
   createDefaultBackground,
@@ -212,27 +262,46 @@ const MASTER_LAYOUTS: Array<{ name: string; category: ContentCategory; build: ()
 const COLLAB_COLORS = ['#8B5CF6', '#EC4899', '#10B981', '#F59E0B', '#38BDF8']
 
 export function PresentationStudioPage() {
-  const { user, profile } = useAuth()
+  const { user, profile, isSuspended } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const userId = user?.id ?? null
 
-  const [deck, setDeck] = useState<PresentationDeck>(() => ({
-    id: crypto.randomUUID(),
-    title: 'Sunday Worship Slides',
-    contentCategory: 'worship_lyrics',
-    aspectRatio: '16:9',
-    width: 1920,
-    height: 1080,
-    unit: 'px',
-    headerFooter: { churchName: '', eventName: '', locationText: '', dateText: '', showHeader: false, showFooter: false },
-    slides: [createDefaultSlide('Slide 1', 'Holy, Holy, Holy!\nLord God Almighty!', 'Revelation 4:8')],
-    updatedAt: new Date().toISOString(),
-  }))
+  const [session, setSession] = useState<StudioSessionState>(() =>
+    createInitialStudioSession(createBlankDeck(), true)
+  )
+  const {
+    deck,
+    hydrating,
+    isDirty,
+    activeSlideIdx,
+    selectedLayerId,
+    undoStack,
+    redoStack,
+  } = session
 
-  const [activeSlideIdx, setActiveSlideIdx] = useState(0)
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null)
-  const [undoStack, setUndoStack] = useState<PresentationDeck[]>([])
-  const [redoStack, setRedoStack] = useState<PresentationDeck[]>([])
+  const hydrationEpochRef = useRef(0)
+  const skipUrlHydrateDeckIdRef = useRef<string | null>(null)
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+
+  const setActiveSlideIdx = useCallback((nextIdxOrUpdater: number | ((cur: number) => number)) => {
+    setSession((prev) => {
+      const nextIdx =
+        typeof nextIdxOrUpdater === 'function' ? nextIdxOrUpdater(prev.activeSlideIdx) : nextIdxOrUpdater
+      const clamped = clampSlideAndSelection(prev.deck, nextIdx, null)
+      return {
+        ...prev,
+        activeSlideIdx: clamped.activeSlideIdx,
+        selectedLayerId: clamped.selectedLayerId,
+      }
+    })
+  }, [])
+
+  const setSelectedLayerId = useCallback((id: string | null) => {
+    setSession((prev) => ({ ...prev, selectedLayerId: id }))
+  }, [])
 
   const [rightTab, setRightTab] = useState<'layers' | 'style' | 'background' | 'timeline'>('style')
   const [mobilePanel, setMobilePanel] = useState<'canvas' | 'slides' | 'inspector'>('canvas')
@@ -244,7 +313,7 @@ export function PresentationStudioPage() {
   }))
   const canvasViewportRef = useRef<HTMLDivElement | null>(null)
   const pinchDistRef = useRef<number | null>(null)
-  const [saveStatus, setSaveStatus] = useState<'Saved Locally' | 'Saving...' | 'Synced to Cloud' | 'Sync Conflict'>('Saved Locally')
+  const [saveStatus, setSaveStatus] = useState<'Ready (Unsaved Blank)' | 'Saved Locally' | 'Saving...' | 'Synced to Cloud' | 'Sync Conflict' | 'Save Failed'>('Ready (Unsaved Blank)')
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null)
 
   useEffect(() => {
@@ -275,8 +344,26 @@ export function PresentationStudioPage() {
   const [dimsOpen, setDimsOpen] = useState(false)
   const [decksDrawerOpen, setDecksDrawerOpen] = useState(false)
   const [versionsOpen, setVersionsOpen] = useState(false)
-  const [recentDecks, setRecentDecks] = useState<PresentationDeck[]>([])
-  const [versions, setVersions] = useState<Array<{ id: string; label: string; createdAt: string; deck: PresentationDeck }>>([])
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false)
+  const [studioTemplates, setStudioTemplates] = useState<Template[]>([])
+  const [visibilityModalOpen, setVisibilityModalOpen] = useState(false)
+  const [projects, setProjects] = useState<PresentationProjectSummary[]>([])
+  const [projectsLoading, setProjectsLoading] = useState(false)
+  const [projectError, setProjectError] = useState<string | null>(null)
+  const [deckSearch, setDeckSearch] = useState('')
+  const [deckSort, setDeckSort] = useState<DeckSortMode>('updated_desc')
+  const [renameTarget, setRenameTarget] = useState<PresentationDeck | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [deleteDeckTarget, setDeleteDeckTarget] = useState<PresentationDeck | null>(null)
+  const [projectBusy, setProjectBusy] = useState(false)
+  const [versions, setVersions] = useState<LocalStudioVersionSnapshot[]>([])
+  const [snapshotError, setSnapshotError] = useState<string | null>(null)
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
+  const [pendingSwitchConfirm, setPendingSwitchConfirm] = useState<{
+    title: string
+    description: string
+    onProceed: () => Promise<void> | void
+  } | null>(null)
 
   // Timeline Preview State
   const [timelinePlayTick, setTimelinePlayTick] = useState(0)
@@ -287,29 +374,65 @@ export function PresentationStudioPage() {
   const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
   const [remoteCode, setRemoteCode] = useState<string | null>(null)
   const [shareToast, setShareToast] = useState<string | null>(null)
+  const [cropPendingImage, setCropPendingImage] = useState<{ file: File; asLogo: boolean } | null>(null)
   const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
 
   const currentSlide = deck.slides[activeSlideIdx] ?? deck.slides[0]
   const selectedLayer = currentSlide?.layers.find((l) => l.id === selectedLayerId) ?? null
 
-  // Load deck from URL (?deck=..., ?song=..., ?template=...) or last active draft
+  // Hydrate deck from URL (?deck=..., ?song=..., ?template=..., ?blank=1) or last active saved draft without writing on mount
   useEffect(() => {
     const deckIdParam = searchParams.get('deck')
     const songIdParam = searchParams.get('song')
     const templateIdParam = searchParams.get('template')
+    const blankParam = searchParams.get('blank')
+
+    if (deckIdParam && skipUrlHydrateDeckIdRef.current === deckIdParam) {
+      skipUrlHydrateDeckIdRef.current = null
+      return
+    }
+
+    hydrationEpochRef.current += 1
+    const targetEpoch = hydrationEpochRef.current
+    setSaveError(null)
+    setSession((prev) => beginStudioHydration(prev, userId))
+    setVersions([])
+
+    const completeWithDeck = async (loaded: PresentationDeck, status: typeof saveStatus) => {
+      if (hydrationEpochRef.current !== targetEpoch) return
+      const normalized =
+        loaded.slides.length > 0
+          ? loaded
+          : { ...loaded, slides: [createBlankSlide('Slide 1')] }
+      setSession((prev) => finishStudioHydration(prev, prev.hydrationEpoch, normalized))
+      setSaveStatus(status)
+      const localSnaps = userId
+        ? await loadLocalDeckSnapshotsResult(normalized.id, userId)
+        : { ok: true, snapshots: [], error: undefined }
+      if (hydrationEpochRef.current === targetEpoch) {
+        setVersions(localSnaps.snapshots)
+        setSnapshotError(localSnaps.ok ? null : localSnaps.error || 'Could not load local snapshots.')
+      }
+    }
 
     const init = async () => {
+      if (blankParam === '1') {
+        await completeWithDeck(createBlankDeck(), 'Ready (Unsaved Blank)')
+        return
+      }
+
       if (deckIdParam) {
-        const found = await fetchDeckById(deckIdParam, user?.id)
-        if (found && found.slides.length > 0) {
-          setDeck(found)
-          setActiveSlideIdx(0)
+        const found = await fetchDeckById(deckIdParam, userId)
+        if (hydrationEpochRef.current !== targetEpoch) return
+        if (found) {
+          await completeWithDeck(found, found.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
           return
         }
       }
 
       if (songIdParam) {
-        const detail = await getSongDetailUnified(songIdParam, user?.id)
+        const detail = await getSongDetailUnified(songIdParam, userId)
+        if (hydrationEpochRef.current !== targetEpoch) return
         if (detail.song) {
           const song = detail.song
           const titleSlide = createDefaultSlide(
@@ -335,15 +458,22 @@ export function PresentationStudioPage() {
             slides: [titleSlide, ...lyricSlides],
             updatedAt: new Date().toISOString(),
           }
-          setDeck(created)
-          await persistDeck(created, user?.id)
-          setSearchParams({ deck: created.id }, { replace: true })
+          const saveRes = userId ? await saveDeckExplicit(created, userId) : null
+          if (hydrationEpochRef.current !== targetEpoch) return
+          const savedDeck = saveRes?.savedDeck ?? created
+          skipUrlHydrateDeckIdRef.current = savedDeck.id
+          setSearchParams({ deck: savedDeck.id }, { replace: true })
+          await completeWithDeck(
+            savedDeck,
+            saveRes?.syncedToCloud ? 'Synced to Cloud' : saveRes?.savedLocally ? 'Saved Locally' : 'Ready (Unsaved Blank)'
+          )
           return
         }
       }
 
       if (templateIdParam) {
         const allTemplates = await listTemplatesUnified()
+        if (hydrationEpochRef.current !== targetEpoch) return
         const tpl = allTemplates.find((t) => t.id === templateIdParam)
         if (tpl) {
           const payload = (tpl.payload || {}) as {
@@ -385,36 +515,37 @@ export function PresentationStudioPage() {
             height: payload.height || 1080,
             unit: 'px',
             headerFooter: {},
-            slides: builtSlides.length > 0 ? builtSlides : [createDefaultSlide('Slide 1', tpl.title as string)],
+            slides: builtSlides.length > 0 ? builtSlides : [createBlankSlide('Slide 1')],
             updatedAt: new Date().toISOString(),
           }
-          setDeck(copyDeck)
-          await persistDeck(copyDeck, user?.id)
-          setSearchParams({ deck: copyDeck.id }, { replace: true })
+          const saveRes = userId ? await saveDeckExplicit(copyDeck, userId) : null
+          if (hydrationEpochRef.current !== targetEpoch) return
+          const savedDeck = saveRes?.savedDeck ?? copyDeck
+          skipUrlHydrateDeckIdRef.current = savedDeck.id
+          setSearchParams({ deck: savedDeck.id }, { replace: true })
+          await completeWithDeck(
+            savedDeck,
+            saveRes?.syncedToCloud ? 'Synced to Cloud' : saveRes?.savedLocally ? 'Saved Locally' : 'Ready (Unsaved Blank)'
+          )
           return
         }
       }
 
-      const lastId = getActiveDeckId(user?.id)
+      const lastId = getActiveDeckId(userId)
       if (lastId) {
-        const prev = await fetchDeckById(lastId, user?.id)
-        if (prev && prev.slides.length > 0) setDeck(prev)
+        const prev = await fetchDeckById(lastId, userId)
+        if (hydrationEpochRef.current !== targetEpoch) return
+        if (prev && prev.slides.length > 0) {
+          await completeWithDeck(prev, prev.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
+          return
+        }
       }
+
+      await completeWithDeck(createBlankDeck(), 'Ready (Unsaved Blank)')
     }
 
     void init()
-  }, [searchParams, setSearchParams, user?.id])
-
-  // Auto-save with debounce (persists locally in IndexedDB and queues/syncs with Cloud)
-  useEffect(() => {
-    setSaveStatus('Saving...')
-    const timer = setTimeout(async () => {
-      const res = await persistDeck(deck, user?.id)
-      if (res.conflict) setSaveStatus('Sync Conflict')
-      else setSaveStatus(res.syncedToCloud ? 'Synced to Cloud' : 'Saved Locally')
-    }, 650)
-    return () => clearTimeout(timer)
-  }, [deck, user?.id])
+  }, [searchParams, setSearchParams, userId])
 
   // Update Studio save indicator when background reconnect sync completes or detects conflict for this deck
   useEffect(() => {
@@ -457,7 +588,9 @@ export function PresentationStudioPage() {
       })
       .on('broadcast', { event: 'deck_update' }, ({ payload }) => {
         if (!payload || payload.senderId === user.id) return
-        if (payload.deck) setDeck(payload.deck as PresentationDeck)
+        if (payload.deck) {
+          setSession((prev) => applyStudioEdit(prev, () => payload.deck as PresentationDeck, { pushUndo: false }))
+        }
       })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
@@ -473,67 +606,329 @@ export function PresentationStudioPage() {
   }, [deck.id, user, profile?.display_name])
 
   const commitDeck = useCallback(
-    (updater: (prev: PresentationDeck) => PresentationDeck, pushUndo = true) => {
-      setDeck((prev) => {
-        const next = updater(prev)
-        if (pushUndo) {
-          setUndoStack((u) => [...u.slice(-24), prev])
-          setRedoStack([])
-        }
-        if (realtimeChannelRef.current && user) {
-          void realtimeChannelRef.current.send({
-            type: 'broadcast',
-            event: 'deck_update',
-            payload: { senderId: user.id, deck: next },
-          })
-        }
-        return next
-      })
+    (
+      updater: (prev: PresentationDeck) => PresentationDeck,
+      pushUndo = true,
+      navOpts: { nextSlideIdx?: number; nextSelectedLayerId?: string | null } = {}
+    ) => {
+      setSession((prev) =>
+        applyStudioEdit(prev, updater, {
+          pushUndo,
+          nextSlideIdx: navOpts.nextSlideIdx,
+          nextSelectedLayerId: navOpts.nextSelectedLayerId,
+        })
+      )
     },
-    [user]
+    []
   )
 
-  const handleUndo = () => {
-    const last = undoStack[undoStack.length - 1]
-    if (!last) return
-    setRedoStack((r) => [...r, deck])
-    setUndoStack((u) => u.slice(0, -1))
-    setDeck(last)
-  }
+  const handleSaveChanges = useCallback(
+    async (explicitDeck?: PresentationDeck): Promise<boolean> => {
+      if (savingRef.current) return false
+      if (!userId) {
+        const msg = 'Sign in required to save presentations.'
+        setSaveError(msg)
+        setSaveStatus('Save Failed')
+        setShareToast(msg)
+        return false
+      }
+      const targetDeck = structuredClone(explicitDeck ?? session.deck)
+      const saveDigest = serializeDeckForDirtyCheck(targetDeck)
+      savingRef.current = true
+      setSaving(true)
+      setSaveError(null)
+      setSaveStatus('Saving...')
+      try {
+        const res = await saveDeckExplicit(targetDeck, userId)
+        if (!res.ok || !res.savedLocally || !res.savedDeck) {
+          const msg = res.error || 'Failed to save presentation.'
+          setSaveError(msg)
+          setSaveStatus('Save Failed')
+          setShareToast(msg)
+          return false
+        }
 
-  const handleRedo = () => {
-    const next = redoStack[redoStack.length - 1]
-    if (!next) return
-    setUndoStack((u) => [...u, deck])
-    setRedoStack((r) => r.slice(0, -1))
-    setDeck(next)
-  }
+        const savedDeck = res.savedDeck
+        setSession((prev) => markStudioSaved(prev, savedDeck, saveDigest))
+        skipUrlHydrateDeckIdRef.current = savedDeck.id
+        setSearchParams({ deck: savedDeck.id }, { replace: true })
+
+        if (res.conflict) {
+          setSaveStatus('Sync Conflict')
+          setShareToast('Saved locally on this device, but a cloud sync conflict needs resolution.')
+        } else if (res.syncedToCloud) {
+          setSaveStatus('Synced to Cloud')
+          setShareToast('Changes saved locally and synced to cloud.')
+        } else {
+          setSaveStatus('Saved Locally')
+          setShareToast(
+            res.error
+              ? `Saved locally on this device (cloud sync paused: ${res.error})`
+              : 'Saved locally on this device (queued for cloud sync).'
+          )
+        }
+        return true
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to save presentation.'
+        setSaveError(msg)
+        setSaveStatus('Save Failed')
+        setShareToast(msg)
+        return false
+      } finally {
+        savingRef.current = false
+        setSaving(false)
+        setTimeout(() => setShareToast(null), 4000)
+      }
+    },
+    [session.deck, setSearchParams, userId]
+  )
+
+  const handleConfirmDiscard = useCallback(() => {
+    setSession((prev) => discardStudioChanges(prev))
+    setSaveError(null)
+    setSaveStatus(session.savedSnapshot.remoteUpdatedAt ? 'Synced to Cloud' : 'Saved Locally')
+    setDiscardConfirmOpen(false)
+    setShareToast('Unsaved changes discarded. Restored last saved version.')
+    setTimeout(() => setShareToast(null), 3000)
+  }, [session.savedSnapshot.remoteUpdatedAt])
+
+  const loadDeckIntoSession = useCallback(
+    (loadedDeck: PresentationDeck, isNewBlank = false) => {
+      const normalized =
+        loadedDeck.slides.length > 0
+          ? loadedDeck
+          : { ...loadedDeck, slides: [createBlankSlide('Slide 1')] }
+      hydrationEpochRef.current += 1
+      const epoch = hydrationEpochRef.current
+      setSaveError(null)
+      setSession((prev) => {
+        const started = beginStudioHydration(prev, userId)
+        return finishStudioHydration(started, started.hydrationEpoch, normalized)
+      })
+      setSaveStatus(
+        isNewBlank
+          ? 'Ready (Unsaved Blank)'
+          : normalized.remoteUpdatedAt
+            ? 'Synced to Cloud'
+            : 'Saved Locally'
+      )
+      if (!isNewBlank && userId) {
+        setActiveDeckId(normalized.id, userId)
+        skipUrlHydrateDeckIdRef.current = normalized.id
+        setSearchParams({ deck: normalized.id }, { replace: true })
+        void loadLocalDeckSnapshotsResult(normalized.id, userId).then((snapRes) => {
+          if (hydrationEpochRef.current === epoch) {
+            setVersions(snapRes.snapshots)
+            setSnapshotError(snapRes.ok ? null : snapRes.error || 'Could not load local snapshots.')
+          }
+        })
+      } else {
+        setVersions([])
+        setSnapshotError(null)
+        setSearchParams({ blank: '1' }, { replace: true })
+      }
+    },
+    [setSearchParams, userId]
+  )
+
+  const requestDeckSwitch = useCallback(
+    (title: string, description: string, onProceed: () => Promise<void> | void) => {
+      if (!isDirty) {
+        void onProceed()
+        return
+      }
+      setPendingSwitchConfirm({ title, description, onProceed })
+    },
+    [isDirty]
+  )
+
+  const handleUndo = useCallback(() => {
+    setSession((prev) => undoStudioEdit(prev))
+  }, [])
+
+  const handleRedo = useCallback(() => {
+    setSession((prev) => redoStudioEdit(prev))
+  }, [])
 
   const updateCurrentSlide = useCallback(
-    (updater: (slide: StudioSlide) => StudioSlide) => {
-      commitDeck((prev) => ({
-        ...prev,
-        slides: prev.slides.map((s, idx) => (idx === activeSlideIdx ? updater(s) : s)),
-      }))
+    (updater: (slide: StudioSlide) => StudioSlide, pushUndo = true) => {
+      commitDeck(
+        (prev) => ({
+          ...prev,
+          slides: prev.slides.map((s, idx) => (idx === activeSlideIdx ? updater(s) : s)),
+        }),
+        pushUndo
+      )
     },
     [activeSlideIdx, commitDeck]
   )
 
   const updateLayer = useCallback(
-    (layerId: string, patch: Partial<SlideLayer>) => {
-      updateCurrentSlide((slide) => ({
-        ...slide,
-        layers: slide.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l)),
-      }))
+    (layerId: string, patch: Partial<SlideLayer>, opts?: { pushUndo?: boolean }) => {
+      updateCurrentSlide(
+        (slide) => ({
+          ...slide,
+          layers: slide.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l)),
+        }),
+        opts?.pushUndo ?? true
+      )
     },
     [updateCurrentSlide]
   )
 
+  const deleteLayerById = useCallback(
+    (layerId: string, respectLock = false) => {
+      const targetLayer = currentSlide?.layers.find((l) => l.id === layerId)
+      if (!targetLayer) return
+      if (respectLock && targetLayer.locked) {
+        setShareToast('Unlock this layer before deleting it.')
+        setTimeout(() => setShareToast(null), 2500)
+        return
+      }
+      commitDeck(
+        (prev) => ({
+          ...prev,
+          slides: prev.slides.map((s, idx) =>
+            idx === activeSlideIdx ? removeLayerFromSlide(s, layerId) : s
+          ),
+        }),
+        true,
+        { nextSelectedLayerId: selectedLayerId === layerId ? null : selectedLayerId }
+      )
+    },
+    [activeSlideIdx, commitDeck, currentSlide, selectedLayerId]
+  )
+
+  // Register Studio route-leave & Back/Forward guard inside BrowserRouter
+  const sessionRef = useRef(session)
+  sessionRef.current = session
+  const saveFnRef = useRef(handleSaveChanges)
+  saveFnRef.current = handleSaveChanges
+  const discardFnRef = useRef(handleConfirmDiscard)
+  discardFnRef.current = handleConfirmDiscard
+
+  const navigationGuard = useMemo(
+    () => ({
+      id: `studio-unsaved-guard:${userId ?? 'anon'}`,
+      isDirty: () => !sessionRef.current.hydrating && sessionRef.current.isDirty,
+      title: 'Leave Presentation Studio with unsaved changes?',
+      description: 'You have unsaved edits in your presentation. Save your changes before leaving, discard them, or cancel to keep editing.',
+      onSave: () => saveFnRef.current(),
+      onDiscard: () => discardFnRef.current(),
+    }),
+    [userId]
+  )
+  useRegisterNavigationGuard(navigationGuard)
+
+  // Warn before tab reload/close when unsaved changes exist
+  useEffect(() => {
+    if (!isDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [isDirty])
+
+  const shortcutContextRef = useRef({
+    hasOpenModal: false,
+    selectedLayerId: null as string | null,
+    onSave: () => {},
+    onUndo: () => {},
+    onRedo: () => {},
+    onDeleteSelected: () => {},
+    onEscape: () => {},
+  })
+
+  shortcutContextRef.current = {
+    hasOpenModal: Boolean(
+      wizardOpen ||
+        exportOpen ||
+        fontsOpen ||
+        importOpen ||
+        bgOpen ||
+        dimsOpen ||
+        decksDrawerOpen ||
+        versionsOpen ||
+        templatesModalOpen ||
+        visibilityModalOpen ||
+        Boolean(renameTarget) ||
+        Boolean(deleteDeckTarget) ||
+        discardConfirmOpen ||
+        pendingSwitchConfirm
+    ),
+    selectedLayerId,
+    onSave: () => {
+      if (isDirty && !hydrating && !saving) {
+        void handleSaveChanges()
+      }
+    },
+    onUndo: () => handleUndo(),
+    onRedo: () => handleRedo(),
+    onDeleteSelected: () => {
+      if (selectedLayerId) {
+        deleteLayerById(selectedLayerId, true)
+      }
+    },
+    onEscape: () => {
+      if (pendingSwitchConfirm) setPendingSwitchConfirm(null)
+      else if (deleteDeckTarget) setDeleteDeckTarget(null)
+      else if (renameTarget) setRenameTarget(null)
+      else if (visibilityModalOpen) setVisibilityModalOpen(false)
+      else if (templatesModalOpen) setTemplatesModalOpen(false)
+      else if (discardConfirmOpen) setDiscardConfirmOpen(false)
+      else if (wizardOpen) setWizardOpen(false)
+      else if (exportOpen) setExportOpen(false)
+      else if (fontsOpen) setFontsOpen(false)
+      else if (importOpen) setImportOpen(false)
+      else if (bgOpen) setBgOpen(false)
+      else if (dimsOpen) setDimsOpen(false)
+      else if (decksDrawerOpen) setDecksDrawerOpen(false)
+      else if (versionsOpen) setVersionsOpen(false)
+      else if (selectedLayerId) setSelectedLayerId(null)
+    },
+  }
+
+  // Single global Studio keyboard shortcut listener (cleans up on unmount)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = shortcutContextRef.current
+      const action = resolveStudioKeyAction(
+        {
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          target: e.target,
+        },
+        {
+          hasOpenModal: ctx.hasOpenModal,
+          selectedLayerId: ctx.selectedLayerId,
+          activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        }
+      )
+      if (action === 'none') return
+      e.preventDefault()
+      if (action === 'save') ctx.onSave()
+      else if (action === 'undo') ctx.onUndo()
+      else if (action === 'redo') ctx.onRedo()
+      else if (action === 'delete_layer') ctx.onDeleteSelected()
+      else if (action === 'escape') ctx.onEscape()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   // Slide Operations
   const addSlide = () => {
-    const newSlide = createDefaultSlide(`Slide ${deck.slides.length + 1}`, 'New Worship Slide')
-    commitDeck((prev) => ({ ...prev, slides: [...prev.slides, newSlide] }))
-    setActiveSlideIdx(deck.slides.length)
+    const nextIdx = deck.slides.length
+    const newSlide = createBlankSlide(`Slide ${nextIdx + 1}`)
+    commitDeck((prev) => ({ ...prev, slides: [...prev.slides, newSlide] }), true, {
+      nextSlideIdx: nextIdx,
+      nextSelectedLayerId: null,
+    })
   }
 
   const duplicateSlide = (idx: number) => {
@@ -545,29 +940,39 @@ export function PresentationStudioPage() {
       label: `${src.label} (Copy)`,
       layers: src.layers.map((l) => ({ ...structuredClone(l), id: crypto.randomUUID() })),
     }
-    commitDeck((prev) => {
-      const next = [...prev.slides]
-      next.splice(idx + 1, 0, clone)
-      return { ...prev, slides: next }
-    })
-    setActiveSlideIdx(idx + 1)
+    commitDeck(
+      (prev) => {
+        const next = [...prev.slides]
+        next.splice(idx + 1, 0, clone)
+        return { ...prev, slides: next }
+      },
+      true,
+      { nextSlideIdx: idx + 1, nextSelectedLayerId: null }
+    )
   }
 
   const deleteSlide = (idx: number) => {
     if (deck.slides.length <= 1) return
-    commitDeck((prev) => ({ ...prev, slides: prev.slides.filter((_, i) => i !== idx) }))
-    setActiveSlideIdx((cur) => Math.max(0, Math.min(cur, deck.slides.length - 2)))
+    const clampedIdx = Math.max(0, Math.min(activeSlideIdx, deck.slides.length - 2))
+    commitDeck(
+      (prev) => ({ ...prev, slides: prev.slides.filter((_, i) => i !== idx) }),
+      true,
+      { nextSlideIdx: clampedIdx, nextSelectedLayerId: null }
+    )
   }
 
   const handleSlideDrop = (targetIdx: number) => {
     if (dragSlideIdx === null || dragSlideIdx === targetIdx) return
-    commitDeck((prev) => {
-      const next = [...prev.slides]
-      const [moved] = next.splice(dragSlideIdx, 1)
-      next.splice(targetIdx, 0, moved)
-      return { ...prev, slides: next }
-    })
-    setActiveSlideIdx(targetIdx)
+    commitDeck(
+      (prev) => {
+        const next = [...prev.slides]
+        const [moved] = next.splice(dragSlideIdx, 1)
+        next.splice(targetIdx, 0, moved)
+        return { ...prev, slides: next }
+      },
+      true,
+      { nextSlideIdx: targetIdx }
+    )
     setDragSlideIdx(null)
   }
 
@@ -628,14 +1033,15 @@ export function PresentationStudioPage() {
     setRightTab('style')
   }
 
-  const handleUploadImageLayer = async (e: ChangeEvent<HTMLInputElement>, asLogo = false) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    const opt = await optimizeImageForUpload(file, asLogo ? 800 : 1600, 0.86)
+  const insertOptimizedImageLayer = (
+    opt: { dataUrl: string },
+    fileName: string,
+    asLogo = false
+  ) => {
     const layer: SlideLayer = {
       id: crypto.randomUUID(),
       type: asLogo ? 'logo' : 'image',
-      name: asLogo ? 'Church / Ministry Logo' : file.name.slice(0, 24),
+      name: asLogo ? 'Church / Ministry Logo' : fileName.slice(0, 24),
       zIndex: currentSlide.layers.length + 2,
       x: asLogo ? 80 : Math.round(deck.width * 0.2),
       y: asLogo ? 60 : Math.round(deck.height * 0.2),
@@ -660,6 +1066,13 @@ export function PresentationStudioPage() {
     updateCurrentSlide((s) => ({ ...s, layers: [...s.layers, layer] }))
     setSelectedLayerId(layer.id)
     setRightTab('style')
+  }
+
+  const handleUploadImageLayer = async (e: ChangeEvent<HTMLInputElement>, asLogo = false) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setCropPendingImage({ file, asLogo })
   }
 
   const reorderLayerZ = (layerId: string, action: 'forward' | 'backward' | 'front' | 'back') => {
@@ -695,7 +1108,10 @@ export function PresentationStudioPage() {
   }
 
   const handleLaunchRemote = async () => {
-    await persistDeck(deck, user?.id)
+    if (isDirty) {
+      const savedOk = await handleSaveChanges()
+      if (!savedOk) return
+    }
     const code = Math.random().toString(36).slice(2, 8).toUpperCase()
     setRemoteCode(code)
     if (supabase && user) {
@@ -707,14 +1123,17 @@ export function PresentationStudioPage() {
         is_active: true,
       })
     }
-    const url = `${getAppOrigin()}/remote/${code}?deck=${deck.id}`
+    const url = `${getShareOrigin()}/remote/${code}?deck=${deck.id}`
     await navigator.clipboard?.writeText(url)
     setShareToast(`Remote pairing code ${code} copied!`)
     setTimeout(() => setShareToast(null), 4000)
   }
 
   const handleShareDeck = async () => {
-    await persistDeck(deck, user?.id)
+    if (isDirty) {
+      const savedOk = await handleSaveChanges()
+      if (!savedOk) return
+    }
     if (supabase && user) {
       const { data } = await supabase
         .from('shared_links')
@@ -727,29 +1146,64 @@ export function PresentationStudioPage() {
         .select('token')
         .single()
       if (data?.token) {
-        await navigator.clipboard?.writeText(`${getAppOrigin()}/share/${data.token}`)
+        await navigator.clipboard?.writeText(`${getShareOrigin()}/share/${data.token}`)
         setShareToast('Permanent revocable share link copied!')
         setTimeout(() => setShareToast(null), 3500)
         return
       }
     }
-    await navigator.clipboard?.writeText(`${getAppOrigin()}/studio?deck=${deck.id}`)
+    await navigator.clipboard?.writeText(`${getShareOrigin()}/studio?deck=${deck.id}`)
     setShareToast('Presentation link copied.')
     setTimeout(() => setShareToast(null), 3500)
   }
 
-  const saveVersionSnapshot = () => {
-    setVersions((prev) => [
-      {
-        id: crypto.randomUUID(),
-        label: `Version ${prev.length + 1} (${deck.slides.length} slides)`,
-        createdAt: new Date().toLocaleTimeString(),
-        deck: structuredClone(deck),
-      },
-      ...prev,
-    ])
-    setShareToast('Version snapshot saved.')
+  const saveVersionSnapshot = async () => {
+    setSnapshotError(null)
+    if (!userId) {
+      const msg = 'Sign in required to save local recovery snapshots.'
+      setSnapshotError(msg)
+      setShareToast(msg)
+      setTimeout(() => setShareToast(null), 3000)
+      return
+    }
+    const res = await saveLocalDeckSnapshotResult(deck, userId)
+    if (!res.ok) {
+      const msg = res.error || 'Could not save local recovery snapshot.'
+      setSnapshotError(msg)
+      setShareToast(msg)
+      setTimeout(() => setShareToast(null), 3500)
+      return
+    }
+    setVersions(res.snapshots)
+    setShareToast('Local recovery snapshot saved (IndexedDB).')
     setTimeout(() => setShareToast(null), 2500)
+  }
+
+  const refreshProjectsList = useCallback(async () => {
+    setProjectsLoading(true)
+    setProjectError(null)
+    try {
+      const list = await listDeckProjectsUnified(userId)
+      setProjects(list)
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : 'Failed to load presentations.')
+    } finally {
+      setProjectsLoading(false)
+    }
+  }, [userId])
+
+  const openTemplatesGallery = async () => {
+    setTemplatesModalOpen(true)
+    const list = await listTemplatesUnified()
+    setStudioTemplates(list)
+  }
+
+  const handleOpenStage = async () => {
+    if (isDirty) {
+      const ok = await handleSaveChanges()
+      if (!ok) return
+    }
+    window.open(`/stage/${deck.id}`, '_blank', 'noopener,noreferrer')
   }
 
   return (
@@ -784,14 +1238,24 @@ export function PresentationStudioPage() {
 
           <button
             type="button"
-            onClick={async () => {
-              setRecentDecks(await listAllDecks(user?.id))
+            onClick={() => {
               setDecksDrawerOpen(true)
+              void refreshProjectsList()
             }}
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 text-xs font-medium hover:border-[#8B5CF6]"
           >
             <FolderOpen className="h-3.5 w-3.5" />
             Decks
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void openTemplatesGallery()}
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 text-xs font-medium hover:border-[#8B5CF6]"
+            title="Preview and apply worship templates"
+          >
+            <LayoutTemplate className="h-3.5 w-3.5 text-[#C4A5FF]" />
+            Templates
           </button>
 
           <div className="flex items-center gap-1">
@@ -815,8 +1279,31 @@ export function PresentationStudioPage() {
             </button>
           </div>
 
-          <span className="text-[11px] text-emerald-400 font-medium inline-flex items-center gap-1">
-            <Save className="h-3 w-3" /> {saveStatus}
+          <button
+            type="button"
+            onClick={() => setVisibilityModalOpen(true)}
+            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+              deck.isPublic
+                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                : 'border-[var(--lc-border)] bg-[var(--lc-bg)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6]'
+            }`}
+            title="Manage Draft vs Global read availability"
+          >
+            {deck.isPublic ? <Globe className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
+            <span>{deck.isPublic ? 'Global URL' : 'Private Draft'}</span>
+          </button>
+
+          <span
+            className={`text-[11px] font-medium inline-flex items-center gap-1 ${
+              isDirty
+                ? 'text-amber-300'
+                : saveStatus === 'Save Failed' || saveStatus === 'Sync Conflict'
+                  ? 'text-red-300'
+                  : 'text-emerald-400'
+            }`}
+          >
+            <Save className="h-3 w-3" />
+            {hydrating ? 'Loading...' : isDirty ? 'Unsaved changes' : saveStatus}
           </span>
         </div>
 
@@ -856,14 +1343,14 @@ export function PresentationStudioPage() {
             {remoteCode ? `Remote: ${remoteCode}` : 'Remote'}
           </button>
 
-          <Link
-            to={`/stage/${deck.id}`}
-            target="_blank"
+          <button
+            type="button"
+            onClick={() => void handleOpenStage()}
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-xs font-medium"
           >
             <Monitor className="h-3.5 w-3.5" />
             Stage
-          </Link>
+          </button>
 
           <button
             type="button"
@@ -886,7 +1373,10 @@ export function PresentationStudioPage() {
           <button
             type="button"
             onClick={async () => {
-              await persistDeck(deck, user?.id)
+              if (isDirty) {
+                const ok = await handleSaveChanges()
+                if (!ok) return
+              }
               navigate(`/present/${deck.id}?slide=${activeSlideIdx}`)
             }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3.5 py-1.5 text-xs font-semibold shadow"
@@ -1181,6 +1671,7 @@ export function PresentationStudioPage() {
                     setSelectedLayerId(id)
                     if (id) setRightTab('style')
                   }}
+                  onBeforeInteract={() => setSession((prev) => pushStudioUndoCheckpoint(prev))}
                   onUpdateLayer={updateLayer}
                   onPointerMoveCanvas={(xPct, yPct) => {
                     if (!realtimeChannelRef.current || !user) return
@@ -1254,13 +1745,7 @@ export function PresentationStudioPage() {
                   <span className="font-bold text-[#C4A5FF]">{selectedLayer.name}</span>
                   <button
                     type="button"
-                    onClick={() => {
-                      updateCurrentSlide((s) => ({
-                        ...s,
-                        layers: s.layers.filter((l) => l.id !== selectedLayer.id),
-                      }))
-                      setSelectedLayerId(null)
-                    }}
+                    onClick={() => deleteLayerById(selectedLayer.id, false)}
                     className="text-red-400 hover:underline text-[11px]"
                   >
                     Delete Layer
@@ -1760,11 +2245,7 @@ export function PresentationStudioPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
-                          updateCurrentSlide((s) => ({
-                            ...s,
-                            layers: s.layers.filter((l) => l.id !== layer.id),
-                          }))
-                          if (selectedLayerId === layer.id) setSelectedLayerId(null)
+                          deleteLayerById(layer.id, false)
                         }}
                         title="Delete layer"
                         className="p-1 text-red-400"
@@ -2021,9 +2502,13 @@ export function PresentationStudioPage() {
       {wizardOpen ? (
         <NewPresentationWizardModal
           onCreateDeck={(newDeck) => {
-            setDeck(newDeck)
-            setActiveSlideIdx(0)
-            setSelectedLayerId(null)
+            requestDeckSwitch(
+              'Start new presentation?',
+              `You have unsaved changes in "${deck.title}". Save before creating "${newDeck.title}"?`,
+              () => {
+                loadDeckIntoSession(newDeck, newDeck.slides.every((s) => s.layers.length === 0))
+              }
+            )
           }}
           onClose={() => setWizardOpen(false)}
         />
@@ -2093,58 +2578,460 @@ export function PresentationStudioPage() {
         />
       ) : null}
 
-      {/* Saved Decks Switcher */}
+      {/* Saved Presentations & Drafts Manager */}
       {decksDrawerOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="lc-card max-w-md w-full p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-bold text-base">Your Presentations</h2>
-              <button type="button" onClick={() => setDecksDrawerOpen(false)} className="text-xs underline">
-                Close
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                const fresh: PresentationDeck = {
-                  id: crypto.randomUUID(),
-                  title: 'New Worship Presentation',
-                  contentCategory: 'worship_lyrics',
-                  aspectRatio: '16:9',
-                  width: 1920,
-                  height: 1080,
-                  unit: 'px',
-                  headerFooter: {},
-                  slides: [createDefaultSlide('Slide 1', 'Praise the Lord!')],
-                  updatedAt: new Date().toISOString(),
-                }
-                setDeck(fresh)
-                setActiveSlideIdx(0)
-                setDecksDrawerOpen(false)
-              }}
-              className="w-full rounded-xl bg-[#7041A5] text-white py-2 text-xs font-semibold"
-            >
-              + Create Blank Presentation
-            </button>
-            <div className="max-h-72 overflow-y-auto space-y-2">
-              {recentDecks.map((d) => (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Your Presentations Manager"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4"
+        >
+          <div className="lc-card max-w-2xl w-full p-4 sm:p-6 space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-bold text-base sm:text-lg">Your Presentations</h2>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  Private to your account. Switch, rename, duplicate, or delete presentations cleanly.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
                 <button
-                  key={d.id}
                   type="button"
                   onClick={() => {
-                    setDeck(d)
-                    setActiveSlideIdx(0)
                     setDecksDrawerOpen(false)
+                    requestDeckSwitch(
+                      'Create blank presentation?',
+                      `You have unsaved changes in "${deck.title}". Save before starting a blank canvas?`,
+                      () => {
+                        loadDeckIntoSession(createBlankDeck(), true)
+                      }
+                    )
                   }}
-                  className="w-full text-left rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] p-3 text-xs flex justify-between"
+                  className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-1.5 text-xs font-semibold"
                 >
-                  <span className="font-semibold">{d.title}</span>
-                  <span className="text-[var(--lc-text-muted)]">{d.slides.length} slides</span>
+                  + Blank Presentation
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setDecksDrawerOpen(false)}
+                  className="text-xs underline px-1"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 text-xs">
+              <div className="relative flex-1">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--lc-text-muted)]" />
+                <input
+                  type="search"
+                  value={deckSearch}
+                  onChange={(e) => setDeckSearch(e.target.value)}
+                  placeholder="Search presentations by title..."
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2"
+                />
+              </div>
+              <select
+                aria-label="Sort presentations"
+                value={deckSort}
+                onChange={(e) => setDeckSort(e.target.value as DeckSortMode)}
+                className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+              >
+                <option value="updated_desc">Recently Updated</option>
+                <option value="title_asc">Title (A–Z)</option>
+                <option value="title_desc">Title (Z–A)</option>
+              </select>
+            </div>
+
+            {projectError ? (
+              <div className="rounded-xl border border-red-500/40 bg-red-500/15 px-3 py-2 text-xs text-red-200">
+                {projectError}
+              </div>
+            ) : null}
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {projectsLoading ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--lc-text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#C4A5FF]" />
+                  <span>Loading presentations...</span>
+                </div>
+              ) : (
+                (() => {
+                  const filteredProjects = filterAndSortDeckSummaries(projects, deckSearch, deckSort)
+                  if (filteredProjects.length === 0) {
+                    return (
+                      <p className="py-8 text-center text-xs text-[var(--lc-text-muted)]">
+                        {projects.length === 0
+                          ? 'No saved presentations yet. Edit your canvas and click Save Changes.'
+                          : 'No presentations match your search.'}
+                      </p>
+                    )
+                  }
+                  return filteredProjects.map((item) => {
+                    const d = item.deck
+                    const isCurrent = d.id === deck.id
+                    return (
+                      <div
+                        key={d.id}
+                        className={`rounded-2xl border p-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                          isCurrent
+                            ? 'border-[#8B5CF6] bg-[#7041A5]/15'
+                            : 'border-[var(--lc-border)] bg-[var(--lc-bg)]'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-sm truncate">{d.title}</span>
+                            {isCurrent ? (
+                              <span className="rounded bg-[#7041A5] text-white px-1.5 py-0.5 text-[10px] font-semibold">
+                                Open
+                              </span>
+                            ) : null}
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                item.isPublic
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-white/10 text-[var(--lc-text-muted)]'
+                              }`}
+                            >
+                              {item.isPublic ? 'Global URL' : 'Draft'}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                item.syncStatus === 'cloud_synced'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : item.syncStatus === 'conflict'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : item.syncStatus === 'pending_sync'
+                                      ? 'bg-[#7041A5]/25 text-[#C4A5FF]'
+                                      : 'bg-white/5 text-[var(--lc-text-muted)]'
+                              }`}
+                            >
+                              {item.syncStatus === 'cloud_synced'
+                                ? 'Cloud Synced'
+                                : item.syncStatus === 'conflict'
+                                  ? 'Sync Conflict'
+                                  : item.syncStatus === 'pending_sync'
+                                    ? 'Local (Queued)'
+                                    : 'Local Only'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[var(--lc-text-muted)]">
+                            {d.slides.length} {d.slides.length === 1 ? 'slide' : 'slides'} • {d.aspectRatio} • Updated{' '}
+                            {d.updatedAt ? new Date(d.updatedAt).toLocaleString() : '—'}
+                          </p>
+                          {item.syncError ? (
+                            <p className="text-[10px] text-amber-300">Sync note: {item.syncError}</p>
+                          ) : null}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {!isCurrent ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDecksDrawerOpen(false)
+                                requestDeckSwitch(
+                                  'Switch presentation?',
+                                  `You have unsaved changes in "${deck.title}". Save before opening "${d.title}"?`,
+                                  () => {
+                                    loadDeckIntoSession(d, false)
+                                  }
+                                )
+                              }}
+                              className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-1.5 font-semibold"
+                            >
+                              Open
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={projectBusy}
+                            onClick={() => {
+                              setProjectError(null)
+                              setRenameTarget(d)
+                              setRenameDraft(d.title)
+                            }}
+                            title="Rename presentation"
+                            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 font-medium"
+                          >
+                            <Pencil className="h-3 w-3" /> Rename
+                          </button>
+                          <button
+                            type="button"
+                            disabled={projectBusy}
+                            onClick={async () => {
+                              setProjectBusy(true)
+                              setProjectError(null)
+                              const res = await duplicateDeckExplicit(d, userId)
+                              setProjectBusy(false)
+                              if (!res.ok) {
+                                setProjectError(res.error || 'Could not duplicate presentation.')
+                                return
+                              }
+                              setShareToast(`Duplicated "${d.title}" cleanly.`)
+                              setTimeout(() => setShareToast(null), 3000)
+                              await refreshProjectsList()
+                            }}
+                            title="Duplicate presentation cleanly"
+                            className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1.5 font-medium"
+                          >
+                            <Copy className="h-3 w-3" /> Duplicate
+                          </button>
+                          <button
+                            type="button"
+                            disabled={projectBusy}
+                            onClick={() => {
+                              setProjectError(null)
+                              setDeleteDeckTarget(d)
+                            }}
+                            title="Delete presentation"
+                            className="inline-flex items-center gap-1 rounded-xl border border-red-500/35 text-red-300 hover:bg-red-500/15 px-2.5 py-1.5 font-medium"
+                          >
+                            <Trash2 className="h-3 w-3" /> Delete
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })
+                })()
+              )}
             </div>
           </div>
         </div>
+      ) : null}
+
+      {/* Rename Presentation Modal */}
+      {renameTarget ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Rename Presentation"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const valid = validateDeckRename(renameDraft)
+              if (!valid.ok) {
+                setProjectError(valid.error)
+                return
+              }
+              setProjectBusy(true)
+              setProjectError(null)
+              const res = await renameDeckExplicit(renameTarget, valid.title, userId)
+              setProjectBusy(false)
+              if (!res.ok) {
+                setProjectError(res.error || 'Could not rename presentation.')
+                return
+              }
+              if (renameTarget.id === deck.id && res.savedDeck) {
+                const updatedTitle = valid.title
+                setSession((prev) => ({
+                  ...prev,
+                  deck: { ...prev.deck, title: updatedTitle, updatedAt: res.savedDeck!.updatedAt },
+                  savedSnapshot: { ...prev.savedSnapshot, title: updatedTitle, updatedAt: res.savedDeck!.updatedAt },
+                  savedDigest: serializeDeckForDirtyCheck({ ...prev.savedSnapshot, title: updatedTitle }),
+                }))
+              }
+              setRenameTarget(null)
+              setShareToast(`Renamed presentation to "${valid.title}".`)
+              setTimeout(() => setShareToast(null), 3000)
+              await refreshProjectsList()
+            }}
+            className="lc-card max-w-md w-full p-6 space-y-4"
+          >
+            <h2 className="font-bold text-base">Rename Presentation</h2>
+            <input
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              placeholder="Presentation title..."
+              className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+            />
+            {projectError ? <p className="text-xs text-red-300">{projectError}</p> : null}
+            <div className="flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={projectBusy}
+                className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold disabled:opacity-50"
+              >
+                {projectBusy ? 'Saving...' : 'Save Name'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {/* Delete Presentation Confirmation Modal */}
+      {deleteDeckTarget ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete Presentation Confirmation"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="lc-card max-w-md w-full p-6 space-y-4">
+            <h2 className="font-bold text-base">Delete presentation permanently?</h2>
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              Delete “{deleteDeckTarget.title}”? This removes the presentation from your device and queues deletion from your cloud account without affecting any other presentations.
+            </p>
+            {projectError ? <p className="text-xs text-red-300">{projectError}</p> : null}
+            <div className="flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setDeleteDeckTarget(null)}
+                className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={projectBusy}
+                onClick={async () => {
+                  const deletedId = deleteDeckTarget.id
+                  setProjectBusy(true)
+                  setProjectError(null)
+                  const res = await deleteDeckExplicit(deleteDeckTarget, userId)
+                  setProjectBusy(false)
+                  if (!res.ok) {
+                    setProjectError(res.error || 'Could not delete presentation.')
+                    return
+                  }
+                  setDeleteDeckTarget(null)
+                  if (deletedId === deck.id) {
+                    loadDeckIntoSession(createBlankDeck(), true)
+                  }
+                  setShareToast(
+                    res.syncedToCloud
+                      ? 'Presentation deleted locally and from cloud.'
+                      : 'Presentation deleted locally (cloud deletion queued if synced).'
+                  )
+                  setTimeout(() => setShareToast(null), 3500)
+                  await refreshProjectsList()
+                }}
+                className="rounded-xl bg-red-600 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-50"
+              >
+                {projectBusy ? 'Deleting...' : 'Delete Presentation'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Draft vs Global Visibility Modal */}
+      {visibilityModalOpen ? (
+        (() => {
+          const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine
+          const permCheck = canToggleGlobalVisibility({
+            userId,
+            isOnline,
+            isSuspended,
+            deckCreatedBy: deck.createdBy,
+          })
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Presentation Visibility"
+              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
+            >
+              <div className="lc-card max-w-md w-full p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-bold text-base">Draft vs Global Read Visibility</h2>
+                  <button
+                    type="button"
+                    onClick={() => setVisibilityModalOpen(false)}
+                    className="text-xs underline"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div className="space-y-2.5 text-xs text-[var(--lc-text-muted)]">
+                  <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 space-y-1">
+                    <p className="font-bold text-[var(--lc-text)] flex items-center gap-1.5">
+                      <Lock className="h-3.5 w-3.5 text-[#C4A5FF]" /> Save as Draft (Private)
+                    </p>
+                    <p>
+                      Saves privately to your account (and shared workspace/invitees). Not publicly accessible by link. Default for all Studio saves and offline work.
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 space-y-1">
+                    <p className="font-bold text-[var(--lc-text)] flex items-center gap-1.5">
+                      <Globe className="h-3.5 w-3.5 text-amber-400" /> Save Globally (Disabled Pending Migration)
+                    </p>
+                    <p>
+                      Global presentation visibility is locked until a reviewed database migration adds owner-only visibility enforcement and moderation controls. Save decks as Private Drafts for now.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  {permCheck.reason || 'Global presentation publishing is currently disabled pending backend RLS enforcement.'}
+                </div>
+
+                <div className="flex flex-wrap justify-end gap-2 text-xs pt-1">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={async () => {
+                      const nextDeck: PresentationDeck = { ...deck, isPublic: false }
+                      const ok = await handleSaveChanges(nextDeck)
+                      if (ok) {
+                        setSession((prev) => ({
+                          ...prev,
+                          deck: { ...prev.deck, isPublic: false },
+                        }))
+                        setVisibilityModalOpen(false)
+                      }
+                    }}
+                    className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3.5 py-2 font-semibold"
+                  >
+                    Save as Draft (Private)
+                  </button>
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    title="Global visibility is disabled until backend RLS enforcement is deployed"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--lc-surface)] border border-[var(--lc-border)] text-[var(--lc-text-muted)] px-4 py-2 font-semibold opacity-50 cursor-not-allowed"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Save Globally (Locked)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )
+        })()
+      ) : null}
+
+      {/* Studio Template Gallery + Preview Modal */}
+      {templatesModalOpen ? (
+        <StudioTemplateGalleryModal
+          templates={studioTemplates}
+          targetDeckTitle={deck.title}
+          willReplaceContent={deckHasMeaningfulContent(deck)}
+          onApplyTemplate={(tpl) => {
+            commitDeck(
+              (prev) => applyTemplateToDeck(prev, tpl),
+              true,
+              { nextSlideIdx: 0, nextSelectedLayerId: null }
+            )
+            setShareToast(`Applied template "${tpl.title}". Click Save Changes to persist, or Ctrl+Z to undo.`)
+            setTimeout(() => setShareToast(null), 4000)
+          }}
+          onClose={() => setTemplatesModalOpen(false)}
+        />
       ) : null}
 
       {/* Version History Modal */}
@@ -2152,33 +3039,49 @@ export function PresentationStudioPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="lc-card max-w-md w-full p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-bold text-base">Version History</h2>
+              <h2 className="font-bold text-base">Local Version Snapshots</h2>
               <button type="button" onClick={() => setVersionsOpen(false)} className="text-xs underline">
                 Close
               </button>
             </div>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Saved per account in browser IndexedDB (up to 12 snapshots per presentation). Restoring marks edits as unsaved until you click Save Changes.
+            </p>
+            {snapshotError ? (
+              <div className="rounded-xl border border-red-500/40 bg-red-500/15 px-3 py-2 text-xs text-red-200 flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+                <span>{snapshotError}</span>
+              </div>
+            ) : null}
             <button
               type="button"
-              onClick={saveVersionSnapshot}
+              onClick={() => void saveVersionSnapshot()}
               className="w-full rounded-xl bg-[#7041A5] text-white py-2 text-xs font-semibold"
             >
-              Save Current Version Snapshot
+              Save Local Snapshot
             </button>
             <div className="max-h-64 overflow-y-auto space-y-2 text-xs">
               {versions.length === 0 ? (
-                <p className="text-center text-[var(--lc-text-muted)] py-4">No manual snapshots saved yet.</p>
+                <p className="text-center text-[var(--lc-text-muted)] py-4">No local snapshots saved for this presentation yet.</p>
               ) : (
                 versions.map((v) => (
                   <div key={v.id} className="rounded-xl border border-[var(--lc-border)] p-3 flex items-center justify-between">
                     <div>
                       <p className="font-semibold">{v.label}</p>
-                      <p className="text-[10px] text-[var(--lc-text-muted)]">{v.createdAt}</p>
+                      <p className="text-[10px] text-[var(--lc-text-muted)]">
+                        {new Date(v.createdAt).toLocaleString()}
+                      </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => {
-                        setDeck(v.deck)
+                        commitDeck(() => structuredClone(v.deck), true, {
+                          nextSlideIdx: 0,
+                          nextSelectedLayerId: null,
+                        })
                         setVersionsOpen(false)
+                        setShareToast('Snapshot loaded into editor. Click Save Changes to persist or Discard to revert.')
+                        setTimeout(() => setShareToast(null), 4000)
                       }}
                       className="rounded-lg bg-[#7041A5]/25 text-[#C4A5FF] px-3 py-1 font-semibold"
                     >
@@ -2190,6 +3093,154 @@ export function PresentationStudioPage() {
             </div>
           </div>
         </div>
+      ) : null}
+
+      {/* Discard Confirmation Modal */}
+      {discardConfirmOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-md w-full p-6 space-y-4">
+            <h2 className="font-bold text-base">Discard unsaved changes?</h2>
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              This will restore “{deck.title}” back to its last successfully saved version. Your presentation itself and other saved decks will not be deleted.
+            </p>
+            <div className="flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setDiscardConfirmOpen(false)}
+                className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDiscard}
+                className="rounded-xl bg-red-600 hover:bg-red-500 text-white px-4 py-2 font-semibold"
+              >
+                Discard Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Unsaved Changes Before Switching Modal */}
+      {pendingSwitchConfirm ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-md w-full p-6 space-y-4">
+            <h2 className="font-bold text-base">{pendingSwitchConfirm.title}</h2>
+            <p className="text-xs text-[var(--lc-text-muted)]">{pendingSwitchConfirm.description}</p>
+            <div className="flex flex-wrap justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setPendingSwitchConfirm(null)}
+                className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const act = pendingSwitchConfirm.onProceed
+                  setPendingSwitchConfirm(null)
+                  void act()
+                }}
+                className="rounded-xl border border-red-500/45 bg-red-500/15 hover:bg-red-500/25 text-red-200 px-3.5 py-2 font-semibold"
+              >
+                Discard &amp; Switch
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  const act = pendingSwitchConfirm.onProceed
+                  const savedOk = await handleSaveChanges()
+                  if (savedOk) {
+                    setPendingSwitchConfirm(null)
+                    await act()
+                  }
+                }}
+                className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold disabled:opacity-50"
+              >
+                {saving ? 'Saving...' : 'Save & Switch'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Explicit Bottom Save / Discard Bar */}
+      <div className="sticky bottom-16 lg:bottom-2 z-20 lc-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-[#8B5CF6]/30 shadow-xl">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          {hydrating ? (
+            <span className="inline-flex items-center gap-1.5 text-[var(--lc-text-muted)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#C4A5FF]" />
+              Loading presentation...
+            </span>
+          ) : saveError ? (
+            <span className="inline-flex items-center gap-1.5 text-red-300 font-medium">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              {saveError}
+            </span>
+          ) : isDirty ? (
+            <span className="inline-flex items-center gap-1.5 text-amber-300 font-medium">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              Unsaved changes • Edit safely, then Save Changes or Discard
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+              {saveStatus === 'Synced to Cloud' ? (
+                <Cloud className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {saveStatus}
+              {deck.updatedAt ? ` • Last saved ${new Date(deck.updatedAt).toLocaleTimeString()}` : ''}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <span className="hidden xl:inline text-[11px] text-[var(--lc-text-muted)] mr-1">
+            Shortcuts: Del/Backspace layer • Ctrl+Z undo • Ctrl+Y redo • Ctrl+S save • Esc clear
+          </span>
+          <button
+            type="button"
+            disabled={!isDirty || hydrating || saving}
+            onClick={() => setDiscardConfirmOpen(true)}
+            className="rounded-xl border border-[var(--lc-border)] hover:border-red-400/50 px-3.5 py-2 font-semibold disabled:opacity-40 transition"
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            disabled={!isDirty || hydrating || saving}
+            onClick={() => void handleSaveChanges()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold shadow disabled:opacity-40 transition"
+          >
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+          </button>
+        </div>
+      </div>
+
+      {cropPendingImage ? (
+        <ImageCropperModal
+          initialFile={cropPendingImage.file}
+          initialAspect={cropPendingImage.asLogo ? 'square' : 'original'}
+          title={cropPendingImage.asLogo ? 'Crop Ministry Logo Layer' : 'Crop Slide Image Layer'}
+          maxDimension={cropPendingImage.asLogo ? 800 : 1600}
+          onCancel={() => setCropPendingImage(null)}
+          onApply={async ({ file, dataUrl }) => {
+            const asLogo = cropPendingImage.asLogo
+            setCropPendingImage(null)
+            try {
+              const opt = await optimizeImageForUpload(file, asLogo ? 800 : 1600, 0.86)
+              insertOptimizedImageLayer(opt, file.name, asLogo)
+            } catch {
+              insertOptimizedImageLayer({ dataUrl }, file.name, asLogo)
+            }
+          }}
+        />
       ) : null}
     </div>
   )

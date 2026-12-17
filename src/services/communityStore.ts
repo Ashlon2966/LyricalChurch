@@ -1,3 +1,8 @@
+import {
+  ensureVerifiedCallerProfile,
+  formatForeignKeyViolationMessage,
+  type ProfileRecoveryClient,
+} from '../lib/profileRecovery.ts'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import type {
   CreatorContacts,
@@ -186,8 +191,26 @@ export async function fetchOwnCreatorContacts(userId: string): Promise<CreatorCo
   }
 }
 
-export async function saveOwnCreatorContacts(userId: string, contacts: CreatorContacts): Promise<{ error: string | null }> {
-  if (!supabase) return { error: 'Supabase not configured.' }
+export interface CreatorContactsWriteClient extends ProfileRecoveryClient {
+  from: (table: string) => {
+    select: (columns: string) => {
+      eq: (col: string, val: string) => {
+        maybeSingle: () => Promise<{ data: Record<string, unknown> | null; error: unknown }>
+      }
+    }
+    insert: (values: Record<string, unknown>) => Promise<{ error: unknown }>
+    upsert: (values: Record<string, unknown>, options?: { onConflict?: string }) => Promise<{ error: unknown }>
+  }
+}
+
+export async function saveOwnCreatorContacts(
+  userId: string,
+  contacts: CreatorContacts,
+  injectedClient?: CreatorContactsWriteClient | null
+): Promise<{ error: string | null }> {
+  const client = injectedClient ?? (supabase as unknown as CreatorContactsWriteClient | null)
+  if (!client) return { error: 'Supabase not configured.' }
+  if (!userId?.trim()) return { error: 'Sign in required to save contact details.' }
   if (!isValidPhoneNumber(contacts.phone_country_code, contacts.phone_number)) {
     return { error: 'Invalid international phone country code or phone number format.' }
   }
@@ -208,8 +231,15 @@ export async function saveOwnCreatorContacts(userId: string, contacts: CreatorCo
     }
   }
 
+  // Verify live Auth UID matches requested userId AND ensure public.profiles row exists first
+  const profileCheck = await ensureVerifiedCallerProfile(client, userId)
+  if (!profileCheck.ok) {
+    return { error: profileCheck.message }
+  }
+  const verifiedUid = profileCheck.user.id
+
   const payload = {
-    user_id: userId,
+    user_id: verifiedUid,
     phone_country_code: contacts.phone_number.trim() ? contacts.phone_country_code.trim() || '+1' : '',
     phone_number: contacts.phone_number.trim(),
     show_phone: Boolean(contacts.phone_number.trim() && contacts.show_phone),
@@ -227,8 +257,16 @@ export async function saveOwnCreatorContacts(userId: string, contacts: CreatorCo
     show_other_links: Boolean(contacts.other_links.some((l) => l.url.trim()) && contacts.show_other_links),
   }
 
-  const { error } = await supabase.from('creator_contacts').upsert(payload, { onConflict: 'user_id' })
-  return { error: error ? getSupabaseErrorMessage(error) : null }
+  const { error } = await client.from('creator_contacts').upsert(payload, { onConflict: 'user_id' })
+  if (error) {
+    const code = typeof error === 'object' && error && 'code' in error ? String((error as { code?: unknown }).code ?? '') : ''
+    if (code === '23503') {
+      console.warn('[LyricalChurch Contacts] Foreign key violation on creator_contacts:', { code })
+      return { error: formatForeignKeyViolationMessage(error) }
+    }
+    return { error: getSupabaseErrorMessage(error, 'Could not save contact preferences.') }
+  }
+  return { error: null }
 }
 
 // ============================================================================

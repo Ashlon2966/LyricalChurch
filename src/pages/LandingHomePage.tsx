@@ -19,6 +19,7 @@ import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateView
 import { useAuth } from '../contexts/AuthContext'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
 import { listSongsUnified, listTemplatesUnified } from '../services/songStore'
+import { resolveHeroBrandingConfig } from '../lib/heroBranding'
 import { DEFAULT_MINISTRIES, WORSHIP_OCCASIONS } from '../lib/utils'
 import type { PublicCreatorProfile, Song, Template } from '../types/database'
 
@@ -29,6 +30,8 @@ export function LandingHomePage() {
   const navigate = useNavigate()
 
   const [heroSearch, setHeroSearch] = useState('')
+  const [heroImgFailed, setHeroImgFailed] = useState(false)
+  const heroBranding = useMemo(() => resolveHeroBrandingConfig(null), [])
   const [songs, setSongs] = useState<Song[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
@@ -117,45 +120,64 @@ export function LandingHomePage() {
 
   return (
     <div className="space-y-12 pb-8">
-      {/* 1. HERO SECTION */}
-      <section className="relative overflow-hidden rounded-3xl border border-[#8B5CF6]/25 bg-gradient-to-br from-[#191920] via-[#221638] to-[#101014] p-6 sm:p-10 lg:p-12 text-white shadow-2xl">
-        <div className="absolute -top-24 -right-24 h-72 w-72 rounded-full bg-[#8B5CF6]/25 blur-3xl pointer-events-none" />
-        <div className="absolute -bottom-24 -left-20 h-64 w-64 rounded-full bg-[#7041A5]/30 blur-3xl pointer-events-none" />
+      {/* 1. ATMOSPHERIC HERO SECTION */}
+      <section className="relative overflow-hidden rounded-3xl border border-[#8B5CF6]/30 bg-gradient-to-br from-[#14111D] via-[#22143A] to-[#0D0C12] px-5 py-8 sm:px-10 sm:py-12 lg:px-14 lg:py-16 text-white shadow-2xl">
+        {/* Atmospheric Sanctuary Background Asset with Subtle Blur + Contrast Gradient Overlay */}
+        {!heroImgFailed ? (
+          <img
+            src={heroBranding.imageUrl}
+            alt=""
+            aria-hidden="true"
+            onError={() => setHeroImgFailed(true)}
+            className="absolute inset-0 h-full w-full object-cover object-center select-none pointer-events-none scale-[1.03]"
+            style={{ filter: `blur(${heroBranding.blurPx}px)` }}
+          />
+        ) : null}
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background: `linear-gradient(105deg, rgba(14, 11, 22, ${Math.min(0.95, heroBranding.overlayOpacity + 0.18)}) 0%, rgba(26, 16, 46, ${heroBranding.overlayOpacity}) 54%, rgba(12, 10, 18, ${Math.max(0.55, heroBranding.overlayOpacity - 0.08)}) 100%)`,
+          }}
+        />
+        <div className="absolute -top-28 -right-24 h-80 w-80 rounded-full bg-[#8B5CF6]/20 blur-3xl pointer-events-none" />
+        <div className="absolute -bottom-24 -left-20 h-72 w-72 rounded-full bg-[#7041A5]/25 blur-3xl pointer-events-none" />
 
-        <div className="relative z-10 max-w-3xl space-y-6">
-          <div className="inline-flex items-center gap-2 rounded-full border border-[#C4A5FF]/25 bg-white/5 px-3.5 py-1 text-xs font-medium text-[#C4A5FF]">
-            <Sparkles className="h-3.5 w-3.5" />
-            Built exclusively for Christian church worship teams & ministries
+        <div className="relative z-10 max-w-3xl space-y-5 sm:space-y-6">
+          <div className="inline-flex items-center gap-2 rounded-full border border-[#C4A5FF]/30 bg-black/30 backdrop-blur-sm px-3.5 py-1 text-xs font-medium text-[#E2D4FF]">
+            <Sparkles className="h-3.5 w-3.5 text-[#C4A5FF] shrink-0" />
+            <span>Built exclusively for Christian church worship teams & ministries</span>
           </div>
 
-          <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight leading-[1.12]">
+          <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight leading-[1.12] drop-shadow-sm">
             Worship Lyrics, Chords &{' '}
-            <span className="bg-gradient-to-r from-[#C4A5FF] to-[#8B5CF6] bg-clip-text text-transparent">
+            <span className="bg-gradient-to-r from-[#DEC9FF] via-[#C4A5FF] to-[#8B5CF6] bg-clip-text text-transparent">
               Presentation Studio
             </span>{' '}
             in One Place.
           </h1>
 
-          <p className="text-sm sm:text-base text-zinc-300 max-w-2xl leading-relaxed">
-            LyricalChurch brings together worship song discovery, aligned chord sheets, a Canva-grade slide studio
-            with global fonts, ministry workspaces, and real-time team collaboration — completely free for churches.
+          <p className="text-sm sm:text-base text-zinc-200/90 max-w-2xl leading-relaxed">
+            Discover worship anthems and hymns, transpose aligned chord sheets across 24 major & minor keys,
+            project scripture from the 66-book Bible reader, and design sanctuary slides with your ministry team.
           </p>
 
           {/* 2. SEARCH BAR FOR WORSHIP SONGS */}
           <form onSubmit={handleHeroSearch} className="flex flex-col sm:flex-row gap-2.5 max-w-2xl">
             <div className="relative flex-1">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-zinc-400" />
+              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-zinc-300" />
               <input
                 type="search"
+                aria-label="Search worship songs, hymns, artists, or scripture references"
                 value={heroSearch}
                 onChange={(e) => setHeroSearch(e.target.value)}
                 placeholder="Search worship songs, hymns, artists, or scripture references..."
-                className="w-full rounded-2xl border border-white/15 bg-black/35 pl-11 pr-4 py-3.5 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#C4A5FF]/60"
+                className="w-full rounded-2xl border border-white/20 bg-black/45 backdrop-blur-sm pl-11 pr-4 py-3.5 text-sm text-white placeholder:text-zinc-300/75 focus:outline-none focus:ring-2 focus:ring-[#C4A5FF]/70"
               />
             </div>
             <button
               type="submit"
-              className="rounded-2xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] hover:brightness-110 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-[#7041A5]/35 transition flex items-center justify-center gap-2"
+              className="rounded-2xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] hover:brightness-110 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-[#7041A5]/40 transition flex items-center justify-center gap-2 shrink-0"
             >
               <span>Search Songs</span>
               <ArrowRight className="h-4 w-4" />
@@ -165,14 +187,21 @@ export function LandingHomePage() {
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <Link
               to="/studio"
-              className="inline-flex items-center gap-2 rounded-xl bg-white text-[#101014] px-4 py-2.5 text-xs sm:text-sm font-semibold hover:bg-[#F7F6FA] transition"
+              className="inline-flex items-center gap-2 rounded-xl bg-white text-[#101014] px-4 py-2.5 text-xs sm:text-sm font-semibold hover:bg-[#F7F6FA] shadow transition"
             >
               <Presentation className="h-4 w-4 text-[#7041A5]" />
               Open Presentation Studio
             </Link>
             <Link
+              to="/songs"
+              className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-black/30 backdrop-blur-sm hover:bg-white/15 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition"
+            >
+              <Music2 className="h-4 w-4 text-[#C4A5FF]" />
+              Browse Song Library
+            </Link>
+            <Link
               to={user ? '/workspaces' : '/auth'}
-              className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/5 hover:bg-white/10 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition"
+              className="inline-flex items-center gap-2 rounded-xl border border-[#C4A5FF]/35 bg-[#7041A5]/25 backdrop-blur-sm hover:bg-[#7041A5]/40 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition"
             >
               <Users className="h-4 w-4 text-[#C4A5FF]" />
               {user ? 'Go to Workspaces' : 'Create Free Church Account'}

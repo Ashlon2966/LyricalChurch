@@ -184,7 +184,7 @@ test('SONG ARTWORK validates MIME types, file size, storage ownership RLS, and b
   const detailSrc = readFileSync(new URL('../src/pages/SongDetailPage.tsx', import.meta.url), 'utf8')
   const songStoreSrc = readFileSync(new URL('../src/services/songStore.ts', import.meta.url), 'utf8')
   const accountSrc = readFileSync(new URL('../src/pages/AccountPage.tsx', import.meta.url), 'utf8')
-  assert.match(cardSrc, /onError=\{\(\) => setImgError\(true\)\}/)
+  assert.match(cardSrc, /onError=\{\(\) => setFailedCoverUrl\(song\.cover_url \|\| null\)\}/)
   assert.match(detailSrc, /onError=\{\(\) => setCoverImgError\(true\)\}/)
   assert.match(detailSrc, /canEditSong \? \([\s\S]*?handleCoverUpload/)
   assert.match(songStoreSrc, /record_storage_audit_event/)

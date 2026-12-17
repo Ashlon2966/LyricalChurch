@@ -1,3 +1,8 @@
+import {
+  ensureVerifiedCallerProfile,
+  formatForeignKeyViolationMessage,
+  type ProfileRecoveryClient,
+} from '../lib/profileRecovery.ts'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import {
   deleteSyncQueueItem,
@@ -50,7 +55,11 @@ export interface SyncRemoteExecutor {
 }
 
 export interface SyncSessionVerifier {
-  verifyUserSession: (expectedUserId: string) => Promise<{ valid: boolean; reason?: 'expired' | 'mismatch' | 'offline' }>
+  verifyUserSession: (expectedUserId: string) => Promise<{
+    valid: boolean
+    reason?: 'expired' | 'mismatch' | 'offline' | 'profile_missing' | 'permission' | 'database'
+    message?: string
+  }>
 }
 
 export interface SyncCoordinatorOptions {
@@ -123,7 +132,16 @@ export function classifySupabaseSyncError(err: unknown): {
     return { message, retryable: false, sessionExpired: false }
   }
 
-  if (code === '22P02' || code === '23502' || code === '23503' || code === '23505' || code === '23514' || status === 400 || status === 422) {
+  if (code === '23503') {
+    console.warn('[LyricalChurch Sync] PostgreSQL 23503 foreign key violation:', { code, status })
+    return {
+      message: formatForeignKeyViolationMessage(err),
+      retryable: false,
+      sessionExpired: false,
+    }
+  }
+
+  if (code === '22P02' || code === '23502' || code === '23505' || code === '23514' || status === 400 || status === 422) {
     return { message, retryable: false, sessionExpired: false }
   }
 
@@ -195,6 +213,16 @@ function buildPresentationUpdateFields(
     updated_by: authenticatedUserId,
   }
 
+  // Only send is_public when creating or when explicitly changed by the creator; preserve existing value on partial/collaborator updates
+  if ('isPublic' in p && p.isPublic !== undefined) {
+    const isCreatorOrNew = !existingRow || !existingRow.created_by || existingRow.created_by === authenticatedUserId
+    if (isCreatorOrNew) {
+      fields.is_public = Boolean(p.isPublic)
+    }
+  } else if (!existingRow) {
+    fields.is_public = false
+  }
+
   // Only send workspace_id / song_id if present in payload; preserve existing DB value when omitted
   if ('workspaceId' in p && p.workspaceId !== undefined) {
     fields.workspace_id = (p.workspaceId as string | null) ?? null
@@ -212,7 +240,7 @@ function buildPresentationUpdateFields(
 }
 
 const PRESENTATION_SELECT_COLS =
-  'id, title, updated_at, theme_config, header_footer_config, content_category, aspect_ratio, canvas_width, canvas_height, dimension_unit, workspace_id, song_id, created_by'
+  'id, title, updated_at, is_public, theme_config, header_footer_config, content_category, aspect_ratio, canvas_width, canvas_height, dimension_unit, workspace_id, song_id, created_by'
 
 async function checkUpdatedAtConflict(
   client: SyncSupabaseClient,
@@ -313,13 +341,44 @@ async function updateExistingPresentationWithoutCreatorOverwrite(
   return fetchPresentationUpdatedAtAfterWrite(client, op.recordId)
 }
 
+export type SyncSupabaseClientWithOptionalAuth = SyncSupabaseClient & {
+  auth?: ProfileRecoveryClient['auth']
+}
+
 export async function executeSupabaseSyncOperation(
   op: SyncOperationRecord,
-  injectedClient?: SyncSupabaseClient | null
+  injectedClient?: SyncSupabaseClientWithOptionalAuth | null
 ): Promise<SyncExecutionOutcome> {
-  const client = injectedClient ?? (supabase as unknown as SyncSupabaseClient | null)
+  const client = injectedClient ?? (supabase as unknown as SyncSupabaseClientWithOptionalAuth | null)
   if (!client) {
     return { status: 'error', message: 'Supabase not configured.', retryable: true }
+  }
+
+  if (!op.userId?.trim()) {
+    return {
+      status: 'error',
+      message: 'Missing operation owner identity. Refusing unauthenticated cloud write.',
+      retryable: false,
+      sessionExpired: false,
+    }
+  }
+
+  // When a live auth-capable client is supplied, verify caller identity matches op.userId
+  // and ensure public.profiles exists before submitting profile-referenced writes.
+  if (client.auth && typeof client.auth.getUser === 'function') {
+    const profileCheck = await ensureVerifiedCallerProfile(
+      client as unknown as ProfileRecoveryClient,
+      op.userId
+    )
+    if (!profileCheck.ok) {
+      if (profileCheck.reason === 'network' || profileCheck.reason === 'offline') {
+        return { status: 'error', message: profileCheck.message, retryable: true, sessionExpired: false }
+      }
+      if (profileCheck.reason === 'session_invalid') {
+        return { status: 'error', message: profileCheck.message, retryable: false, sessionExpired: true }
+      }
+      return { status: 'error', message: profileCheck.message, retryable: false, sessionExpired: false }
+    }
   }
 
   const p = op.payload
@@ -920,6 +979,26 @@ export class SyncCoordinator {
     if (genAtStart !== this.generation || this.activeUserId !== uid) return
 
     if (!sessionCheck.valid) {
+      if (
+        sessionCheck.reason === 'profile_missing' ||
+        sessionCheck.reason === 'permission' ||
+        sessionCheck.reason === 'database'
+      ) {
+        const items = (await this.storage.getAllForUser(uid)).filter(
+          (i) => i.userId === uid && i.status === 'pending'
+        )
+        const failureMsg =
+          sessionCheck.message ||
+          'Unable to verify your user profile on the server. Please refresh or sign in again.'
+        for (const item of items) {
+          await this.storage.put({
+            ...item,
+            status: 'failed',
+            nextRetryAt: null,
+            errorMessage: failureMsg,
+          })
+        }
+      }
       await this.refreshSnapshot(sessionCheck.reason === 'expired')
       return
     }
@@ -938,6 +1017,20 @@ export class SyncCoordinator {
       const stillValid = await this.sessionVerifier.verifyUserSession(uid)
       if (genAtStart !== this.generation || this.activeUserId !== uid) break
       if (!stillValid.valid) {
+        if (
+          stillValid.reason === 'profile_missing' ||
+          stillValid.reason === 'permission' ||
+          stillValid.reason === 'database'
+        ) {
+          await this.storage.put({
+            ...candidate,
+            status: 'failed',
+            nextRetryAt: null,
+            errorMessage:
+              stillValid.message ||
+              'Unable to verify your user profile on the server. Please sign in again.',
+          })
+        }
         await this.refreshSnapshot(stillValid.reason === 'expired')
         break
       }
@@ -1128,12 +1221,24 @@ export const appSyncCoordinator = new SyncCoordinator({
         if (!sessionRes.session?.access_token) {
           return { valid: false, reason: 'expired' }
         }
-        const { data: userRes, error } = await supabase.auth.getUser()
-        if (error || !userRes.user) {
-          return { valid: false, reason: 'expired' }
-        }
-        if (userRes.user.id !== expectedUserId) {
-          return { valid: false, reason: 'mismatch' }
+        const profileCheck = await ensureVerifiedCallerProfile(
+          supabase as unknown as ProfileRecoveryClient,
+          expectedUserId
+        )
+        if (!profileCheck.ok) {
+          if (profileCheck.reason === 'network' || profileCheck.reason === 'offline') {
+            return { valid: false, reason: 'offline', message: profileCheck.message }
+          }
+          if (profileCheck.reason === 'session_invalid') {
+            return { valid: false, reason: 'expired', message: profileCheck.message }
+          }
+          if (profileCheck.reason === 'mismatch') {
+            return { valid: false, reason: 'mismatch', message: profileCheck.message }
+          }
+          if (profileCheck.reason === 'permission') {
+            return { valid: false, reason: 'permission', message: profileCheck.message }
+          }
+          return { valid: false, reason: 'profile_missing', message: profileCheck.message }
         }
         return { valid: true }
       } catch {

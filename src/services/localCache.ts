@@ -110,14 +110,30 @@ export async function setCachedBibleTranslation(code: string, books: unknown[]):
   }
 }
 
-export async function saveStudioDraft(id: string, payload: unknown, userId: string): Promise<void> {
+export interface LocalCacheWriteResult {
+  ok: boolean
+  error?: string
+}
+
+export async function saveStudioDraft(
+  id: string,
+  payload: unknown,
+  userId: string
+): Promise<LocalCacheWriteResult> {
+  if (!userId) {
+    return { ok: false, error: 'Authentication required to save local drafts.' }
+  }
   const db = getDb()
-  if (!db || !userId) return
+  if (!db) {
+    return { ok: false, error: 'IndexedDB storage is unavailable in this environment.' }
+  }
   try {
     const scopedKey = `${userId}:${id}`
     await (await db).put('studioDrafts', { id: scopedKey, userId, payload, updatedAt: Date.now() })
-  } catch {
-    // Ignore quota errors
+    return { ok: true }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Browser local storage quota exceeded or write failed.'
+    return { ok: false, error: msg }
   }
 }
 
@@ -146,6 +162,37 @@ export async function listStudioDrafts(
   }
 }
 
+export async function deleteStudioDraft(
+  id: string,
+  userId: string
+): Promise<LocalCacheWriteResult> {
+  if (!userId || !id) {
+    return { ok: false, error: 'Authentication and presentation ID are required to delete drafts.' }
+  }
+  const db = getDb()
+  if (!db) {
+    return { ok: false, error: 'IndexedDB storage is unavailable in this environment.' }
+  }
+  try {
+    const conn = await db
+    const scopedKey = `${userId}:${id}`
+    const existing = await conn.get('studioDrafts', scopedKey)
+    if (existing && existing.userId !== userId) {
+      return { ok: false, error: 'Access denied deleting another user draft.' }
+    }
+    if (existing) {
+      await conn.delete('studioDrafts', scopedKey)
+    }
+    await conn.delete('bibleLocalState', `lyricalchurch:${userId}:studio_versions:${id}`)
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not delete local presentation draft.',
+    }
+  }
+}
+
 export async function getBibleLocalKV<T>(key: string): Promise<T | null> {
   const db = getDb()
   if (!db) return null
@@ -157,13 +204,17 @@ export async function getBibleLocalKV<T>(key: string): Promise<T | null> {
   }
 }
 
-export async function setBibleLocalKV(key: string, value: unknown): Promise<void> {
+export async function setBibleLocalKV(key: string, value: unknown): Promise<LocalCacheWriteResult> {
   const db = getDb()
-  if (!db) return
+  if (!db) {
+    return { ok: false, error: 'IndexedDB storage is unavailable in this environment.' }
+  }
   try {
     await (await db).put('bibleLocalState', value, key)
-  } catch {
-    // Ignore quota errors
+    return { ok: true }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Browser local storage quota exceeded or write failed.'
+    return { ok: false, error: msg }
   }
 }
 

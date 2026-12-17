@@ -136,6 +136,13 @@ test('Phase 7.1 Tauri v2 configuration, minimal capabilities, PWA separation, an
   assert.equal(mainTsx.includes("navigator.serviceWorker.register('/sw.js')"), true)
 
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'))
+  const cargoToml = fs.readFileSync(path.join(root, 'src-tauri/Cargo.toml'), 'utf8')
+  assert.equal(pkg.version, '1.0.0')
+  assert.equal(lock.version, '1.0.0')
+  assert.equal(lock.packages?.['']?.version, '1.0.0')
+  assert.equal(conf.version, '1.0.0')
+  assert.match(cargoToml, /^version\s*=\s*"1\.0\.0"/m)
   assert.equal(pkg.scripts['desktop:dev'], 'tauri dev')
   assert.equal(pkg.scripts['desktop:build'], 'tauri build')
   assert.equal(pkg.scripts['desktop:build:windows'], 'tauri build --target x86_64-pc-windows-msvc')

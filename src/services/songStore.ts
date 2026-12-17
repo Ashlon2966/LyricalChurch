@@ -22,25 +22,77 @@ export interface NewSongPayload {
   bible_references: string
   description?: string
   youtube_url?: string
+  cover_url?: string
+  cover_attribution?: string
   lyricsText?: string
   chordProText?: string
   credits?: string
   copyright_info?: string
 }
 
-export async function listSongsUnified(userId?: string | null): Promise<Song[]> {
+export type SongSortMode = 'popularity' | 'recent' | 'updated' | 'title_asc' | 'title_desc'
+
+export interface SongQueryClient {
+  from: (table: string) => {
+    select: (columns: string) => {
+      order: (
+        col: string,
+        opts?: { ascending?: boolean }
+      ) => {
+        range: (from: number, to: number) => Promise<{ data: unknown[] | null; error: unknown }>
+      }
+      eq: (col: string, val: unknown) => {
+        maybeSingle: () => Promise<{ data: unknown | null; error: unknown }>
+        order?: (col: string, opts?: { ascending?: boolean }) => Promise<{ data: unknown[] | null; error: unknown }>
+        limit?: (n: number) => { maybeSingle: () => Promise<{ data: unknown | null; error: unknown }> }
+      }
+    }
+  }
+}
+
+export function sortSongsList(songs: Song[], sort: SongSortMode): Song[] {
+  const list = [...songs]
+  if (sort === 'recent') {
+    return list.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
+  }
+  if (sort === 'updated') {
+    return list.sort((a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''))
+  }
+  if (sort === 'title_asc') {
+    return list.sort((a, b) => a.title.localeCompare(b.title))
+  }
+  if (sort === 'title_desc') {
+    return list.sort((a, b) => b.title.localeCompare(a.title))
+  }
+  return list.sort((a, b) => b.popularity_score - a.popularity_score)
+}
+
+export async function listSongsUnified(
+  userId?: string | null,
+  options: { pageSize?: number; maxRows?: number; client?: SongQueryClient | null } = {}
+): Promise<Song[]> {
   const localKey = userScopedKey(userId, 'local_songs')
   const localAdded = localKey ? ((await getBibleLocalKV<Song[]>(localKey)) ?? []) : []
-  let cloudSongs: Song[] = []
+  const cloudSongs: Song[] = []
+  const client = options.client !== undefined ? options.client : (supabase as unknown as SongQueryClient | null)
 
-  if (supabase) {
+  if (client) {
+    const pageSize = Math.max(25, options.pageSize ?? 200)
+    const maxRows = Math.max(pageSize, options.maxRows ?? 1000)
     try {
-      const { data, error } = await supabase
-        .from('songs')
-        .select('*')
-        .order('popularity_score', { ascending: false })
-        .limit(120)
-      if (!error && data) cloudSongs = data as Song[]
+      let from = 0
+      while (from < maxRows) {
+        const to = Math.min(from + pageSize - 1, maxRows - 1)
+        const { data, error } = await client
+          .from('songs')
+          .select('*')
+          .order('popularity_score', { ascending: false })
+          .range(from, to)
+        if (error || !data || data.length === 0) break
+        cloudSongs.push(...(data as Song[]))
+        if (data.length < pageSize) break
+        from += pageSize
+      }
     } catch {
       // Fallback cleanly to public seed + user-scoped local songs
     }
@@ -51,33 +103,43 @@ export async function listSongsUnified(userId?: string | null): Promise<Song[]> 
   for (const s of cloudSongs) bySlug.set(s.slug || s.id, s)
   for (const s of localAdded) bySlug.set(s.slug || s.id, s)
 
-  return Array.from(bySlug.values()).sort((a, b) => b.popularity_score - a.popularity_score)
+  return sortSongsList(Array.from(bySlug.values()), 'popularity')
 }
 
 export async function getSongDetailUnified(
   idOrSlug: string,
-  userId?: string | null
+  userId?: string | null,
+  options: { client?: SongQueryClient | null } = {}
 ): Promise<{
   song: Song | null
   sections: LyricSection[]
   chordPro: string
   chordKey: string
 }> {
-  const all = await listSongsUnified(userId)
-  const song = all.find((s) => s.id === idOrSlug || s.slug === idOrSlug) ?? null
+  const localKey = userScopedKey(userId, 'local_songs')
+  const localAdded = localKey ? ((await getBibleLocalKV<Song[]>(localKey)) ?? []) : []
+  const localMatch = localAdded.find((s) => s.id === idOrSlug || s.slug === idOrSlug) ?? null
+  const seedMatch = SEED_SONGS.find((s) => s.id === idOrSlug || s.slug === idOrSlug) ?? null
+  const client = options.client !== undefined ? options.client : (supabase as unknown as SongQueryClient | null)
 
-  if (!song && supabase) {
+  let cloudMatch: Song | null = null
+  if (client) {
     try {
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(idOrSlug)
-      const { data } = await supabase.from('songs').select('*').eq(isUuid ? 'id' : 'slug', idOrSlug).maybeSingle()
-      if (data) {
-        return getSongDetailUnified((data as Song).slug, userId)
+      const { data, error } = await client
+        .from('songs')
+        .select('*')
+        .eq(isUuid ? 'id' : 'slug', idOrSlug)
+        .maybeSingle()
+      if (!error && data) {
+        cloudMatch = data as Song
       }
     } catch {
-      // ignore
+      // Fallback to seed/local match without recursing
     }
   }
 
+  const song = localMatch ?? cloudMatch ?? seedMatch ?? null
   if (!song) return { song: null, sections: [], chordPro: '', chordKey: 'C' }
 
   const lyrKey = userScopedKey(userId, 'local_lyrics')
@@ -91,7 +153,7 @@ export async function getSongDetailUnified(
   let chordPro = localChordsMap[song.id]?.chordPro ?? localChordsMap[song.slug]?.chordPro ?? ''
   let chordKey = localChordsMap[song.id]?.key ?? localChordsMap[song.slug]?.key ?? song.original_key ?? 'C'
 
-  if (supabase) {
+  if (client && supabase && options.client === undefined) {
     try {
       if (sections.length === 0) {
         const { data: secData } = await supabase
@@ -157,7 +219,8 @@ export async function createSongUnified(
     occasion_tags: ['Sunday Worship'],
     bible_references: payload.bible_references.trim(),
     description: payload.description?.trim() || '',
-    cover_url: '',
+    cover_url: payload.cover_url?.trim() || '',
+    cover_attribution: payload.cover_attribution?.trim() || '',
     youtube_url: payload.youtube_url?.trim() || '',
     youtube_videos: payload.youtube_url?.trim() ? [{ label: 'Original', url: payload.youtube_url.trim() }] : [],
     credits: payload.credits?.trim() || '',
@@ -193,6 +256,8 @@ export async function createSongUnified(
         category_name: newSong.category_name,
         bible_references: newSong.bible_references,
         description: newSong.description,
+        cover_url: newSong.cover_url,
+        cover_attribution: newSong.cover_attribution,
         youtube_url: newSong.youtube_url,
         youtube_videos: newSong.youtube_videos,
         has_lyrics: hasLyrics,
@@ -394,7 +459,13 @@ export async function listTemplatesUnified(): Promise<Template[]> {
       // fallback
     }
   }
-  return cloud.length > 0 ? cloud : SEED_TEMPLATES
+  if (cloud.length === 0) return SEED_TEMPLATES
+  const byId = new Map<string, Template>()
+  for (const t of cloud) byId.set(t.id, t)
+  for (const seed of SEED_TEMPLATES) {
+    if (!byId.has(seed.id)) byId.set(seed.id, seed)
+  }
+  return Array.from(byId.values())
 }
 
 export async function listCollectionsUnified(userId?: string | null): Promise<Collection[]> {

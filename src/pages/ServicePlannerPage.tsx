@@ -14,7 +14,10 @@ import {
 } from 'lucide-react'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { useToast } from '../contexts/ToastContext'
+import { validateRequiredText } from '../lib/formValidation'
 import { supabase } from '../lib/supabase'
+import { formatSaveOutcomeMessage, isQuotaExceededError } from '../lib/toastMessages'
 import { WORSHIP_OCCASIONS } from '../lib/utils'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
 import { persistDeck } from '../services/studioStore'
@@ -86,6 +89,7 @@ function createStarterPlan(): ServicePlanDraft {
 
 export function ServicePlannerPage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const navigate = useNavigate()
   const [plans, setPlans] = useState<ServicePlanDraft[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -213,39 +217,83 @@ export function ServicePlannerPage() {
 
   const handleSave = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (!activePlan || !user?.id) return
+    if (!activePlan || !user?.id || saving) return
+    const titleCheck = validateRequiredText(activePlan.title, 'Service plan title', {
+      minLength: 1,
+      maxLength: 160,
+    })
+    if (!titleCheck.ok) {
+      const msg = titleCheck.error || 'Service plan title is required.'
+      setNotice(msg)
+      showToast(msg, 'error')
+      return
+    }
+    const sanitizedPlan = { ...activePlan, title: titleCheck.value }
+    const nextPlans = plans.map((p) => (p.id === activePlan.id ? sanitizedPlan : p))
     setSaving(true)
     const scope = user.id
-    await setBibleLocalKV(`service_plans:${scope}`, plans)
+    const cacheRes = await setBibleLocalKV(`service_plans:${scope}`, nextPlans)
+    if (!cacheRes.ok) {
+      const outcome = formatSaveOutcomeMessage({
+        savedLocally: false,
+        localError: cacheRes.error || (isQuotaExceededError(cacheRes.error) ? 'QuotaExceededError' : null),
+        itemLabel: 'Service plan',
+      })
+      setNotice(outcome.text)
+      showToast(outcome.text, 'error')
+      setSaving(false)
+      return
+    }
+    setPlans(nextPlans)
 
     const syncRes = await appSyncCoordinator.enqueueOperation({
       userId: user.id,
       entityType: 'service_plan',
-      recordId: activePlan.id,
+      recordId: sanitizedPlan.id,
       operationType: 'upsert',
-      baseUpdatedAt: activePlan.remoteUpdatedAt ?? null,
+      baseUpdatedAt: sanitizedPlan.remoteUpdatedAt ?? null,
       payload: {
-        title: activePlan.title,
-        serviceDate: activePlan.serviceDate || null,
-        occasion: activePlan.occasion,
-        items: activePlan.items,
+        title: sanitizedPlan.title,
+        serviceDate: sanitizedPlan.serviceDate || null,
+        occasion: sanitizedPlan.occasion,
+        items: sanitizedPlan.items,
       },
     })
 
     if (syncRes.syncedImmediately) {
       const nowIso = new Date().toISOString()
-      const updated = plans.map((p) => (p.id === activePlan.id ? { ...p, remoteUpdatedAt: nowIso } : p))
+      const updated = nextPlans.map((p) =>
+        p.id === sanitizedPlan.id ? { ...p, remoteUpdatedAt: nowIso } : p
+      )
       setPlans(updated)
       await setBibleLocalKV(`service_plans:${scope}`, updated)
-      setNotice('Service plan synced to cloud.')
+      const outcome = formatSaveOutcomeMessage({
+        savedLocally: true,
+        syncedToCloud: true,
+        itemLabel: 'Service plan',
+      })
+      setNotice(outcome.text)
+      showToast(outcome.text, 'success')
     } else if (syncRes.conflict) {
-      setNotice('Sync conflict detected — resolve via header sync status.')
+      const outcome = formatSaveOutcomeMessage({
+        savedLocally: true,
+        conflict: true,
+        itemLabel: 'Service plan',
+      })
+      setNotice(outcome.text)
+      showToast(outcome.text, 'warning')
     } else {
-      setNotice('Saved locally — will sync automatically when online.')
+      const outcome = formatSaveOutcomeMessage({
+        savedLocally: true,
+        queued: true,
+        itemLabel: 'Service plan',
+      })
+      setNotice(outcome.text)
+      showToast(outcome.text, 'info')
     }
 
     setSaving(false)
-    setTimeout(() => setNotice(null), 3000)
+    setTimeout(() => setNotice(null), 3500)
   }
 
   const addItem = (itemType: ServiceItemType) => {

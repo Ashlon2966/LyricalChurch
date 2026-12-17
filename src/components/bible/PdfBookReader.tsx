@@ -52,12 +52,31 @@ export function PdfBookReader({
 
   const leftCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const rightCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const renderTasksRef = useRef<Array<{ cancel: () => void }>>([])
+  const activeDocRef = useRef<(PDFDocumentProxy & { destroy?: () => Promise<void> }) | null>(null)
+
+  const cancelRenderTasks = () => {
+    for (const rt of renderTasksRef.current) {
+      try {
+        rt.cancel()
+      } catch {
+        // ignore cancellation cleanup errors
+      }
+    }
+    renderTasksRef.current = []
+  }
 
   useEffect(() => {
     let cancelled = false
     setLoadingDoc(true)
     setError(null)
     setLoadProgress(0)
+    cancelRenderTasks()
+    if (activeDocRef.current) {
+      void activeDocRef.current.destroy?.().catch(() => {})
+      activeDocRef.current = null
+      setPdfDoc(null)
+    }
 
     const task = pdfjsLib.getDocument({ url: pdfUrl })
     task.onProgress = (p: { loaded: number; total: number }) => {
@@ -67,13 +86,19 @@ export function PdfBookReader({
     }
 
     task.promise
-      .then(async (doc) => {
-        if (cancelled) return
+      .then(async (rawDoc) => {
+        const doc = rawDoc as PDFDocumentProxy & { destroy?: () => Promise<void> }
+        if (cancelled) {
+          void doc.destroy?.().catch(() => {})
+          return
+        }
+        activeDocRef.current = doc
         setPdfDoc(doc)
         setNumPages(doc.numPages)
         const scope = user?.id ? `${editionId}:${user.id}` : editionId
         const savedPage = await getBibleLocalKV<number>(`pdf_last_page:${scope}`)
         const savedBm = await getBibleLocalKV<number[]>(`pdf_bookmarks:${scope}`)
+        if (cancelled) return
         if (savedBm) setBookmarks(savedBm)
         if (savedPage && savedPage >= 1 && savedPage <= doc.numPages) {
           setPageNum(savedPage)
@@ -94,13 +119,19 @@ export function PdfBookReader({
 
     return () => {
       cancelled = true
+      cancelRenderTasks()
       void task.destroy()
+      if (activeDocRef.current) {
+        void activeDocRef.current.destroy?.().catch(() => {})
+        activeDocRef.current = null
+      }
     }
   }, [pdfUrl, editionId, user?.id])
 
   useEffect(() => {
     if (!pdfDoc) return
     let cancelled = false
+    cancelRenderTasks()
     setRendering(true)
     const scope = user?.id ? `${editionId}:${user.id}` : editionId
     void setBibleLocalKV(`pdf_last_page:${scope}`, pageNum)
@@ -120,7 +151,10 @@ export function PdfBookReader({
       if (!ctx) return ''
       canvas.width = Math.floor(viewport.width)
       canvas.height = Math.floor(viewport.height)
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise
+      const renderTask = page.render({ canvasContext: ctx, viewport, canvas })
+      renderTasksRef.current.push(renderTask)
+      await renderTask.promise
+      if (cancelled) return ''
       const textContent = await page.getTextContent()
       return textContent.items
         .map((it) => ('str' in it ? it.str : ''))
@@ -133,11 +167,16 @@ export function PdfBookReader({
       try {
         const text1 = await renderPageToCanvas(pageNum, leftCanvasRef.current)
         let text2 = ''
-        if (mode === 'book' && pageNum + 1 <= pdfDoc.numPages) {
+        if (!cancelled && mode === 'book' && pageNum + 1 <= pdfDoc.numPages) {
           text2 = await renderPageToCanvas(pageNum + 1, rightCanvasRef.current)
         }
         if (!cancelled) {
           setExtractedText([text1, text2].filter(Boolean).join('\n\n'))
+        }
+      } catch (err) {
+        const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : ''
+        if (!cancelled && name !== 'RenderingCancelledException') {
+          setError(err instanceof Error ? err.message : 'Unable to render PDF page.')
         }
       } finally {
         if (!cancelled) setRendering(false)
@@ -146,6 +185,7 @@ export function PdfBookReader({
 
     return () => {
       cancelled = true
+      cancelRenderTasks()
     }
   }, [pdfDoc, pageNum, zoom, mode, editionId, user?.id])
 

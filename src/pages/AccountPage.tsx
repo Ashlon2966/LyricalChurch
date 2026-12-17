@@ -1,25 +1,32 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   Bell,
   Camera,
   CheckCircle2,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Loader2,
   LogOut,
+  Mail,
   Plus,
+  RefreshCw,
   Save,
   Shield,
   ShieldAlert,
+  Sliders,
   Trash2,
   UserCircle2,
 } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../contexts/ThemeContext'
+import { useToast } from '../contexts/ToastContext'
+import { validateEmailChangeInputs, validatePasswordPair } from '../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { DEFAULT_MINISTRIES } from '../lib/utils'
 import {
@@ -27,7 +34,23 @@ import {
   INTERNATIONAL_PHONE_CODES,
   saveOwnCreatorContacts,
 } from '../services/communityStore'
+import {
+  buildUserScopedKey,
+  estimateCacheUsageMB,
+  getBibleLocalKV,
+  listStudioDrafts,
+} from '../services/localCache'
+import { appSyncCoordinator, type SyncSnapshot } from '../services/syncEngine'
 import type { CreatorContacts, NotificationPreferences, ThemeMode } from '../types/database'
+
+type AccountSection = 'profile' | 'security' | 'preferences' | 'data'
+
+const ACCOUNT_SECTIONS: Array<{ id: AccountSection; label: string }> = [
+  { id: 'profile', label: 'Profile' },
+  { id: 'security', label: 'Account Security' },
+  { id: 'preferences', label: 'Preferences' },
+  { id: 'data', label: 'Data & Storage' },
+]
 
 const DEFAULT_NOTIF_PREFS: NotificationPreferences = {
   song_suggestions: true,
@@ -47,8 +70,16 @@ export function AccountPage() {
     signOut,
     updateProfile,
     updatePassword,
+    requestEmailChange,
   } = useAuth()
   const { theme, setTheme } = useTheme()
+  const { showToast } = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawSection = searchParams.get('section')
+  const activeSection: AccountSection =
+    rawSection === 'security' || rawSection === 'preferences' || rawSection === 'data'
+      ? rawSection
+      : 'profile'
 
   const [fullName, setFullName] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -83,9 +114,45 @@ export function AccountPage() {
   const [savingContacts, setSavingContacts] = useState(false)
 
   const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [passwordSaving, setPasswordSaving] = useState(false)
+
+  const [newEmail, setNewEmail] = useState('')
+  const [confirmNewEmail, setConfirmNewEmail] = useState('')
+  const [emailSaving, setEmailSaving] = useState(false)
+  const [pendingEmailChangeTo, setPendingEmailChangeTo] = useState<string | null>(null)
+
   const [saving, setSaving] = useState(false)
+  const [savingPreferences, setSavingPreferences] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
+  const [exportingData, setExportingData] = useState(false)
+  const [storageStats, setStorageStats] = useState<{ usedMB: number; quotaMB: number } | null>(null)
+  const [syncState, setSyncState] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+
+  useEffect(() => {
+    const unsubscribe = appSyncCoordinator.subscribe(setSyncState)
+    return unsubscribe
+  }, [])
+
+  useEffect(() => {
+    if (!user?.id) return
+    let active = true
+    void estimateCacheUsageMB().then((stats) => {
+      if (active) setStorageStats(stats)
+    })
+    return () => {
+      active = false
+    }
+  }, [user?.id, syncState.lastSyncedAt])
+
+  useEffect(() => {
+    if (!rawSection) return
+    const target = document.getElementById(activeSection)
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [activeSection, rawSection])
 
   useEffect(() => {
     if (profile) {
@@ -163,8 +230,11 @@ export function AccountPage() {
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault()
+    if (saving) return
     if (isSuspended) {
-      setFeedback({ type: 'err', text: 'Suspended accounts cannot modify profile settings.' })
+      const msg = 'Suspended accounts cannot modify profile settings.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
     const cleanUsername = username
@@ -172,20 +242,22 @@ export function AccountPage() {
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '')
     if (cleanUsername && (cleanUsername.length < 3 || cleanUsername.length > 36)) {
-      setFeedback({ type: 'err', text: 'Username must be 3–36 characters using letters, numbers, hyphens, or underscores.' })
+      const msg = 'Username must be 3–36 characters using letters, numbers, hyphens, or underscores.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
 
     setSaving(true)
     setFeedback(null)
     const res = await updateProfile({
-      full_name: fullName,
-      display_name: displayName,
+      full_name: fullName.trim(),
+      display_name: displayName.trim(),
       username: cleanUsername || null,
       country_region: countryRegion.trim(),
-      church_name: churchName,
-      role_title: roleTitle,
-      bio,
+      church_name: churchName.trim(),
+      role_title: roleTitle.trim(),
+      bio: bio.trim(),
       ministry_interests: ministryInterests,
       notification_prefs: notifPrefs,
       is_public: isPublic,
@@ -193,37 +265,85 @@ export function AccountPage() {
       preferred_language: preferredLanguage,
     })
     setSaving(false)
-    if (res.error) setFeedback({ type: 'err', text: res.error })
-    else setFeedback({ type: 'ok', text: 'Profile, ministry interests, and preferences saved.' })
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error })
+      showToast(res.error, 'error')
+    } else {
+      const msg = 'Profile and privacy settings saved.'
+      setFeedback({ type: 'ok', text: msg })
+      showToast(msg, 'success')
+    }
+  }
+
+  const handleSavePreferences = async (e: FormEvent) => {
+    e.preventDefault()
+    if (savingPreferences) return
+    if (isSuspended) {
+      const msg = 'Suspended accounts cannot save cloud preferences.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
+      return
+    }
+    setSavingPreferences(true)
+    setFeedback(null)
+    const res = await updateProfile({
+      notification_prefs: notifPrefs,
+      preferred_theme: theme,
+      preferred_language: preferredLanguage,
+    })
+    setSavingPreferences(false)
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error })
+      showToast(res.error, 'error')
+    } else {
+      const msg = 'Theme, language, and notification preferences saved.'
+      setFeedback({ type: 'ok', text: msg })
+      showToast(msg, 'success')
+    }
   }
 
   const handleSaveContacts = async (e: FormEvent) => {
     e.preventDefault()
+    if (savingContacts) return
     if (isSuspended) {
-      setFeedback({ type: 'err', text: 'Suspended accounts cannot modify contact details.' })
+      const msg = 'Suspended accounts cannot modify contact details.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
     setSavingContacts(true)
     setFeedback(null)
     const res = await saveOwnCreatorContacts(user.id, contacts)
     setSavingContacts(false)
-    if (res.error) setFeedback({ type: 'err', text: res.error })
-    else setFeedback({ type: 'ok', text: 'Creator contact preferences updated.' })
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error })
+      showToast(res.error, 'error')
+    } else {
+      const msg = 'Creator contact preferences updated.'
+      setFeedback({ type: 'ok', text: msg })
+      showToast(msg, 'success')
+    }
   }
 
   const handleAvatarUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (!file || !supabase) return
+    if (!file || !supabase || uploadingAvatar) return
     if (isSuspended) {
-      setFeedback({ type: 'err', text: 'Suspended accounts cannot upload or modify profile images.' })
+      const msg = 'Suspended accounts cannot upload or modify profile images.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
     if (!file.type.startsWith('image/')) {
-      setFeedback({ type: 'err', text: 'Please select a valid image file (PNG, JPG, WEBP, GIF).' })
+      const msg = 'Please select a valid image file (PNG, JPG, WEBP, GIF).'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
     if (file.size > 5 * 1024 * 1024) {
-      setFeedback({ type: 'err', text: 'Profile image must be 5 MB or smaller.' })
+      const msg = 'Profile image must be 5 MB or smaller.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
       return
     }
     setUploadingAvatar(true)
@@ -244,24 +364,107 @@ export function AccountPage() {
       const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path)
       const res = await updateProfile({ avatar_url: pub.publicUrl })
       if (res.error) throw new Error(res.error)
-      setFeedback({ type: 'ok', text: 'Profile picture updated.' })
+      const msg = 'Profile picture updated.'
+      setFeedback({ type: 'ok', text: msg })
+      showToast(msg, 'success')
     } catch (err) {
-      setFeedback({ type: 'err', text: getSupabaseErrorMessage(err, 'Avatar upload failed.') })
+      const msg = getSupabaseErrorMessage(err, 'Avatar upload failed.')
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
     } finally {
       setUploadingAvatar(false)
     }
   }
 
+  const handleEmailChange = async (e: FormEvent) => {
+    e.preventDefault()
+    if (emailSaving) return
+    const check = validateEmailChangeInputs(user.email, newEmail, confirmNewEmail)
+    if (!check.ok) {
+      const msg = check.error || 'Please check your email inputs.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
+      return
+    }
+    setEmailSaving(true)
+    setFeedback(null)
+    const res = await requestEmailChange(check.value)
+    setEmailSaving(false)
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error })
+      showToast(res.error, 'error')
+      return
+    }
+    setPendingEmailChangeTo(check.value)
+    setNewEmail('')
+    setConfirmNewEmail('')
+    const msg = `Confirmation email sent to ${check.value}. Your login email updates once confirmed.`
+    setFeedback({ type: 'ok', text: msg })
+    showToast(msg, 'info')
+  }
+
   const handlePasswordChange = async (e: FormEvent) => {
     e.preventDefault()
-    setSaving(true)
+    if (passwordSaving) return
+    const pwCheck = validatePasswordPair(newPassword, confirmPassword, 6)
+    if (!pwCheck.ok) {
+      const msg = pwCheck.error || 'Invalid password.'
+      setFeedback({ type: 'err', text: msg })
+      showToast(msg, 'error')
+      return
+    }
+    setPasswordSaving(true)
     setFeedback(null)
     const res = await updatePassword(newPassword)
-    setSaving(false)
-    if (res.error) setFeedback({ type: 'err', text: res.error })
-    else {
+    setPasswordSaving(false)
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error })
+      showToast(res.error, 'error')
+    } else {
       setNewPassword('')
-      setFeedback({ type: 'ok', text: 'Password updated successfully.' })
+      setConfirmPassword('')
+      const msg = 'Password updated successfully.'
+      setFeedback({ type: 'ok', text: msg })
+      showToast(msg, 'success')
+    }
+  }
+
+  const handleExportAccountData = async () => {
+    if (exportingData) return
+    setExportingData(true)
+    try {
+      const drafts = await listStudioDrafts(user.id)
+      const [bibleNotes, bibleHighlights, bibleBookmarks, journalEntries, servicePlans] =
+        await Promise.all([
+          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:notes') || ''),
+          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:highlights') || ''),
+          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'bible:bookmarks') || ''),
+          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'journal') || ''),
+          getBibleLocalKV<unknown[]>(buildUserScopedKey(user.id, 'service-plans') || ''),
+        ])
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        accountId: user.id,
+        profile,
+        presentationDrafts: drafts,
+        bibleNotes: bibleNotes ?? [],
+        bibleHighlights: bibleHighlights ?? [],
+        bibleBookmarks: bibleBookmarks ?? [],
+        journalEntries: journalEntries ?? [],
+        servicePlans: servicePlans ?? [],
+      }
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `lyricalchurch-account-backup-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      showToast('Account data exported to JSON file.', 'success')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not export account data.'), 'error')
+    } finally {
+      setExportingData(false)
     }
   }
 
@@ -271,7 +474,7 @@ export function AccountPage() {
         <div>
           <h1 className="text-2xl font-bold">My Account</h1>
           <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-            Manage your ministry profile, profile picture, theme preference, and account security.
+            Manage your ministry profile, account security, app preferences, and local/cloud storage.
           </p>
         </div>
         <button
@@ -283,6 +486,33 @@ export function AccountPage() {
           Sign Out
         </button>
       </div>
+
+      {/* Section Navigation */}
+      <nav aria-label="Account sections" className="flex flex-wrap gap-2">
+        {ACCOUNT_SECTIONS.map((sec) => {
+          const active = activeSection === sec.id
+          return (
+            <button
+              key={sec.id}
+              type="button"
+              onClick={() => {
+                setSearchParams({ section: sec.id })
+                const el = document.getElementById(sec.id)
+                if (el && typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+              }}
+              className={`rounded-xl px-3.5 py-2 text-xs font-semibold border transition ${
+                active
+                  ? 'bg-[#7041A5] border-[#7041A5] text-white'
+                  : 'border-[var(--lc-border)] bg-[var(--lc-surface)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6] hover:text-[var(--lc-text)]'
+              }`}
+            >
+              {sec.label}
+            </button>
+          )
+        })}
+      </nav>
 
       {isSuspended ? (
         <div className="rounded-2xl border border-red-500/40 bg-red-500/10 p-4 flex items-start gap-3 text-xs text-red-200">
@@ -379,30 +609,17 @@ export function AccountPage() {
             </div>
           </div>
 
-          <div className="pt-3 border-t border-[var(--lc-border)] space-y-2 text-xs">
-            <p className="font-semibold">Theme Mode</p>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => setTheme(t)}
-                  className={`rounded-lg py-1.5 capitalize font-medium border transition ${
-                    theme === t
-                      ? 'bg-[#7041A5] border-[#7041A5] text-white'
-                      : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
-                  }`}
-                >
-                  {t}
-                </button>
-              ))}
-            </div>
+          <div className="pt-3 border-t border-[var(--lc-border)] space-y-1.5 text-[11px] text-[var(--lc-text-muted)]">
+            <p className="font-semibold text-[var(--lc-text)]">Account Privacy</p>
+            <p>
+              Your authentication email is kept private and is never published automatically on your creator profile.
+            </p>
           </div>
         </div>
 
-        {/* Profile Form & Password */}
+        {/* Organized Account Sections */}
         <div className="lg:col-span-2 space-y-6">
-          <form onSubmit={handleSaveProfile} className="lc-card p-6 space-y-4">
+          <form id="profile" onSubmit={handleSaveProfile} className="lc-card p-6 space-y-4 scroll-mt-24">
             <h2 className="font-bold text-base">Profile & Privacy Settings</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1">
@@ -488,68 +705,6 @@ export function AccountPage() {
                   )
                 })}
               </div>
-            </div>
-
-            <div className="space-y-2 pt-2 border-t border-[var(--lc-border)]">
-              <p className="text-xs font-semibold flex items-center gap-1.5">
-                <Bell className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                Notification Preferences
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.song_suggestions}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, song_suggestions: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Suggested edits on my songs</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.suggestion_decisions}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, suggestion_decisions: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Accepted / rejected suggestions</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notifPrefs.content_likes}
-                    onChange={(e) =>
-                      setNotifPrefs((prev) => ({ ...prev, content_likes: e.target.checked }))
-                    }
-                    className="rounded accent-[#7041A5]"
-                  />
-                  <span>Likes on my public contributions</span>
-                </label>
-                <span className="text-[11px] text-[var(--lc-text-muted)] self-center">
-                  Admin moderation & security alerts stay enabled.
-                </span>
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Preferred Language</label>
-              <select
-                value={preferredLanguage}
-                onChange={(e) => setPreferredLanguage(e.target.value)}
-                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
-              >
-                {['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'German'].map(
-                  (lang) => (
-                    <option key={lang} value={lang}>
-                      {lang}
-                    </option>
-                  )
-                )}
-              </select>
             </div>
 
             <div className="space-y-1">
@@ -843,30 +998,299 @@ export function AccountPage() {
             </button>
           </form>
 
-          <form onSubmit={handlePasswordChange} className="lc-card p-6 space-y-4">
-            <h2 className="font-bold text-base flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-[#8B5CF6]" />
-              Change Password
-            </h2>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <input
-                type="password"
-                minLength={6}
-                required
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Enter new password (min 6 characters)"
-                className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
-              />
+          {/* Account Security: Separate Email Change & Password Change */}
+          <div id="security" className="lc-card p-6 space-y-6 scroll-mt-24">
+            <div className="space-y-1">
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#8B5CF6]" />
+                Account Security
+              </h2>
+              <p className="text-xs text-[var(--lc-text-muted)]">
+                Current login email: <span className="font-semibold text-[var(--lc-text)]">{user.email}</span>
+              </p>
+            </div>
+
+            <form onSubmit={handleEmailChange} className="space-y-3 border-t border-[var(--lc-border)] pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--lc-text-muted)] flex items-center gap-1.5">
+                  <Mail className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                  Change Login Email
+                </h3>
+              </div>
+              {pendingEmailChangeTo ? (
+                <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+                  Confirmation pending for <span className="font-semibold">{pendingEmailChangeTo}</span>. Open the confirmation link sent to your email to finalize the update. Your current login email remains active until confirmed.
+                </div>
+              ) : null}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="account-new-email" className="text-xs font-medium">
+                    New Email Address
+                  </label>
+                  <input
+                    id="account-new-email"
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="new-email@church.org"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="account-confirm-email" className="text-xs font-medium">
+                    Confirm New Email
+                  </label>
+                  <input
+                    id="account-confirm-email"
+                    type="email"
+                    required
+                    value={confirmNewEmail}
+                    onChange={(e) => setConfirmNewEmail(e.target.value)}
+                    placeholder="Re-enter new email"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
+                  />
+                </div>
+              </div>
               <button
                 type="submit"
-                disabled={saving}
-                className="rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-4 py-2 text-xs font-semibold text-[#C4A5FF] transition"
+                disabled={emailSaving}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-4 py-2 text-xs font-semibold text-[#C4A5FF] transition disabled:opacity-50"
               >
-                Update Password
+                {emailSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
+                Send Email Change Confirmation
+              </button>
+            </form>
+
+            <form onSubmit={handlePasswordChange} className="space-y-3 border-t border-[var(--lc-border)] pt-4">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--lc-text-muted)] flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Change Password
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="account-new-password" className="text-xs font-medium">
+                    New Password
+                  </label>
+                  <input
+                    id="account-new-password"
+                    type="password"
+                    minLength={6}
+                    required
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Min 6 characters"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="account-confirm-password" className="text-xs font-medium">
+                    Confirm New Password
+                  </label>
+                  <input
+                    id="account-confirm-password"
+                    type="password"
+                    minLength={6}
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="submit"
+                  disabled={passwordSaving}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-4 py-2 text-xs font-semibold text-[#C4A5FF] transition disabled:opacity-50"
+                >
+                  {passwordSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+                  Update Password
+                </button>
+                <button
+                  type="button"
+                  onClick={signOut}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/35 px-3.5 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/10 transition"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign Out of This Session
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Preferences Section */}
+          <form id="preferences" onSubmit={handleSavePreferences} className="lc-card p-6 space-y-5 scroll-mt-24">
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <Sliders className="h-4 w-4 text-[#8B5CF6]" />
+              Preferences
+            </h2>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2 text-xs">
+                <p className="font-semibold">Theme Mode</p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setTheme(t)}
+                      className={`rounded-lg py-2 capitalize font-medium border transition ${
+                        theme === t
+                          ? 'bg-[#7041A5] border-[#7041A5] text-white'
+                          : 'border-[var(--lc-border)] hover:border-[#8B5CF6]'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="account-preferred-language" className="text-xs font-semibold">
+                  Preferred Language
+                </label>
+                <select
+                  id="account-preferred-language"
+                  value={preferredLanguage}
+                  onChange={(e) => setPreferredLanguage(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+                >
+                  {['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'German'].map(
+                    (lang) => (
+                      <option key={lang} value={lang}>
+                        {lang}
+                      </option>
+                    )
+                  )}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-[var(--lc-border)]">
+              <p className="text-xs font-semibold flex items-center gap-1.5">
+                <Bell className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Notification Preferences
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={notifPrefs.song_suggestions}
+                    onChange={(e) =>
+                      setNotifPrefs((prev) => ({ ...prev, song_suggestions: e.target.checked }))
+                    }
+                    className="rounded accent-[#7041A5]"
+                  />
+                  <span>Suggested edits on my songs</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={notifPrefs.suggestion_decisions}
+                    onChange={(e) =>
+                      setNotifPrefs((prev) => ({ ...prev, suggestion_decisions: e.target.checked }))
+                    }
+                    className="rounded accent-[#7041A5]"
+                  />
+                  <span>Accepted / rejected suggestions</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={notifPrefs.content_likes}
+                    onChange={(e) =>
+                      setNotifPrefs((prev) => ({ ...prev, content_likes: e.target.checked }))
+                    }
+                    className="rounded accent-[#7041A5]"
+                  />
+                  <span>Likes on my public contributions</span>
+                </label>
+                <span className="text-[11px] text-[var(--lc-text-muted)] self-center">
+                  Admin moderation & security alerts stay enabled.
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingPreferences || isSuspended}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-5 py-2.5 text-xs font-semibold transition disabled:opacity-50"
+            >
+              {savingPreferences ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Save Preferences
+            </button>
+          </form>
+
+          {/* Data & Storage Section */}
+          <div id="data" className="lc-card p-6 space-y-4 scroll-mt-24">
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-[#8B5CF6]" />
+              Data & Storage
+            </h2>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
+                <p className="font-semibold text-[var(--lc-text)]">Local Browser Storage (IndexedDB)</p>
+                <p className="text-[var(--lc-text-muted)]">
+                  {storageStats
+                    ? `${storageStats.usedMB} MB used of ${storageStats.quotaMB} MB browser quota.`
+                    : 'Storage estimate unavailable in this browser.'}
+                </p>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  Stores cached Bible text, offline drafts, and your account-partitioned sync queue on this device.
+                </p>
+              </div>
+              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-1">
+                <p className="font-semibold text-[var(--lc-text)]">Cloud Sync Status</p>
+                <p className="text-[var(--lc-text-muted)] capitalize">
+                  Status: <span className="font-semibold text-[var(--lc-text)]">{syncState.overallState}</span>
+                  {syncState.pendingCount > 0 ? ` • ${syncState.pendingCount} pending` : ''}
+                  {syncState.failedCount > 0 ? ` • ${syncState.failedCount} failed` : ''}
+                  {syncState.conflictCount > 0 ? ` • ${syncState.conflictCount} conflict` : ''}
+                </p>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  {syncState.lastSyncedAt
+                    ? `Last synced ${new Date(syncState.lastSyncedAt).toLocaleString()}`
+                    : 'Saved changes sync automatically when online.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  await appSyncCoordinator.syncPending(user.id, true)
+                  const snap = appSyncCoordinator.getSnapshot()
+                  if (!snap.isOnline) {
+                    showToast('You are offline. Queued items remain saved on this device.', 'warning')
+                  } else if (snap.conflictCount > 0) {
+                    showToast(`${snap.conflictCount} sync conflict(s) require your review.`, 'warning')
+                  } else if (snap.failedCount > 0) {
+                    showToast(`${snap.failedCount} queued item(s) could not sync.`, 'error')
+                  } else {
+                    showToast('Cloud sync completed.', 'success')
+                  }
+                }}
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-4 py-2 text-xs font-semibold transition"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Sync Now
+              </button>
+              <button
+                type="button"
+                disabled={exportingData}
+                onClick={handleExportAccountData}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5]/20 hover:bg-[#7041A5]/35 border border-[#8B5CF6]/40 text-[#C4A5FF] px-4 py-2 text-xs font-semibold transition disabled:opacity-50"
+              >
+                {exportingData ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                Export My Data (JSON)
               </button>
             </div>
-          </form>
+          </div>
         </div>
       </div>
     </div>

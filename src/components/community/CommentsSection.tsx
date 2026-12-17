@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { Link } from 'react-router-dom'
 import { CornerDownRight, Flag, Loader2, MessageSquare, Send, Trash2, User } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
+import { useToast } from '../../contexts/ToastContext'
+import { validateRequiredText } from '../../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
 import { fetchPublicCreatorsMap } from '../../services/communityStore'
 import type { CommentItem, CommentResourceType, PublicCreatorProfile } from '../../types/database'
@@ -19,6 +21,7 @@ export function CommentsSection({
   compact?: boolean
 }) {
   const { user, isPlatformModerator, isSuspended } = useAuth()
+  const { showToast } = useToast()
   const [comments, setComments] = useState<CommentItem[]>([])
   const [authors, setAuthors] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
@@ -33,12 +36,12 @@ export function CommentsSection({
 
   const isUuidResource = /^[0-9a-f-]{36}$/i.test(resourceId)
 
-  const loadComments = useCallback(async () => {
+  const loadComments = useCallback(async (silent = false) => {
     if (!supabase || !isUuidResource) {
       setLoading(false)
       return
     }
-    setLoading(true)
+    if (!silent) setLoading(true)
     setError(null)
     try {
       const { data, error: fetchErr } = await supabase
@@ -82,9 +85,18 @@ export function CommentsSection({
 
   const handleSubmit = async (e: FormEvent, parentId: string | null) => {
     e.preventDefault()
-    if (!supabase || !user || isSuspended || !isUuidResource) return
-    const text = (parentId ? replyBody : body).trim()
-    if (!text) return
+    if (!supabase || !user || isSuspended || !isUuidResource || posting) return
+    const raw = parentId ? replyBody : body
+    const check = validateRequiredText(raw, parentId ? 'Reply' : 'Comment', {
+      minLength: 1,
+      maxLength: 2000,
+    })
+    if (!check.ok) {
+      const msg = check.error || 'Comment cannot be empty.'
+      setError(msg)
+      showToast(msg, 'error')
+      return
+    }
     setPosting(true)
     setError(null)
     try {
@@ -92,7 +104,7 @@ export function CommentsSection({
         resource_type: resourceType,
         resource_id: resourceId,
         author_id: user.id,
-        body: text,
+        body: check.value,
         parent_comment_id: parentId,
       })
       if (insErr) throw insErr
@@ -102,25 +114,31 @@ export function CommentsSection({
       } else {
         setBody('')
       }
-      await loadComments()
+      showToast(parentId ? 'Reply posted.' : 'Comment posted.', 'success')
+      await loadComments(true)
     } catch (err) {
-      setError(getSupabaseErrorMessage(err, 'Could not post comment.'))
+      const msg = getSupabaseErrorMessage(err, 'Could not post comment.')
+      setError(msg)
+      showToast(msg, 'error')
     } finally {
       setPosting(false)
     }
   }
 
   const handleDelete = async (commentId: string) => {
-    if (!supabase) return
+    if (!supabase || posting) return
     setPosting(true)
     setError(null)
     try {
       const { error: delErr } = await supabase.from('comments').delete().eq('id', commentId)
       if (delErr) throw delErr
       setConfirmDeleteId(null)
-      await loadComments()
+      showToast('Comment deleted.', 'info')
+      await loadComments(true)
     } catch (err) {
-      setError(getSupabaseErrorMessage(err, 'Could not delete comment.'))
+      const msg = getSupabaseErrorMessage(err, 'Could not delete comment.')
+      setError(msg)
+      showToast(msg, 'error')
     } finally {
       setPosting(false)
     }

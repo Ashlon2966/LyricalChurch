@@ -5,6 +5,7 @@ import {
   Church,
   Compass,
   Download,
+  Eye,
   Flag,
   Folder,
   FolderKanban,
@@ -27,16 +28,19 @@ import { CommentsSection } from '../components/community/CommentsSection'
 import { EngagementBar } from '../components/community/EngagementBar'
 import { ReportContentModal } from '../components/community/ReportContentModal'
 import { SongCard } from '../components/songs/SongCard'
+import { TemplatePreviewModal, TemplateThumbnail } from '../components/studio/TemplatePreviewModal'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
-import { getAppOrigin } from '../lib/appOrigin'
+import { useToast } from '../contexts/ToastContext'
+import { getShareOrigin } from '../lib/appOrigin'
+import { validateEmailAddress, validateRequiredText } from '../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { DEFAULT_MINISTRIES, slugify, WORSHIP_OCCASIONS } from '../lib/utils'
-import { fetchPublicCreatorsMap } from '../services/communityStore'
+import { fetchPublicCreatorsMap, fetchLikeSummaries, fetchVoteSummaries } from '../services/communityStore'
 import { estimateCacheUsageMB, listStudioDrafts } from '../services/localCache'
 import { getFavouriteSongIds, listSongsUnified, listTemplatesUnified } from '../services/songStore'
 import { persistDeck } from '../services/studioStore'
-import type { Ministry, MinistryType, PublicCreatorProfile, Song, Template, Workspace } from '../types/database'
+import type { LikeSummary, Ministry, MinistryType, PublicCreatorProfile, Song, Template, VoteSummary, Workspace } from '../types/database'
 import { createDefaultSlide, type PresentationDeck } from '../types/studio'
 
 function scoreSongForOccasion(song: Song, occasion: string, lang: string, favIds: Set<string>): { score: number; reason: string } {
@@ -319,15 +323,21 @@ export function WorkspacesPage() {
   const [inviteRole, setInviteRole] = useState<'view' | 'edit' | 'manage'>('edit')
   const [inviteLink, setInviteLink] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
+  const [addingFolder, setAddingFolder] = useState(false)
+  const [inviting, setInviting] = useState(false)
+  const { showToast } = useToast()
   const [cacheInfo, setCacheInfo] = useState<{ usedMB: number; quotaMB: number } | null>(null)
   const [localDraftCount, setLocalDraftCount] = useState(0)
+
+  const userId = user?.id
+  const selectedWorkspaceId = selectedWs?.id
 
   const loadWorkspaces = useCallback(async () => {
     const est = await estimateCacheUsageMB()
     setCacheInfo(est)
-    setLocalDraftCount(user?.id ? (await listStudioDrafts(user.id)).length : 0)
+    setLocalDraftCount(userId ? (await listStudioDrafts(userId)).length : 0)
 
-    if (!supabase || !user) {
+    if (!supabase || !userId) {
       setLoading(false)
       return
     }
@@ -342,41 +352,52 @@ export function WorkspacesPage() {
       if (wsErr) throw wsErr
       const list = (data ?? []) as Workspace[]
       setWorkspaces(list)
-      if (list.length > 0 && !selectedWs) setSelectedWs(list[0])
+      setSelectedWs((prev) => {
+        if (list.length === 0) return null
+        if (prev && list.some((w) => w.id === prev.id)) return prev
+        return list[0]
+      })
     } catch (err) {
       setError(getSupabaseErrorMessage(err, 'Failed to load workspaces.'))
     } finally {
       setLoading(false)
     }
-  }, [user, selectedWs])
+  }, [userId])
 
   useEffect(() => {
     void loadWorkspaces()
   }, [loadWorkspaces])
 
   useEffect(() => {
-    if (!supabase || !selectedWs) return
+    if (!supabase || !selectedWorkspaceId) return
     void (async () => {
       const [fRes, mRes] = await Promise.all([
-        supabase.from('workspace_folders').select('id, name').eq('workspace_id', selectedWs.id).order('sort_order'),
-        supabase.from('ministries').select('*').eq('workspace_id', selectedWs.id).order('name'),
+        supabase.from('workspace_folders').select('id, name').eq('workspace_id', selectedWorkspaceId).order('sort_order'),
+        supabase.from('ministries').select('*').eq('workspace_id', selectedWorkspaceId).order('name'),
       ])
       if (fRes.data) setFolders(fRes.data as Array<{ id: string; name: string }>)
       if (mRes.data) setMinistries(mRes.data as Ministry[])
     })()
-  }, [selectedWs])
+  }, [selectedWorkspaceId])
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault()
-    if (!supabase || !user || !name.trim()) return
+    if (!supabase || !user || creating) return
+    const nameCheck = validateRequiredText(name, 'Workspace name', { minLength: 2, maxLength: 100 })
+    if (!nameCheck.ok) {
+      const msg = nameCheck.error || 'Workspace name is required.'
+      setError(msg)
+      showToast(msg, 'error')
+      return
+    }
     setCreating(true)
     setError(null)
     try {
-      const slug = `${slugify(name)}-${Date.now().toString(36)}`
+      const slug = `${slugify(nameCheck.value)}-${Date.now().toString(36)}`
       const { data, error: insErr } = await supabase
         .from('workspaces')
         .insert({
-          name: name.trim(),
+          name: nameCheck.value,
           slug,
           church_name: churchName.trim(),
           owner_id: user.id,
@@ -402,8 +423,11 @@ export function WorkspacesPage() {
       setSelectedWs(created)
       setName('')
       setChurchName('')
+      showToast(`Workspace "${created.name}" created.`, 'success')
     } catch (err) {
-      setError(getSupabaseErrorMessage(err, 'Could not create workspace.'))
+      const msg = getSupabaseErrorMessage(err, 'Could not create workspace.')
+      setError(msg)
+      showToast(msg, 'error')
     } finally {
       setCreating(false)
     }
@@ -411,36 +435,76 @@ export function WorkspacesPage() {
 
   const handleAddFolder = async (e: FormEvent) => {
     e.preventDefault()
-    if (!supabase || !user || !selectedWs || !folderName.trim()) return
-    const { data } = await supabase
-      .from('workspace_folders')
-      .insert({ workspace_id: selectedWs.id, name: folderName.trim(), created_by: user.id })
-      .select('id, name')
-      .single()
-    if (data) setFolders((prev) => [...prev, data as { id: string; name: string }])
-    setFolderName('')
+    if (!supabase || !user || !selectedWs || addingFolder) return
+    const folderCheck = validateRequiredText(folderName, 'Folder name', { minLength: 1, maxLength: 80 })
+    if (!folderCheck.ok) {
+      const msg = folderCheck.error || 'Folder name is required.'
+      setError(msg)
+      showToast(msg, 'error')
+      return
+    }
+    setAddingFolder(true)
+    setError(null)
+    try {
+      const { data, error: folderErr } = await supabase
+        .from('workspace_folders')
+        .insert({ workspace_id: selectedWs.id, name: folderCheck.value, created_by: user.id })
+        .select('id, name')
+        .single()
+      if (folderErr) throw folderErr
+      if (data) setFolders((prev) => [...prev, data as { id: string; name: string }])
+      setFolderName('')
+      showToast(`Folder "${folderCheck.value}" added.`, 'success')
+    } catch (err) {
+      const msg = getSupabaseErrorMessage(err, 'Could not add folder.')
+      setError(msg)
+      showToast(msg, 'error')
+    } finally {
+      setAddingFolder(false)
+    }
   }
 
   const handleInvite = async (e: FormEvent) => {
     e.preventDefault()
-    if (!supabase || !user || !selectedWs) return
-    const { data, error: invErr } = await supabase
-      .from('invitations')
-      .insert({
-        workspace_id: selectedWs.id,
-        invited_email: inviteEmail.trim(),
-        role: inviteRole,
-        invited_by: user.id,
-      })
-      .select('token')
-      .single()
-    if (invErr) {
-      setError(getSupabaseErrorMessage(invErr))
-      return
+    if (!supabase || !user || !selectedWs || inviting) return
+    const trimmedEmail = inviteEmail.trim()
+    if (trimmedEmail) {
+      const emailCheck = validateEmailAddress(trimmedEmail)
+      if (!emailCheck.ok) {
+        const msg = emailCheck.error || 'Please enter a valid invitee email address.'
+        setError(msg)
+        showToast(msg, 'error')
+        return
+      }
     }
-    if (data?.token) {
-      setInviteLink(`${getAppOrigin()}/collaboration?invite=${data.token}`)
-      setInviteEmail('')
+    setInviting(true)
+    setError(null)
+    try {
+      const { data, error: invErr } = await supabase
+        .from('invitations')
+        .insert({
+          workspace_id: selectedWs.id,
+          invited_email: trimmedEmail,
+          role: inviteRole,
+          invited_by: user.id,
+        })
+        .select('token')
+        .single()
+      if (invErr) throw invErr
+      if (data?.token) {
+        setInviteLink(`${getShareOrigin()}/collaboration?invite=${data.token}`)
+        setInviteEmail('')
+        showToast(
+          trimmedEmail ? `Invitation generated for ${trimmedEmail}.` : 'Shareable invite link created.',
+          'success'
+        )
+      }
+    } catch (err) {
+      const msg = getSupabaseErrorMessage(err, 'Could not create invitation.')
+      setError(msg)
+      showToast(msg, 'error')
+    } finally {
+      setInviting(false)
     }
   }
 
@@ -595,7 +659,7 @@ export function WorkspacesPage() {
                   </Link>
                 </div>
 
-                <form onSubmit={handleAddFolder} className="flex gap-2">
+                <form onSubmit={handleAddFolder} className="flex flex-col sm:flex-row gap-2">
                   <input
                     required
                     value={folderName}
@@ -603,8 +667,12 @@ export function WorkspacesPage() {
                     placeholder="Create folder (e.g. Easter 2026, Choir Sheets)..."
                     className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
                   />
-                  <button type="submit" className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold">
-                    + Folder
+                  <button
+                    type="submit"
+                    disabled={addingFolder}
+                    className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold disabled:opacity-50"
+                  >
+                    {addingFolder ? 'Adding...' : '+ Folder'}
                   </button>
                 </form>
 
@@ -644,8 +712,12 @@ export function WorkspacesPage() {
                     <option value="edit">Invite to Edit</option>
                     <option value="manage">Invite to Manage</option>
                   </select>
-                  <button type="submit" className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold">
-                    Create Invite
+                  <button
+                    type="submit"
+                    disabled={inviting}
+                    className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold disabled:opacity-50"
+                  >
+                    {inviting ? 'Creating...' : 'Create Invite'}
                   </button>
                 </div>
                 {inviteLink ? (
@@ -680,39 +752,53 @@ export function WorkspacesPage() {
 
 export function TemplatesPage() {
   const { user, isSuspended } = useAuth()
+  const navigate = useNavigate()
   const [templates, setTemplates] = useState<Template[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
+  const [likeSummaries, setLikeSummaries] = useState<Record<string, LikeSummary>>({})
+  const [voteSummaries, setVoteSummaries] = useState<Record<string, VoteSummary>>({})
   const [favIds, setFavIds] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [previewTarget, setPreviewTarget] = useState<Template | null>(null)
   const [reportTarget, setReportTarget] = useState<Template | null>(null)
   const [commentsTarget, setCommentsTarget] = useState<Template | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const tplUserId = user?.id
 
   useEffect(() => {
+    let active = true
     void (async () => {
       try {
         const list = await listTemplatesUnified()
+        if (!active) return
         setTemplates(list)
+        const tplIds = list.map((t) => t.id)
         const creatorIds = list
           .map((t) => t.creator_id)
           .filter((cid): cid is string => Boolean(cid))
-        if (creatorIds.length > 0) {
-          const creators = await fetchPublicCreatorsMap(creatorIds)
-          setCreatorsMap(creators)
-        }
-        if (supabase && user) {
-          try {
-            const { data: favs } = await supabase.from('template_favourites').select('template_id').eq('user_id', user.id)
-            if (favs) setFavIds(new Set(favs.map((f) => f.template_id as string)))
-          } catch {
-            // ignore
-          }
+        const [creators, likes, votes, favRes] = await Promise.all([
+          creatorIds.length > 0 ? fetchPublicCreatorsMap(creatorIds) : Promise.resolve({}),
+          tplIds.length > 0 ? fetchLikeSummaries('template', tplIds) : Promise.resolve({}),
+          tplIds.length > 0 ? fetchVoteSummaries('template', tplIds) : Promise.resolve({}),
+          supabase && tplUserId
+            ? supabase.from('template_favourites').select('template_id').eq('user_id', tplUserId)
+            : Promise.resolve({ data: null }),
+        ])
+        if (!active) return
+        setCreatorsMap(creators)
+        setLikeSummaries(likes)
+        setVoteSummaries(votes)
+        if (favRes && 'data' in favRes && favRes.data) {
+          setFavIds(new Set(favRes.data.map((f) => f.template_id as string)))
         }
       } finally {
-        setLoading(false)
+        if (active) setLoading(false)
       }
     })()
-  }, [user])
+    return () => {
+      active = false
+    }
+  }, [tplUserId])
 
   const toggleFav = async (tplId: string) => {
     if (!supabase || !user || isSuspended) return
@@ -767,10 +853,10 @@ export function TemplatesPage() {
             return (
               <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
                 <div className="space-y-2.5">
-                  <div className="relative h-32 rounded-xl bg-gradient-to-br from-[#7041A5]/65 via-[#281845] to-[#101014] flex items-center justify-center p-3 text-center">
-                    <span className="font-bold text-white text-sm">{tpl.title}</span>
+                  <div className="relative">
+                    <TemplateThumbnail template={tpl} />
                     {tpl.is_featured ? (
-                      <span className="absolute top-2 left-2 rounded-full bg-amber-500/80 px-2 py-0.5 text-[10px] font-bold text-black">
+                      <span className="absolute top-2 left-2 rounded-full bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold text-black shadow">
                         Featured
                       </span>
                     ) : null}
@@ -779,14 +865,15 @@ export function TemplatesPage() {
                         type="button"
                         onClick={() => toggleFav(tpl.id)}
                         title={isFav ? 'Remove favourite' : 'Save template'}
-                        className={`absolute top-2 right-2 p-1.5 rounded-lg bg-black/40 ${
-                          isFav ? 'text-pink-400' : 'text-white/70'
+                        className={`absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 ${
+                          isFav ? 'text-pink-400' : 'text-white/80'
                         }`}
                       >
                         <Heart className={`h-3.5 w-3.5 ${isFav ? 'fill-current' : ''}`} />
                       </button>
                     ) : null}
                   </div>
+                  <h3 className="font-bold text-sm truncate">{tpl.title}</h3>
                   <div className="flex justify-between text-[11px] text-[#C4A5FF]">
                     <span>{tpl.category}</span>
                     <span>{tpl.slide_count} slides</span>
@@ -822,10 +909,22 @@ export function TemplatesPage() {
                     contentType="template"
                     contentId={tpl.id}
                     compact
+                    initialLikeCount={likeSummaries[tpl.id]?.like_count ?? 0}
+                    initialLiked={likeSummaries[tpl.id]?.liked_by_me ?? false}
+                    initialUpvoteCount={voteSummaries[tpl.id]?.upvote_count ?? 0}
+                    initialVote={voteSummaries[tpl.id]?.my_vote ?? 0}
                     onNotify={(msg) => setNotice(msg)}
                   />
                 </div>
                 <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTarget(tpl)}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold transition"
+                  >
+                    <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                    Preview
+                  </button>
                   <Link
                     to={`/studio?template=${tpl.id}`}
                     className="flex-1 text-center rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white py-2 text-xs font-semibold transition"
@@ -846,6 +945,18 @@ export function TemplatesPage() {
           })}
         </div>
       )}
+
+      {previewTarget ? (
+        <TemplatePreviewModal
+          template={previewTarget}
+          applyLabel="Use Template"
+          onCancel={() => setPreviewTarget(null)}
+          onApply={(tpl) => {
+            setPreviewTarget(null)
+            navigate(`/studio?template=${tpl.id}`)
+          }}
+        />
+      ) : null}
 
       {commentsTarget ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -884,17 +995,23 @@ export function TemplatesPage() {
 }
 
 export function MinistriesPage() {
+  const { showToast } = useToast()
   const [customMinistries, setCustomMinistries] = useState<Array<{ name: string; description: string; color: string }>>([])
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
 
   const handleAddCustom = (e: FormEvent) => {
     e.preventDefault()
-    if (!newName.trim()) return
+    const nameCheck = validateRequiredText(newName, 'Ministry name', { minLength: 2, maxLength: 80 })
+    if (!nameCheck.ok) {
+      showToast(nameCheck.error || 'Ministry name cannot be empty.', 'error')
+      return
+    }
     setCustomMinistries((prev) => [
-      { name: newName.trim(), description: newDesc.trim() || 'Custom church ministry section.', color: '#8B5CF6' },
+      { name: nameCheck.value, description: newDesc.trim() || 'Custom church ministry section.', color: '#8B5CF6' },
       ...prev,
     ])
+    showToast(`Ministry "${nameCheck.value}" added locally.`, 'success')
     setNewName('')
     setNewDesc('')
   }
@@ -958,8 +1075,10 @@ export function CollaborationPage() {
   const [invitations, setInvitations] = useState<Array<{ id: string; invited_email: string; role: string; status: string; workspace_id: string | null }>>([])
   const [inviteStatus, setInviteStatus] = useState<string | null>(null)
 
+  const collabUserId = user?.id
+
   useEffect(() => {
-    if (!supabase || !user) return
+    if (!supabase || !collabUserId) return
     void (async () => {
       if (inviteToken) {
         const { data: inv } = await supabase
@@ -971,12 +1090,12 @@ export function CollaborationPage() {
         if (inv) {
           await supabase
             .from('invitations')
-            .update({ status: 'accepted', accepted_by: user.id })
+            .update({ status: 'accepted', accepted_by: collabUserId })
             .eq('id', inv.id)
           if (inv.workspace_id) {
             await supabase.from('workspace_members').upsert({
               workspace_id: inv.workspace_id,
-              user_id: user.id,
+              user_id: collabUserId,
               role: inv.role === 'manage' ? 'admin' : inv.role === 'edit' ? 'editor' : 'viewer',
             })
           }
@@ -986,7 +1105,7 @@ export function CollaborationPage() {
       const { data } = await supabase.from('invitations').select('*').order('created_at', { ascending: false }).limit(20)
       if (data) setInvitations(data as typeof invitations)
     })()
-  }, [user, inviteToken])
+  }, [collabUserId, inviteToken])
 
   if (!user) {
     return (

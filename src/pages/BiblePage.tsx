@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   BookOpen,
@@ -22,8 +22,9 @@ import {
 } from 'lucide-react'
 import { BookFlipReader } from '../components/bible/BookFlipReader'
 import { PdfBookReader } from '../components/bible/PdfBookReader'
-import { LoadingState } from '../components/ui/StateViews'
+import { ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { useToast } from '../contexts/ToastContext'
 import {
   BIBLE_BOOKS,
   BIBLE_TRANSLATIONS,
@@ -36,6 +37,7 @@ import {
   type BibleBookData,
   type BibleSearchHit,
 } from '../lib/bible'
+import { loadSavedBibleProgress, saveBibleProgress } from '../lib/bibleProgress'
 import { supabase } from '../lib/supabase'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
 import { appSyncCoordinator } from '../services/syncEngine'
@@ -74,6 +76,7 @@ interface ReadingHistoryItem {
 
 export function BiblePage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const navigate = useNavigate()
 
   const [translation, setTranslation] = useState<'KJV' | 'BBE'>('KJV')
@@ -84,11 +87,24 @@ export function BiblePage() {
   const [booksData, setBooksData] = useState<BibleBookData[] | null>(null)
   const [parallelData, setParallelData] = useState<BibleBookData[] | null>(null)
   const [loading, setLoading] = useState(true)
+  const [translationError, setTranslationError] = useState<string | null>(null)
 
-  const [testament, setTestament] = useState<'OT' | 'NT'>('NT')
-  const [bookId, setBookId] = useState<number>(43) // John
-  const [chapter, setChapter] = useState<number>(3)
-  const [jumpVerse, setJumpVerse] = useState<number | null>(16)
+  // First-time users start cleanly at Genesis 1; returning users resume from saved progress.
+  const [testament, setTestament] = useState<'OT' | 'NT'>('OT')
+  const [bookId, setBookId] = useState<number>(1)
+  const [chapter, setChapter] = useState<number>(1)
+  const [jumpVerse, setJumpVerse] = useState<number | null>(null)
+  const [progressReady, setProgressReady] = useState(false)
+  const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const latestProgressRef = useRef<{
+    userId: string
+    translation: 'KJV' | 'BBE'
+    bookId: number
+    chapter: number
+    readingMode: 'digital' | 'book'
+    dirty: boolean
+  } | null>(null)
+  const customPdfUrlRef = useRef<string>('')
 
   const [readingMode, setReadingMode] = useState<'digital' | 'book'>('digital')
   const [digitalTheme, setDigitalTheme] = useState<'dark' | 'light' | 'sepia'>('dark')
@@ -112,7 +128,7 @@ export function BiblePage() {
   const [history, setHistory] = useState<ReadingHistoryItem[]>([])
 
   const [noteInput, setNoteInput] = useState('')
-  const [noteVerseTarget, setNoteVerseTarget] = useState(16)
+  const [noteVerseTarget, setNoteVerseTarget] = useState(1)
   const [speaking, setSpeaking] = useState(false)
 
   // Create Presentation modal
@@ -124,13 +140,40 @@ export function BiblePage() {
   const [presAspect, setPresAspect] = useState<AspectRatioPreset>('16:9')
   const [presBgPreset, setPresBgPreset] = useState<'violet' | 'midnight' | 'parchment'>('violet')
 
-  // Load primary translation + parallel when toggled
+  const loadPrimaryTranslation = useCallback(async (targetCode: 'KJV' | 'BBE') => {
+    setLoading(true)
+    setTranslationError(null)
+    try {
+      const data = await loadBibleTranslation(targetCode)
+      setBooksData(data)
+    } catch (err) {
+      setBooksData(null)
+      setTranslationError(
+        err instanceof Error ? err.message : `Unable to load ${targetCode} Bible translation.`
+      )
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  // Load primary translation + parallel when toggled (never fabricate text if unavailable)
   useEffect(() => {
     let active = true
     setLoading(true)
+    setTranslationError(null)
     loadBibleTranslation(translation)
       .then((data) => {
         if (active) setBooksData(data)
+      })
+      .catch((err) => {
+        if (active) {
+          setBooksData(null)
+          setTranslationError(
+            err instanceof Error
+              ? err.message
+              : `Unable to load ${translation} Bible translation. Connect to cache it for offline use.`
+          )
+        }
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -142,9 +185,123 @@ export function BiblePage() {
 
   useEffect(() => {
     if (!parallelMode) return
+    let active = true
     const other: 'KJV' | 'BBE' = translation === 'KJV' ? 'BBE' : 'KJV'
-    loadBibleTranslation(other).then((d) => setParallelData(d))
-  }, [parallelMode, translation])
+    loadBibleTranslation(other)
+      .then((d) => {
+        if (active) setParallelData(d)
+      })
+      .catch(() => {
+        if (active) {
+          setParallelData(null)
+          showToast(`${other} parallel text is unavailable offline until opened while online.`, 'warning')
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [parallelMode, translation, showToast])
+
+  // Load returning user's saved Bible position (Genesis 1 for new/first-time accounts)
+  useEffect(() => {
+    let active = true
+    setProgressReady(false)
+    if (!user?.id) {
+      setTestament('OT')
+      setBookId(1)
+      setChapter(1)
+      setProgressReady(true)
+      return
+    }
+    void loadSavedBibleProgress(user.id).then((saved) => {
+      if (!active) return
+      const meta = BIBLE_BOOKS.find((b) => b.id === saved.bookId) ?? BIBLE_BOOKS[0]
+      setTranslation(saved.translation)
+      setTestament(meta.testament)
+      setBookId(meta.id)
+      setChapter(saved.chapter)
+      setReadingMode(saved.readingMode)
+      setProgressReady(true)
+    })
+    return () => {
+      active = false
+    }
+  }, [user?.id])
+
+  // Debounced user-scoped reading progress persistence (never overwrites before initial hydration)
+  useEffect(() => {
+    if (!progressReady || !user?.id) return
+    const uid = user.id
+    latestProgressRef.current = {
+      userId: uid,
+      translation,
+      bookId,
+      chapter,
+      readingMode,
+      dirty: true,
+    }
+    if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
+    progressTimerRef.current = setTimeout(() => {
+      if (latestProgressRef.current) latestProgressRef.current.dirty = false
+      void saveBibleProgress(uid, {
+        translation,
+        bookId,
+        chapter,
+        readingMode,
+      })
+    }, 450)
+    return () => {
+      if (progressTimerRef.current) {
+        clearTimeout(progressTimerRef.current)
+        progressTimerRef.current = null
+      }
+    }
+  }, [progressReady, user?.id, translation, bookId, chapter, readingMode])
+
+  useEffect(() => {
+    return () => {
+      const pending = latestProgressRef.current
+      if (pending?.dirty && pending.userId) {
+        void saveBibleProgress(pending.userId, {
+          translation: pending.translation,
+          bookId: pending.bookId,
+          chapter: pending.chapter,
+          readingMode: pending.readingMode,
+        })
+      }
+    }
+  }, [])
+
+  // Cancel any active speech synthesis when chapter/translation/edition switches or reader unmounts
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
+    setSpeaking(false)
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+      }
+    }
+  }, [bookId, chapter, translation, pdfEdition])
+
+  // Track and revoke custom local PDF blob URL on replacement or unmount
+  useEffect(() => {
+    const prev = customPdfUrlRef.current
+    if (prev && prev !== customPdfUrl) {
+      URL.revokeObjectURL(prev)
+    }
+    customPdfUrlRef.current = customPdfUrl
+  }, [customPdfUrl])
+
+  useEffect(() => {
+    return () => {
+      if (customPdfUrlRef.current) {
+        URL.revokeObjectURL(customPdfUrlRef.current)
+        customPdfUrlRef.current = ''
+      }
+    }
+  }, [])
 
   // Load personal state from IndexedDB & merge remote cloud state (preserving any unsynced offline changes)
   useEffect(() => {
@@ -533,9 +690,9 @@ export function BiblePage() {
 
   const digitalSurfaceClass =
     digitalTheme === 'sepia'
-      ? 'bg-[#F5ECD9] text-[#2F2419] border-[#DECBA8]'
+      ? 'bg-gradient-to-b from-[#FBF4E4] to-[#F3E6CC] text-[#2A2016] border-[#DFCCA8]'
       : digitalTheme === 'light'
-        ? 'bg-white text-[#14131B] border-zinc-200'
+        ? 'bg-[#FCFBFD] text-[#14131B] border-zinc-200'
         : 'bg-[#191920] text-white border-[#C4A5FF]/15'
 
   const widthClass =
@@ -798,6 +955,14 @@ export function BiblePage() {
         <div className={distractionFree ? 'w-full' : 'xl:col-span-8 space-y-4'}>
           {loading ? (
             <LoadingState label={`Loading ${currentTranslationMeta.name}...`} />
+          ) : translationError || !booksData ? (
+            <ErrorState
+              message={
+                translationError ||
+                `${currentTranslationMeta.name} text is currently unavailable offline.`
+              }
+              onRetry={() => void loadPrimaryTranslation(translation)}
+            />
           ) : readingMode === 'book' ? (
             <BookFlipReader
               bookName={currentBookMeta.name}
@@ -902,10 +1067,15 @@ export function BiblePage() {
                   lineHeight,
                 }}
               >
-                <div className="flex items-center justify-between">
-                  <h2 className="text-2xl font-bold">
-                    {currentBookMeta.name} {chapter}
-                  </h2>
+                <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-current/10">
+                  <div>
+                    <p className="text-[11px] font-sans uppercase tracking-[0.2em] opacity-65">
+                      {currentBookMeta.testament === 'OT' ? 'Old Testament' : 'New Testament'} • {translation}
+                    </p>
+                    <h2 className="text-2xl sm:text-3xl font-bold tracking-tight mt-0.5">
+                      {currentBookMeta.name} {chapter}
+                    </h2>
+                  </div>
                   <button
                     type="button"
                     onClick={() => toggleChapterComplete(bookId, chapter)}

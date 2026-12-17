@@ -21,8 +21,8 @@ export function SongCard({
   creator?: PublicCreatorProfile
 }) {
   const gradient = THUMB_GRADIENTS[index % THUMB_GRADIENTS.length]
-  const [imgError, setImgError] = useState(false)
-  const hasValidCover = Boolean(song.cover_url && !imgError)
+  const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null)
+  const hasValidCover = Boolean(song.cover_url && failedCoverUrl !== song.cover_url)
 
   return (
     <article className="lc-card group overflow-hidden flex flex-col hover:border-[#8B5CF6]/55 transition-all duration-200 hover:-translate-y-0.5">
@@ -32,7 +32,8 @@ export function SongCard({
             key={song.cover_url}
             src={song.cover_url}
             alt={song.title}
-            onError={() => setImgError(true)}
+            loading="lazy"
+            onError={() => setFailedCoverUrl(song.cover_url || null)}
             className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
           />
         ) : (

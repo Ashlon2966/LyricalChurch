@@ -174,6 +174,8 @@ export interface PresentationDeck {
   unit: 'px' | 'mm' | 'in'
   workspaceId?: string | null
   songId?: string | null
+  isPublic?: boolean
+  createdBy?: string | null
   headerFooter: {
     churchName?: string
     eventName?: string

@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useLocation } from 'react-router-dom'
 import {
   Bell,
   BookHeart,
@@ -26,6 +26,7 @@ import {
   Church,
 } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
+import { GuardedLink, GuardedNavLink, useNavigationGuard } from '../../contexts/NavigationGuardContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import { usePwaInstall } from '../../hooks/usePwaInstall'
 import { supabase } from '../../lib/supabase'
@@ -33,6 +34,7 @@ import { cn } from '../../lib/utils'
 import type { NotificationItem } from '../../types/database'
 import { SupabaseSetupBanner } from '../ui/StateViews'
 import { SyncStatusIndicator } from '../ui/SyncStatusIndicator'
+import { ProfileDropdown } from './ProfileDropdown'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, exact: true },
@@ -51,10 +53,10 @@ const NAV_ITEMS = [
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { user, profile, isConfigured, isPlatformModerator } = useAuth()
+  const { user, profile, isConfigured, isPlatformModerator, signOut } = useAuth()
   const { resolvedTheme, toggleTheme } = useTheme()
   const { canInstall, isInstalled, promptInstall } = usePwaInstall()
-  const navigate = useNavigate()
+  const { requestNavigation } = useNavigationGuard()
   const location = useLocation()
 
   const [searchQuery, setSearchQuery] = useState('')
@@ -62,10 +64,30 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false)
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
+  const notifContainerRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     setMobileMenuOpen(false)
-  }, [location.pathname])
+    setNotifOpen(false)
+  }, [location.pathname, location.search])
+
+  useEffect(() => {
+    if (!notifOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
+        setNotifOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNotifOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [notifOpen])
 
   useEffect(() => {
     if (!supabase || !user) {
@@ -88,7 +110,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const handleSearch = (e: FormEvent) => {
     e.preventDefault()
     const trimmed = searchQuery.trim()
-    navigate(trimmed ? `/discover?q=${encodeURIComponent(trimmed)}` : '/discover')
+    requestNavigation(trimmed ? `/discover?q=${encodeURIComponent(trimmed)}` : '/discover')
   }
 
   const handleInstallClick = async () => {
@@ -107,20 +129,20 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[var(--lc-border)] bg-[var(--lc-surface)]/95 backdrop-blur-xl z-30">
         <div className="flex items-center gap-3 px-5 h-16 border-b border-[var(--lc-border)]">
-          <Link to="/" className="flex items-center gap-2.5 group">
+          <GuardedLink to="/" className="flex items-center gap-2.5 group">
             <img src="/icons/icon.svg" alt="LyricalChurch" className="h-9 w-9 rounded-xl shadow-md" />
             <div>
               <span className="block font-bold tracking-tight text-base leading-none">LyricalChurch</span>
               <span className="text-[11px] text-[#C4A5FF] font-medium">Worship Media Studio</span>
             </div>
-          </Link>
+          </GuardedLink>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary Navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon
             return (
-              <NavLink
+              <GuardedNavLink
                 key={item.to}
                 to={item.to}
                 end={item.exact}
@@ -135,11 +157,11 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 <Icon className="h-4.5 w-4.5 shrink-0" />
                 <span>{item.label}</span>
-              </NavLink>
+              </GuardedNavLink>
             )
           })}
           {isPlatformModerator ? (
-            <NavLink
+            <GuardedNavLink
               to="/admin"
               className={({ isActive }) =>
                 cn(
@@ -152,7 +174,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <ShieldCheck className="h-4.5 w-4.5 shrink-0" />
               <span>Admin Console</span>
-            </NavLink>
+            </GuardedNavLink>
           ) : null}
         </nav>
 
@@ -168,33 +190,33 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
           ) : null}
 
-          <Link
+          <GuardedLink
             to={user ? '/studio' : '/auth'}
             className="flex items-center justify-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-2.5 text-xs font-semibold transition shadow-sm"
           >
             <Sparkles className="h-4 w-4" />
             {user ? 'New Slide Deck' : 'Sign In / Create Account'}
-          </Link>
+          </GuardedLink>
         </div>
       </aside>
 
       {/* Main Content Column */}
-      <div className="flex-1 flex flex-col lg:pl-64 min-w-0 pb-20 lg:pb-0">
+      <div className="flex-1 flex flex-col lg:pl-64 min-w-0 overflow-x-clip pb-20 lg:pb-0">
         {/* Top Bar */}
-        <header className="sticky top-0 z-20 h-16 border-b border-[var(--lc-border)] bg-[var(--lc-surface)]/85 backdrop-blur-xl px-4 sm:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 lg:hidden">
+        <header className="sticky top-0 z-20 h-16 border-b border-[var(--lc-border)] bg-[var(--lc-surface)]/85 backdrop-blur-xl px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 lg:hidden min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="p-2 rounded-xl hover:bg-[#7041A5]/15"
+              className="p-2 rounded-xl hover:bg-[#7041A5]/15 shrink-0"
             >
               <Menu className="h-5 w-5" />
             </button>
-            <Link to="/" className="flex items-center gap-2">
-              <img src="/icons/icon.svg" alt="LyricalChurch" className="h-7 w-7 rounded-lg" />
-              <span className="font-bold text-sm">LyricalChurch</span>
-            </Link>
+            <GuardedLink to="/" className="flex items-center gap-2 min-w-0">
+              <img src="/icons/icon.svg" alt="LyricalChurch" className="h-7 w-7 rounded-lg shrink-0" />
+              <span className="font-bold text-sm truncate">LyricalChurch</span>
+            </GuardedLink>
           </div>
 
           <form onSubmit={handleSearch} className="hidden sm:flex flex-1 max-w-md relative">
@@ -232,7 +254,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               {resolvedTheme === 'dark' ? <Sun className="h-4 w-4 text-[#C4A5FF]" /> : <Moon className="h-4 w-4 text-[#7041A5]" />}
             </button>
 
-            <div className="relative">
+            <div ref={notifContainerRef} className="relative">
               <button
                 type="button"
                 onClick={() => setNotifOpen((v) => !v)}
@@ -271,13 +293,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                       notifications.map((n) => (
                         <div key={n.id} className="py-2.5 text-xs space-y-0.5">
                           {n.link_url ? (
-                            <Link
+                            <GuardedLink
                               to={n.link_url}
                               onClick={() => setNotifOpen(false)}
                               className="font-medium text-[#C4A5FF] hover:underline block"
                             >
                               {n.title}
-                            </Link>
+                            </GuardedLink>
                           ) : (
                             <p className="font-medium">{n.title}</p>
                           )}
@@ -291,29 +313,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             </div>
 
             {user ? (
-              <Link
-                to="/account"
-                className="flex items-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5 hover:border-[#8B5CF6]/50 transition"
-              >
-                {profile?.avatar_url ? (
-                  <img src={profile.avatar_url} alt={profile.display_name} className="h-6 w-6 rounded-full object-cover" />
-                ) : (
-                  <div className="h-6 w-6 rounded-full bg-[#7041A5] text-white text-xs font-bold flex items-center justify-center">
-                    {(profile?.display_name || user.email || 'U')[0].toUpperCase()}
-                  </div>
-                )}
-                <span className="hidden md:inline text-xs font-medium max-w-[120px] truncate">
-                  {profile?.display_name || user.email}
-                </span>
-              </Link>
+              <ProfileDropdown user={user} profile={profile} onSignOut={signOut} />
             ) : (
-              <Link
+              <GuardedLink
                 to="/auth"
                 className="flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3.5 py-2 text-xs font-semibold transition"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span>Sign In</span>
-              </Link>
+              </GuardedLink>
             )}
           </div>
         </header>
@@ -343,7 +351,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         ].map((item) => {
           const Icon = item.icon
           return (
-            <NavLink
+            <GuardedNavLink
               key={item.to}
               to={item.to}
               end={item.exact}
@@ -356,7 +364,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <Icon className="h-5 w-5" />
               <span>{item.label}</span>
-            </NavLink>
+            </GuardedNavLink>
           )
         })}
       </nav>
@@ -396,7 +404,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon
                 return (
-                  <NavLink
+                  <GuardedNavLink
                     key={item.to}
                     to={item.to}
                     end={item.exact}
@@ -411,11 +419,11 @@ export function AppShell({ children }: { children: ReactNode }) {
                   >
                     <Icon className="h-4 w-4" />
                     <span>{item.label}</span>
-                  </NavLink>
+                  </GuardedNavLink>
                 )
               })}
               {isPlatformModerator ? (
-                <NavLink
+                <GuardedNavLink
                   to="/admin"
                   className={({ isActive }) =>
                     cn(
@@ -426,7 +434,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 >
                   <ShieldCheck className="h-4 w-4" />
                   <span>Admin Console</span>
-                </NavLink>
+                </GuardedNavLink>
               ) : null}
             </div>
           </div>

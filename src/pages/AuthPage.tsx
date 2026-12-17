@@ -2,6 +2,9 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { CheckCircle2, KeyRound, Loader2, LogIn, Mail, Sparkles, UserPlus, WifiOff } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
+import { useToast } from '../contexts/ToastContext'
+import { validateEmailAddress, validateRequiredText } from '../lib/formValidation'
+import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 
 type AuthMode = 'signin' | 'signup' | 'forgot' | 'reset'
 
@@ -20,6 +23,7 @@ export function AuthPage() {
   } = useAuth()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const { showToast } = useToast()
 
   const redirectTo = searchParams.get('redirect') || '/workspaces'
   const initialMode = isPasswordRecovery
@@ -53,34 +57,86 @@ export function AuthPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setError(null)
     setSuccessMsg(null)
+
+    if (mode === 'signin' || mode === 'signup' || mode === 'forgot') {
+      const emailCheck = validateEmailAddress(email)
+      if (!emailCheck.ok) {
+        const msg = emailCheck.error || 'Please enter a valid email address.'
+        setError(msg)
+        showToast(msg, 'error')
+        return
+      }
+    }
+
+    if (mode === 'signup') {
+      const nameCheck = validateRequiredText(fullName, 'Full name', { minLength: 2, maxLength: 100 })
+      if (!nameCheck.ok) {
+        const msg = nameCheck.error || 'Full name is required.'
+        setError(msg)
+        showToast(msg, 'error')
+        return
+      }
+    }
+
+    if ((mode === 'signup' || mode === 'reset') && password.length < 6) {
+      const msg = 'Password must be at least 6 characters long.'
+      setError(msg)
+      showToast(msg, 'error')
+      return
+    }
+
+    if (mode === 'signin' && !password) {
+      const msg = 'Please enter your password.'
+      setError(msg)
+      showToast(msg, 'error')
+      return
+    }
+
     setBusy(true)
 
     try {
       if (mode === 'signin') {
         const res = await signIn(email.trim(), password)
-        if (res.error) setError(res.error)
+        if (res.error) {
+          setError(res.error)
+          showToast(res.error, 'error')
+        }
       } else if (mode === 'signup') {
         const res = await signUp(email.trim(), password, fullName.trim(), churchName.trim())
         if (res.error) {
           setError(res.error)
+          showToast(res.error, 'error')
         } else if (res.needsEmailConfirmation) {
-          setSuccessMsg(
+          const msg =
             'Account created! Please check your email inbox and click the verification link before signing in.'
-          )
+          setSuccessMsg(msg)
+          showToast(msg, 'info')
         } else {
+          showToast('Account created! Welcome to LyricalChurch.', 'success')
           navigate(redirectTo.startsWith('/') ? redirectTo : '/workspaces')
         }
       } else if (mode === 'forgot') {
         const res = await sendPasswordReset(email.trim())
-        if (res.error) setError(res.error)
-        else setSuccessMsg('Password reset link sent! Check your email inbox.')
+        if (res.error) {
+          setError(res.error)
+          showToast(res.error, 'error')
+        } else {
+          const msg = 'Password reset link sent! Check your email inbox.'
+          setSuccessMsg(msg)
+          showToast(msg, 'success')
+        }
       } else if (mode === 'reset') {
         const res = await updatePassword(password)
-        if (res.error) setError(res.error)
-        else {
-          setSuccessMsg('Password updated successfully! Redirecting to your account...')
+        if (res.error) {
+          setError(res.error)
+          showToast(res.error, 'error')
+        } else {
+          const msg = 'Password updated successfully! Redirecting to your account...'
+          setSuccessMsg(msg)
+          showToast('Password updated successfully.', 'success')
           setTimeout(() => navigate('/account'), 1200)
         }
       }
@@ -90,11 +146,13 @@ export function AuthPage() {
   }
 
   const handleOAuth = async (provider: 'google' | 'azure' | 'apple') => {
+    if (busy) return
     setError(null)
     setBusy(true)
     const res = await signInWithProvider(provider)
     if (res.error) {
       setError(res.error)
+      showToast(res.error, 'error')
       setBusy(false)
     }
   }
@@ -354,23 +412,94 @@ export function AuthPage() {
   )
 }
 
+const exchangedAuthCodes = new Set<string>()
+const verifiedTokenHashes = new Set<string>()
+
 export function AuthCallbackPage() {
-  const { user, loading } = useAuth()
+  const { user, loading, isPasswordRecovery } = useAuth()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const oauthError = searchParams.get('error_description') || searchParams.get('error')
+  const [callbackError, setCallbackError] = useState<string | null>(null)
+  const [resolving, setResolving] = useState(true)
+
+  const urlError = searchParams.get('error_description') || searchParams.get('error')
+  const flow = searchParams.get('flow')
+  const otpType = searchParams.get('type')
+  const code = searchParams.get('code')
+  const tokenHash = searchParams.get('token_hash')
+
+  const isRecoveryFlow = flow === 'recovery' || otpType === 'recovery' || isPasswordRecovery
 
   useEffect(() => {
-    if (!loading && user) {
+    let active = true
+
+    const completeCallback = async () => {
+      if (urlError) {
+        setResolving(false)
+        return
+      }
+      if (!supabase) {
+        setResolving(false)
+        return
+      }
+
+      try {
+        // Deduplicate single-use PKCE/OTP verification against React StrictMode double-effects
+        if (code && !exchangedAuthCodes.has(code)) {
+          exchangedAuthCodes.add(code)
+          const { data: sessionRes } = await supabase.auth.getSession()
+          if (!sessionRes.session) {
+            const { error: exErr } = await supabase.auth.exchangeCodeForSession(code)
+            if (exErr && active) {
+              setCallbackError(getSupabaseErrorMessage(exErr, 'Authentication link expired or already used.'))
+            }
+          }
+          window.history.replaceState({}, document.title, window.location.pathname + (flow ? `?flow=${flow}` : ''))
+        } else if (tokenHash && otpType && !verifiedTokenHashes.has(tokenHash)) {
+          verifiedTokenHashes.add(tokenHash)
+          const validType = otpType as 'signup' | 'recovery' | 'email_change' | 'invite' | 'magiclink'
+          const { error: otpErr } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type: validType })
+          if (otpErr && active) {
+            setCallbackError(getSupabaseErrorMessage(otpErr, 'Email verification link is invalid or expired.'))
+          }
+          window.history.replaceState({}, document.title, window.location.pathname + (flow ? `?flow=${flow}` : ''))
+        }
+      } catch (err) {
+        if (active) {
+          setCallbackError(getSupabaseErrorMessage(err, 'Could not complete authentication callback.'))
+        }
+      } finally {
+        if (active) setResolving(false)
+      }
+    }
+
+    void completeCallback()
+    return () => {
+      active = false
+    }
+  }, [code, tokenHash, otpType, flow, urlError])
+
+  useEffect(() => {
+    if (resolving || loading || urlError || callbackError) return
+    if (isRecoveryFlow) {
+      navigate('/auth?mode=reset', { replace: true })
+      return
+    }
+    if (user) {
       navigate('/workspaces', { replace: true })
     }
-  }, [loading, user, navigate])
+  }, [resolving, loading, user, urlError, callbackError, isRecoveryFlow, navigate])
 
-  if (oauthError) {
+  const displayError = urlError || callbackError
+  if (displayError) {
     return (
       <div className="max-w-md mx-auto my-10 lc-card p-6 text-center space-y-4">
-        <h1 className="text-lg font-bold">Sign-In Could Not Complete</h1>
-        <p className="text-xs text-red-400">{oauthError}</p>
+        <h1 className="text-lg font-bold">
+          {flow === 'signup' || otpType === 'signup'
+            ? 'Email Confirmation Could Not Complete'
+            : 'Sign-In Could Not Complete'}
+        </h1>
+        <p className="text-xs text-red-400">{displayError}</p>
         <button
           type="button"
           onClick={() => navigate('/auth', { replace: true })}
@@ -385,13 +514,19 @@ export function AuthCallbackPage() {
   return (
     <div className="max-w-md mx-auto my-12 lc-card p-8 text-center space-y-3">
       <Loader2 className="h-7 w-7 animate-spin text-[#C4A5FF] mx-auto" />
-      <h1 className="text-base font-bold">Completing authentication...</h1>
+      <h1 className="text-base font-bold">
+        {isRecoveryFlow
+          ? 'Preparing password reset...'
+          : flow === 'signup' || otpType === 'signup'
+            ? 'Confirming your email address...'
+            : 'Completing authentication...'}
+      </h1>
       <p className="text-xs text-[var(--lc-text-muted)]">
-        {loading
+        {resolving || loading
           ? 'Verifying your Supabase session securely.'
           : 'If not redirected automatically, return to the sign-in page.'}
       </p>
-      {!loading && !user ? (
+      {!resolving && !loading && !user ? (
         <button
           type="button"
           onClick={() => navigate('/auth', { replace: true })}

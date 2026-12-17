@@ -3,7 +3,9 @@ import { RequireAdmin } from './components/auth/RequireAdmin'
 import { RequireAuth } from './components/auth/RequireAuth'
 import { AppShell } from './components/layout/AppShell'
 import { AuthProvider } from './contexts/AuthContext'
+import { NavigationGuardProvider } from './contexts/NavigationGuardContext'
 import { ThemeProvider } from './contexts/ThemeContext'
+import { ToastProvider } from './contexts/ToastContext'
 import { AccountPage } from './pages/AccountPage'
 import { AdminDashboardPage } from './pages/AdminDashboardPage'
 import { AuthCallbackPage, AuthPage } from './pages/AuthPage'
@@ -29,8 +31,9 @@ import { SongsLibraryPage } from './pages/SongsLibraryPage'
 export function App() {
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <BrowserRouter>
+      <ToastProvider>
+        <AuthProvider>
+          <BrowserRouter>
           <Routes>
             {/* Public / RLS-enforced live presentation & stage routes */}
             <Route path="/present/:id" element={<LivePresenterPage />} />
@@ -40,7 +43,8 @@ export function App() {
             <Route
               path="*"
               element={
-                <AppShell>
+                <NavigationGuardProvider>
+                  <AppShell>
                   <Routes>
                     {/* Public Visitor / Auth / OAuth Callback / Explicit Share & Remote Routes */}
                     <Route path="/" element={<LandingHomePage />} />
@@ -70,11 +74,13 @@ export function App() {
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
                 </AppShell>
+                </NavigationGuardProvider>
               }
             />
           </Routes>
-        </BrowserRouter>
-      </AuthProvider>
+          </BrowserRouter>
+        </AuthProvider>
+      </ToastProvider>
     </ThemeProvider>
   )
 }

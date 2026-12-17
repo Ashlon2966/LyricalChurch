@@ -1,6 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Session, User } from '@supabase/supabase-js'
-import { getAppOrigin } from '../lib/appOrigin'
+import {
+  buildEmailChangeCallbackUrl,
+  buildOAuthCallbackUrl,
+  buildPasswordRecoveryUrl,
+  buildSignupCallbackUrl,
+} from '../lib/appOrigin'
+import { AuthFetchCoordinator, stabilizeUserReference } from '../lib/authSessionStabilizer'
+import { ensureVerifiedCallerProfile, type ProfileRecoveryClient } from '../lib/profileRecovery'
 import { isTauriRuntime } from '../lib/runtime'
 import { getSupabaseErrorMessage, isSupabaseConfigured, supabase } from '../lib/supabase'
 import { lockSessionLocalPointers } from '../services/localCache'
@@ -42,6 +49,7 @@ interface AuthContextValue {
   signInWithProvider: (provider: 'google' | 'azure' | 'apple') => Promise<AuthResult>
   sendPasswordReset: (email: string) => Promise<AuthResult>
   updatePassword: (newPassword: string) => Promise<AuthResult>
+  requestEmailChange: (newEmail: string) => Promise<AuthResult & { confirmationPending?: boolean }>
   clearPasswordRecovery: () => void
   signOut: () => Promise<void>
   refreshProfile: () => Promise<void>
@@ -67,6 +75,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     azure: false,
     apple: false,
   })
+  const authCoordRef = useRef(new AuthFetchCoordinator())
+  const activeProfileOwnerRef = useRef<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     const handleOnline = () => {
@@ -107,38 +125,68 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
   }, [isOnline])
 
-  const fetchProfile = useCallback(async (userId: string) => {
-    if (!supabase) {
+  const fetchProfile = useCallback(async (userId: string, options: { force?: boolean } = {}) => {
+    const sb = supabase
+    if (!sb) {
       setRolesLoaded(true)
       return
     }
-    try {
-      const [{ data, error }, { data: roleRows }, ownerRes, slotRes] = await Promise.all([
-        supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
-        supabase.from('user_roles').select('role').eq('user_id', userId),
-        supabase.rpc('is_platform_owner', { uid: userId }).then((r) => r, () => ({ data: false, error: null })),
-        supabase.rpc('get_caller_superadmin_slot').then((r) => r, () => ({ data: null, error: null })),
-      ])
+    const coord = authCoordRef.current
+    await coord.runProfileLoad(
+      userId,
+      async () => {
+        const startEpoch = coord.getEpoch()
+        try {
+          const [profileRes, { data: roleRows }, ownerRes, slotRes] = await Promise.all([
+            ensureVerifiedCallerProfile(sb as unknown as ProfileRecoveryClient, userId),
+            sb.from('user_roles').select('role').eq('user_id', userId),
+            sb.rpc('is_platform_owner', { uid: userId }).then((r) => r, () => ({ data: false, error: null })),
+            sb.rpc('get_caller_superadmin_slot').then((r) => r, () => ({ data: null, error: null })),
+          ])
 
-      if (!error && data) {
-        setProfile(data as Profile)
-      }
-      if (Array.isArray(roleRows)) {
-        setRoles(roleRows.map((r) => r.role as PlatformRole))
-      } else {
-        setRoles([])
-      }
-      setIsPlatformOwner(Boolean(!ownerRes.error && ownerRes.data))
-      setSuperadminSlot(
-        !slotRes.error && typeof slotRes.data === 'number' ? slotRes.data : null
-      )
-    } catch {
-      setRoles([])
-      setIsPlatformOwner(false)
-      setSuperadminSlot(null)
-    } finally {
-      setRolesLoaded(true)
-    }
+          // Discard stale response if user signed out or switched accounts mid-flight
+          if (!mountedRef.current || coord.getEpoch() !== startEpoch) return
+
+          if (profileRes.ok && profileRes.user.id === userId) {
+            activeProfileOwnerRef.current = profileRes.user.id
+            setProfile(profileRes.profile as unknown as Profile)
+          } else if (
+            profileRes.ok ||
+            (profileRes.reason !== 'network' && profileRes.reason !== 'offline') ||
+            activeProfileOwnerRef.current !== userId
+          ) {
+            activeProfileOwnerRef.current = null
+            setProfile(null)
+          }
+
+          if (Array.isArray(roleRows) && profileRes.ok) {
+            setRoles(roleRows.map((r) => r.role as PlatformRole))
+          } else if (!profileRes.ok && profileRes.reason === 'session_invalid') {
+            setRoles([])
+          } else if (Array.isArray(roleRows)) {
+            setRoles(roleRows.map((r) => r.role as PlatformRole))
+          } else {
+            setRoles([])
+          }
+          setIsPlatformOwner(Boolean(!ownerRes.error && ownerRes.data))
+          setSuperadminSlot(
+            !slotRes.error && typeof slotRes.data === 'number' ? slotRes.data : null
+          )
+        } catch {
+          if (!mountedRef.current || coord.getEpoch() !== startEpoch) return
+          activeProfileOwnerRef.current = null
+          setProfile(null)
+          setRoles([])
+          setIsPlatformOwner(false)
+          setSuperadminSlot(null)
+        } finally {
+          if (mountedRef.current && coord.getEpoch() === startEpoch) {
+            setRolesLoaded(true)
+          }
+        }
+      },
+      options
+    )
   }, [])
 
   useEffect(() => {
@@ -148,6 +196,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     let active = true
+    const coord = authCoordRef.current
+
     supabase.auth.getSession().then(async ({ data }) => {
       if (!active) return
       let validSession = data.session
@@ -163,13 +213,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (!active) return
+      const nextUid = validSession?.user?.id ?? null
       setSession(validSession)
-      setUser(validSession?.user ?? null)
-      if (validSession?.user) {
-        await fetchProfile(validSession.user.id)
-        void appSyncCoordinator.setActiveUser(validSession.user.id)
+      setUser((prev) => stabilizeUserReference(prev, validSession?.user ?? null))
+      if (nextUid) {
+        if (activeProfileOwnerRef.current && activeProfileOwnerRef.current !== nextUid) {
+          activeProfileOwnerRef.current = null
+          setProfile(null)
+          setRoles([])
+          setIsPlatformOwner(false)
+          setSuperadminSlot(null)
+          setRolesLoaded(false)
+        }
+        if (coord.shouldFetchProfile('BOOTSTRAP', nextUid)) {
+          await fetchProfile(nextUid)
+        }
+        if (coord.shouldSyncActiveUser(nextUid)) {
+          void appSyncCoordinator.setActiveUser(nextUid)
+        }
       } else {
-        void appSyncCoordinator.setActiveUser(null)
+        activeProfileOwnerRef.current = null
+        setProfile(null)
+        coord.resetForSignOut()
+        if (coord.shouldSyncActiveUser(null)) {
+          void appSyncCoordinator.setActiveUser(null)
+        }
       }
       if (active) setLoading(false)
     })
@@ -179,12 +247,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setIsPasswordRecovery(true)
       }
       setSession(nextSession)
-      setUser(nextSession?.user ?? null)
-      if (nextSession?.user) {
-        void fetchProfile(nextSession.user.id)
-        void appSyncCoordinator.setActiveUser(nextSession.user.id)
+      setUser((prev) => stabilizeUserReference(prev, nextSession?.user ?? null))
+      const nextUid = nextSession?.user?.id ?? null
+
+      if (nextUid) {
+        if (activeProfileOwnerRef.current && activeProfileOwnerRef.current !== nextUid) {
+          activeProfileOwnerRef.current = null
+          setProfile(null)
+          setRoles([])
+          setIsPlatformOwner(false)
+          setSuperadminSlot(null)
+          setRolesLoaded(false)
+        }
+        const mappedEvent =
+          event === 'INITIAL_SESSION' ||
+          event === 'SIGNED_IN' ||
+          event === 'TOKEN_REFRESHED' ||
+          event === 'USER_UPDATED' ||
+          event === 'PASSWORD_RECOVERY'
+            ? event
+            : 'SIGNED_IN'
+
+        if (coord.shouldFetchProfile(mappedEvent, nextUid)) {
+          void fetchProfile(nextUid, { force: mappedEvent === 'USER_UPDATED' })
+        }
+        if (coord.shouldSyncActiveUser(nextUid)) {
+          void appSyncCoordinator.setActiveUser(nextUid)
+        }
       } else {
-        void appSyncCoordinator.setActiveUser(null)
+        activeProfileOwnerRef.current = null
+        coord.resetForSignOut()
+        if (coord.shouldSyncActiveUser(null)) {
+          void appSyncCoordinator.setActiveUser(null)
+        }
         setProfile(null)
         setRoles([])
         setIsPlatformOwner(false)
@@ -221,12 +316,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!navigator.onLine) {
       return { error: 'Cannot create a new account while offline. Please connect to the internet.' }
     }
-    const origin = getAppOrigin()
     const { data, error } = await supabase.auth.signUp({
       email,
       password,
       options: {
-        emailRedirectTo: `${origin}/auth`,
+        emailRedirectTo: buildSignupCallbackUrl(),
         data: {
           full_name: fullName,
           display_name: fullName || email.split('@')[0],
@@ -252,11 +346,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!navigator.onLine) {
       return { error: 'Internet connection required to sign in with OAuth.' }
     }
-    const origin = getAppOrigin()
     const { error } = await supabase.auth.signInWithOAuth({
       provider,
       options: {
-        redirectTo: `${origin}/auth/callback`,
+        redirectTo: buildOAuthCallbackUrl(),
       },
     })
     return { error: error ? getSupabaseErrorMessage(error) : null }
@@ -269,9 +362,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!navigator.onLine) {
       return { error: 'Internet connection required to send a password reset email.' }
     }
-    const origin = getAppOrigin()
     const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: `${origin}/auth?mode=reset`,
+      redirectTo: buildPasswordRecoveryUrl(),
     })
     return { error: error ? getSupabaseErrorMessage(error) : null }
   }
@@ -283,12 +375,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { error: error ? getSupabaseErrorMessage(error) : null }
   }
 
+  const requestEmailChange = async (
+    newEmail: string
+  ): Promise<AuthResult & { confirmationPending?: boolean }> => {
+    if (!supabase || !user) return { error: notConfiguredError }
+    if (!navigator.onLine) {
+      return { error: 'Internet connection required to request an email address change.' }
+    }
+    const clean = newEmail.trim().toLowerCase()
+    if (!clean) {
+      return { error: 'New email address is required.' }
+    }
+    if (user.email && user.email.trim().toLowerCase() === clean) {
+      return { error: 'New email address matches your current email.' }
+    }
+    const { error } = await supabase.auth.updateUser(
+      { email: clean },
+      { emailRedirectTo: buildEmailChangeCallbackUrl() }
+    )
+    if (error) {
+      return { error: getSupabaseErrorMessage(error) }
+    }
+    return { error: null, confirmationPending: true }
+  }
+
   const clearPasswordRecovery = () => setIsPasswordRecovery(false)
 
   const signOut = async () => {
     const prevUserId = user?.id
+    authCoordRef.current.resetForSignOut()
+    authCoordRef.current.shouldSyncActiveUser(null)
     await appSyncCoordinator.setActiveUser(null)
     await lockSessionLocalPointers(prevUserId)
+    activeProfileOwnerRef.current = null
     setProfile(null)
     setRoles([])
     setIsPlatformOwner(false)
@@ -303,11 +422,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const refreshProfile = async () => {
-    if (user) await fetchProfile(user.id)
+    if (user) await fetchProfile(user.id, { force: true })
   }
 
   const updateProfile = async (patch: Partial<Profile>): Promise<AuthResult> => {
     if (!supabase || !user) return { error: notConfiguredError }
+    const profileCheck = await ensureVerifiedCallerProfile(
+      supabase as unknown as ProfileRecoveryClient,
+      user.id
+    )
+    if (!profileCheck.ok) {
+      return { error: profileCheck.message }
+    }
+    const verifiedUid = profileCheck.user.id
+
     // Restrict update payload to explicitly editable user profile columns (never send protected columns)
     const allowedPatch: Record<string, unknown> = {}
     const editableKeys = [
@@ -334,11 +462,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data, error } = await supabase
       .from('profiles')
       .update(allowedPatch)
-      .eq('id', user.id)
+      .eq('id', verifiedUid)
       .select()
       .single()
 
     if (error) return { error: getSupabaseErrorMessage(error) }
+    activeProfileOwnerRef.current = verifiedUid
     setProfile(data as Profile)
     return { error: null }
   }
@@ -375,6 +504,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         signInWithProvider,
         sendPasswordReset,
         updatePassword,
+        requestEmailChange,
         clearPasswordRecovery,
         signOut,
         refreshProfile,

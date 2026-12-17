@@ -17,6 +17,7 @@ export function SlideStageCanvas({
   editable = false,
   selectedLayerId,
   onSelectLayer,
+  onBeforeInteract,
   onUpdateLayer,
   onPointerMoveCanvas,
   remoteCursors = [],
@@ -30,7 +31,8 @@ export function SlideStageCanvas({
   editable?: boolean
   selectedLayerId?: string | null
   onSelectLayer?: (id: string | null) => void
-  onUpdateLayer?: (id: string, patch: Partial<SlideLayer>) => void
+  onBeforeInteract?: (layerId: string, mode: 'move' | 'resize' | 'rotate') => void
+  onUpdateLayer?: (id: string, patch: Partial<SlideLayer>, opts?: { pushUndo?: boolean }) => void
   onPointerMoveCanvas?: (xPct: number, yPct: number) => void
   remoteCursors?: RemoteCursor[]
   timelinePlayTick?: number
@@ -39,6 +41,7 @@ export function SlideStageCanvas({
   scale?: number
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const interactionCheckpointSentRef = useRef(false)
   const [snapLines, setSnapLines] = useState<{ v?: number; h?: number }>({})
   const [dragState, setDragState] = useState<{
     mode: 'move' | 'resize' | 'rotate'
@@ -70,6 +73,10 @@ export function SlideStageCanvas({
     if (!dragState || !editable || !onUpdateLayer) return
 
     const onMove = (e: PointerEvent) => {
+      if (!interactionCheckpointSentRef.current) {
+        interactionCheckpointSentRef.current = true
+        onBeforeInteract?.(dragState.layerId, dragState.mode)
+      }
       const dx = (e.clientX - dragState.startX) / scale
       const dy = (e.clientY - dragState.startY) / scale
 
@@ -93,18 +100,19 @@ export function SlideStageCanvas({
           nextSnaps.h = canvasCenterY
         }
         setSnapLines(nextSnaps)
-        onUpdateLayer(dragState.layerId, { x: nextX, y: nextY })
+        onUpdateLayer(dragState.layerId, { x: nextX, y: nextY }, { pushUndo: false })
       } else if (dragState.mode === 'resize') {
         const nextW = Math.max(80, Math.round(dragState.origW + dx))
         const nextH = Math.max(40, Math.round(dragState.origH + dy))
-        onUpdateLayer(dragState.layerId, { width: nextW, height: nextH })
+        onUpdateLayer(dragState.layerId, { width: nextW, height: nextH }, { pushUndo: false })
       } else if (dragState.mode === 'rotate') {
         const nextRot = Math.round((dragState.origRot + dx * 0.45) % 360)
-        onUpdateLayer(dragState.layerId, { rotation: nextRot })
+        onUpdateLayer(dragState.layerId, { rotation: nextRot }, { pushUndo: false })
       }
     }
 
     const onUp = () => {
+      interactionCheckpointSentRef.current = false
       setDragState(null)
       setSnapLines({})
     }
@@ -154,6 +162,7 @@ export function SlideStageCanvas({
   return (
     <div
       ref={containerRef}
+      tabIndex={editable ? 0 : undefined}
       onPointerMove={(e) => {
         if (!onPointerMoveCanvas || !containerRef.current) return
         const rect = containerRef.current.getBoundingClientRect()
@@ -162,9 +171,11 @@ export function SlideStageCanvas({
         onPointerMoveCanvas(xPct, yPct)
       }}
       onClick={(e) => {
-        if (editable && e.target === e.currentTarget) onSelectLayer?.(null)
+        if (!editable) return
+        containerRef.current?.focus()
+        if (e.target === e.currentTarget) onSelectLayer?.(null)
       }}
-      className="relative overflow-hidden rounded-xl shadow-2xl border border-white/10 select-none mx-auto"
+      className="relative overflow-hidden rounded-xl shadow-2xl border border-white/10 select-none mx-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]/60"
       style={{ width: displayW, height: displayH }}
     >
       {/* Scaled Virtual Canvas */}
@@ -176,7 +187,9 @@ export function SlideStageCanvas({
           transform: `scale(${scale})`,
         }}
         onClick={(e) => {
-          if (editable && e.target === e.currentTarget) onSelectLayer?.(null)
+          if (!editable) return
+          containerRef.current?.focus()
+          if (e.target === e.currentTarget) onSelectLayer?.(null)
         }}
       >
         {/* Background Layer */}
@@ -244,8 +257,10 @@ export function SlideStageCanvas({
               onPointerDown={(e) => {
                 if (!editable) return
                 e.stopPropagation()
+                containerRef.current?.focus()
                 onSelectLayer?.(layer.id)
                 if (layer.locked) return
+                interactionCheckpointSentRef.current = false
                 setDragState({
                   mode: 'move',
                   layerId: layer.id,
@@ -351,6 +366,8 @@ export function SlideStageCanvas({
                   <div
                     onPointerDown={(e) => {
                       e.stopPropagation()
+                      containerRef.current?.focus()
+                      interactionCheckpointSentRef.current = false
                       setDragState({
                         mode: 'resize',
                         layerId: layer.id,
@@ -369,6 +386,8 @@ export function SlideStageCanvas({
                   <div
                     onPointerDown={(e) => {
                       e.stopPropagation()
+                      containerRef.current?.focus()
+                      interactionCheckpointSentRef.current = false
                       setDragState({
                         mode: 'rotate',
                         layerId: layer.id,

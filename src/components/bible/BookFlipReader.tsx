@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
 import { Bookmark, ChevronLeft, ChevronRight, Volume2, VolumeX, Zap } from 'lucide-react'
+import { computeFlipLeafIndices, paginateBibleVerses } from '../../lib/bibleProgress'
 
 interface VerseEntry {
   verse: number
@@ -62,64 +63,119 @@ export function BookFlipReader({
   const [flipState, setFlipState] = useState<'idle' | 'next' | 'prev'>('idle')
   const [flippingFrom, setFlippingFrom] = useState(0)
 
+  const flipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null)
+
   // Paginate verses cleanly (~9 verses per page so left+right spread holds ~18 verses comfortably)
-  const pages = useMemo(() => {
-    const perPage = 9
-    const chunks: VerseEntry[][] = []
-    for (let i = 0; i < verses.length; i += perPage) {
-      chunks.push(verses.slice(i, i + perPage))
-    }
-    if (chunks.length === 0) chunks.push([])
-    return chunks
-  }, [verses])
+  const pages = useMemo(() => paginateBibleVerses(verses, 9), [verses])
 
   const totalSpreads = Math.max(1, Math.ceil(pages.length / 2))
 
   useEffect(() => {
+    if (flipTimerRef.current) {
+      clearTimeout(flipTimerRef.current)
+      flipTimerRef.current = null
+    }
     setSpreadIndex(0)
     setFlipState('idle')
   }, [bookName, chapter, translationCode])
 
-  const turnNext = () => {
+  useEffect(() => {
+    return () => {
+      if (flipTimerRef.current) {
+        clearTimeout(flipTimerRef.current)
+      }
+    }
+  }, [])
+
+  const turnNext = useCallback(() => {
+    if (flipState !== 'idle') return
     if (spreadIndex + 1 >= totalSpreads) {
       onNextChapter()
       return
     }
     if (soundEnabled) playSoftPageTurnSound()
     if (lightweight) {
-      setSpreadIndex((s) => s + 1)
+      setSpreadIndex((s) => Math.min(totalSpreads - 1, s + 1))
       return
     }
     setFlippingFrom(spreadIndex)
     setFlipState('next')
-    setTimeout(() => {
+    flipTimerRef.current = setTimeout(() => {
       setSpreadIndex((s) => Math.min(totalSpreads - 1, s + 1))
       setFlipState('idle')
+      flipTimerRef.current = null
     }, 520)
-  }
+  }, [flipState, spreadIndex, totalSpreads, onNextChapter, soundEnabled, lightweight])
 
-  const turnPrev = () => {
+  const turnPrev = useCallback(() => {
+    if (flipState !== 'idle') return
     if (spreadIndex <= 0) {
       onPrevChapter()
       return
     }
     if (soundEnabled) playSoftPageTurnSound()
     if (lightweight) {
-      setSpreadIndex((s) => s - 1)
+      setSpreadIndex((s) => Math.max(0, s - 1))
       return
     }
     setFlippingFrom(spreadIndex)
     setFlipState('prev')
-    setTimeout(() => {
+    flipTimerRef.current = setTimeout(() => {
       setSpreadIndex((s) => Math.max(0, s - 1))
       setFlipState('idle')
+      flipTimerRef.current = null
     }, 520)
+  }, [flipState, spreadIndex, onPrevChapter, soundEnabled, lightweight])
+
+  // Keyboard navigation (Left/Right arrow keys when not typing in an input)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        turnNext()
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        turnPrev()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [turnNext, turnPrev])
+
+  const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0]
+    if (t) touchStartRef.current = { x: t.clientX, y: t.clientY }
+  }
+
+  const handleTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current
+    touchStartRef.current = null
+    const t = e.changedTouches[0]
+    if (!start || !t) return
+    const dx = t.clientX - start.x
+    const dy = t.clientY - start.y
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (dx < 0) turnNext()
+      else turnPrev()
+    }
   }
 
   const leftPageIdx = spreadIndex * 2
   const rightPageIdx = spreadIndex * 2 + 1
   const leftVerses = pages[leftPageIdx] ?? []
   const rightVerses = pages[rightPageIdx] ?? []
+  const flipLeaf = computeFlipLeafIndices(flippingFrom, flipState)
 
   const renderPageContent = (pageVerses: VerseEntry[], pageNumber: number) => (
     <div className="h-full flex flex-col justify-between p-5 sm:p-7 text-[#2A2118] select-text">
@@ -198,7 +254,11 @@ export function BookFlipReader({
 
       {/* Leather Cover + Two-Page 3D Spread */}
       <div
-        className="relative rounded-3xl p-3 sm:p-5 shadow-2xl border border-[#4A2E20]"
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        tabIndex={0}
+        aria-label={`${bookName} chapter ${chapter} book spread, use left and right arrows or swipe to turn pages`}
+        className="relative rounded-3xl p-3 sm:p-5 shadow-2xl border border-[#4A2E20] focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/60"
         style={{
           background: 'linear-gradient(135deg, #2C1B18 0%, #3F2620 45%, #231412 100%)',
           perspective: '2200px',
@@ -267,7 +327,7 @@ export function BookFlipReader({
                   boxShadow: '-12px 0 35px rgba(0,0,0,0.3)',
                 }}
               >
-                {renderPageContent(pages[flippingFrom * 2 + 1] ?? [], flippingFrom * 2 + 2)}
+                {renderPageContent(pages[flipLeaf.frontPageIdx] ?? [], flipLeaf.frontPageIdx + 1)}
               </div>
               <div
                 className="absolute inset-0 bg-[#F3E6CE] border-r border-[#C9B796]"
@@ -277,7 +337,7 @@ export function BookFlipReader({
                   boxShadow: '12px 0 35px rgba(0,0,0,0.28)',
                 }}
               >
-                {renderPageContent(pages[(flippingFrom + 1) * 2] ?? [], (flippingFrom + 1) * 2 + 1)}
+                {renderPageContent(pages[flipLeaf.backPageIdx] ?? [], flipLeaf.backPageIdx + 1)}
               </div>
             </div>
           ) : null}

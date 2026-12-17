@@ -5,6 +5,7 @@ import { exportDeckAsZip, exportDeckToPdf, exportSingleSlideImage } from '../../
 import { ensureGoogleFontLoaded, registerCustomFontFromFile, WORLD_FONTS } from '../../lib/fonts'
 import { optimizeImageForUpload } from '../../lib/imageOptimizer'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../../lib/lyricSplitter'
+import { createBlankDeck, createBlankSlide } from '../../lib/studioLifecycle'
 import { getSongDetailUnified, listSongsUnified } from '../../services/songStore'
 import type { Song } from '../../types/database'
 import {
@@ -842,30 +843,58 @@ export function NewPresentationWizardModal({
   onCreateDeck: (deck: PresentationDeck) => void
   onClose: () => void
 }) {
-  const [title, setTitle] = useState('Sunday Worship Presentation')
+  const [title, setTitle] = useState('Untitled Presentation')
   const [category, setCategory] = useState<ContentCategory>('worship_lyrics')
   const [aspect, setAspect] = useState<PresentationDeck['aspectRatio']>('16:9')
   const [width, setWidth] = useState(1920)
   const [height, setHeight] = useState(1080)
   const [unit, setUnit] = useState<'px' | 'mm' | 'in'>('px')
   const [bgIndex, setBgIndex] = useState(0)
+  const [includeTitleSlide, setIncludeTitleSlide] = useState(false)
   const [rawLyrics, setRawLyrics] = useState('')
   const [linesPerSlide, setLinesPerSlide] = useState(2)
   const [churchName, setChurchName] = useState('')
   const [eventName, setEventName] = useState('')
 
+  const handleStartBlank = () => {
+    const bgPreset = BUILTIN_BG_PRESETS[bgIndex] ?? BUILTIN_BG_PRESETS[0]
+    onCreateDeck(
+      createBlankDeck({
+        title: title.trim() || 'Untitled Presentation',
+        contentCategory: category,
+        aspectRatio: aspect,
+        width,
+        height,
+        unit,
+        headerFooter: {
+          churchName: churchName.trim(),
+          eventName: eventName.trim(),
+          showHeader: Boolean(churchName.trim() || eventName.trim()),
+        },
+        background: bgPreset.bg,
+      })
+    )
+    onClose()
+  }
+
   const handleCreate = () => {
     const bgPreset = BUILTIN_BG_PRESETS[bgIndex] ?? BUILTIN_BG_PRESETS[0]
     let slides: StudioSlide[] = []
     if (rawLyrics.trim()) {
-      slides = blocksToStudioSlides(parseLyricsToBlocks(rawLyrics), linesPerSlide)
+      slides = blocksToStudioSlides(parseLyricsToBlocks(rawLyrics), linesPerSlide).map((s) => ({
+        ...s,
+        background: createDefaultBackground(bgPreset.bg),
+      }))
+    } else if (includeTitleSlide) {
+      slides = [
+        {
+          ...createDefaultSlide('Title Slide', title.trim() || 'Untitled Presentation', eventName.trim()),
+          background: createDefaultBackground(bgPreset.bg),
+        },
+      ]
     } else {
-      slides = [createDefaultSlide('Title Slide', title.trim() || 'Worship Presentation', eventName.trim())]
+      slides = [createBlankSlide('Slide 1', bgPreset.bg)]
     }
-    slides = slides.map((s) => ({
-      ...s,
-      background: createDefaultBackground(bgPreset.bg),
-    }))
 
     onCreateDeck({
       id: crypto.randomUUID(),
@@ -893,13 +922,21 @@ export function NewPresentationWizardModal({
           <div>
             <h2 className="font-bold text-lg">Create New Presentation</h2>
             <p className="text-xs text-[var(--lc-text-muted)]">
-              Choose dimensions, content type, background style, and optional initial lyrics before designing.
+              Start with an empty blank canvas or configure dimensions, background, and initial lyrics.
             </p>
           </div>
           <button type="button" onClick={onClose} className="p-1">
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={handleStartBlank}
+          className="w-full rounded-xl border border-[#8B5CF6]/55 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 text-[#C4A5FF] py-2.5 text-xs font-semibold transition"
+        >
+          Start Blank Presentation (Empty Canvas)
+        </button>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div className="space-y-1">
@@ -1036,9 +1073,20 @@ export function NewPresentationWizardModal({
             rows={4}
             value={rawLyrics}
             onChange={(e) => setRawLyrics(e.target.value)}
-            placeholder="Leave blank for a title slide, or paste [Verse 1] / [Chorus] lyrics..."
+            placeholder="Leave blank for an empty canvas, or paste [Verse 1] / [Chorus] lyrics..."
             className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
           />
+          {!rawLyrics.trim() ? (
+            <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--lc-text-muted)] pt-1">
+              <input
+                type="checkbox"
+                checked={includeTitleSlide}
+                onChange={(e) => setIncludeTitleSlide(e.target.checked)}
+                className="accent-[#7041A5]"
+              />
+              <span>Add starter title text layer using presentation name</span>
+            </label>
+          ) : null}
         </div>
 
         <button

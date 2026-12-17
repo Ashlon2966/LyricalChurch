@@ -14,6 +14,7 @@ import {
   FolderPlus,
   Guitar,
   Heart,
+  ImagePlus,
   ListPlus,
   Loader2,
   MessageSquarePlus,
@@ -21,6 +22,7 @@ import {
   Music2,
   Plus,
   Presentation,
+  RotateCcw,
   Settings2,
   Share2,
   ShieldCheck,
@@ -33,11 +35,21 @@ import { EngagementBar } from '../components/community/EngagementBar'
 import { ReportContentModal } from '../components/community/ReportContentModal'
 import { ChordEditor, ChordSheetDisplay } from '../components/songs/ChordEditor'
 import { LyricsEditor } from '../components/songs/LyricsEditor'
+import { SongArtworkModal } from '../components/songs/SongArtworkModal'
 import { YouTubeIntegration } from '../components/songs/YouTubeIntegration'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
-import { ALL_MUSICAL_KEYS, getSemitoneDiff, transposeChordPro } from '../lib/chords'
-import { getAppOrigin } from '../lib/appOrigin'
+import {
+  ALL_MUSICAL_KEYS,
+  MAJOR_KEY_OPTIONS,
+  MINOR_KEY_OPTIONS,
+  WORSHIP_INSTRUMENTS,
+  getSemitoneDiff,
+  normalizeKeySignature,
+  transposeChordPro,
+} from '../lib/chords'
+import { getShareOrigin } from '../lib/appOrigin'
+import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import {
@@ -95,6 +107,8 @@ export function SongDetailPage() {
   const [collectionModal, setCollectionModal] = useState(false)
   const [suggestModal, setSuggestModal] = useState(false)
   const [reportModalOpen, setReportModalOpen] = useState(false)
+  const [artworkModalOpen, setArtworkModalOpen] = useState(false)
+  const [selectedInstrument, setSelectedInstrument] = useState<string>('Guitar')
   const [coverImgError, setCoverImgError] = useState(false)
   const [uploadingCover, setUploadingCover] = useState(false)
   const [coverAttribution, setCoverAttribution] = useState('')
@@ -142,15 +156,19 @@ export function SongDetailPage() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500)
   }
 
-  const loadSong = useCallback(async () => {
+  const userId = user?.id
+
+  const loadSong = useCallback(async (silent = false) => {
     if (!id) {
       setLoading(false)
       return
     }
-    setLoading(true)
+    if (!silent) {
+      setLoading(true)
+    }
     setError(null)
     try {
-      const detail = await getSongDetailUnified(id, user?.id)
+      const detail = await getSongDetailUnified(id, userId)
       if (!detail.song) {
         setSong(null)
         setLoading(false)
@@ -207,7 +225,7 @@ export function SongDetailPage() {
     } finally {
       setLoading(false)
     }
-  }, [id, user])
+  }, [id, userId])
 
   useEffect(() => {
     void loadSong()
@@ -250,6 +268,7 @@ export function SongDetailPage() {
       setSong(updated)
       setCoverAttribution('')
       setCoverImgError(false)
+      setArtworkModalOpen(false)
       showToast('Song cover artwork removed.')
     } catch (err) {
       showToast(getSupabaseErrorMessage(err, 'Could not remove cover artwork.'))
@@ -258,24 +277,81 @@ export function SongDetailPage() {
     }
   }
 
+  const handleSelectArtworkUrl = async (url: string, attribution: string) => {
+    if (!song || !user || !canEditSong) return
+    setUploadingCover(true)
+    try {
+      const updated = await updateSongDetailsUnified(
+        song,
+        {
+          cover_url: url,
+          cover_attribution: attribution.trim(),
+        },
+        user.id
+      )
+      setSong(updated)
+      setCoverAttribution(updated.cover_attribution || '')
+      setCoverImgError(false)
+      setArtworkModalOpen(false)
+      showToast('Song cover artwork updated.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not update song artwork.'))
+      throw err
+    } finally {
+      setUploadingCover(false)
+    }
+  }
+
+  const handleUploadCroppedArtwork = async (file: File, attribution: string) => {
+    if (!song || !user || !canEditSong) return
+    setUploadingCover(true)
+    try {
+      const updated = await uploadSongCoverImage(song, file, user.id, attribution)
+      setSong(updated)
+      setCoverAttribution(updated.cover_attribution || '')
+      setCoverImgError(false)
+      setArtworkModalOpen(false)
+      showToast('Cropped song cover artwork uploaded.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not upload cover artwork. Existing artwork preserved.'))
+      throw err
+    } finally {
+      setUploadingCover(false)
+    }
+  }
+
   const handleTransposeStep = (delta: -1 | 1) => {
-    const idx = ALL_MUSICAL_KEYS.indexOf(displayKey)
+    const cleanRoot = normalizeKeySignature(displayKey)
+    const isMinor = cleanRoot.endsWith('m')
+    const pool = isMinor ? MINOR_KEY_OPTIONS.map((k) => k.value) : ALL_MUSICAL_KEYS
+    const baseRoot = cleanRoot.endsWith('m') ? cleanRoot : cleanRoot.replace(/m$/, '')
+    const idx = pool.indexOf(baseRoot)
     const cur = idx === -1 ? 0 : idx
-    const next = ALL_MUSICAL_KEYS[(cur + delta + ALL_MUSICAL_KEYS.length) % ALL_MUSICAL_KEYS.length]
+    const next = pool[(cur + delta + pool.length) % pool.length]
     setDisplayKey(next)
   }
 
   const handleSaveMetadata = async (e: FormEvent) => {
     e.preventDefault()
-    if (!song) return
+    if (!song || actionBusy) return
+    const titleCheck = validateRequiredText(metaDraft.title, 'Song title', { minLength: 1, maxLength: 160 })
+    if (!titleCheck.ok) {
+      showToast(titleCheck.error || 'Song title is required.')
+      return
+    }
+    const bpmCheck = validateNumericRange(metaDraft.tempo_bpm, 'Tempo (BPM)', 20, 300, { optional: true })
+    if (!bpmCheck.ok) {
+      showToast(bpmCheck.error || 'Tempo (BPM) must be between 20 and 300.')
+      return
+    }
     setActionBusy(true)
     try {
       const updated = await updateSongDetailsUnified(song, {
-        title: metaDraft.title.trim(),
+        title: titleCheck.value,
         artist_name: metaDraft.artist_name.trim(),
         worship_band: metaDraft.worship_band.trim(),
         original_key: metaDraft.original_key,
-        tempo_bpm: metaDraft.tempo_bpm ? Number(metaDraft.tempo_bpm) : null,
+        tempo_bpm: bpmCheck.value,
         time_signature: metaDraft.time_signature,
         language: metaDraft.language,
         category_name: metaDraft.category_name,
@@ -497,19 +573,35 @@ export function SongDetailPage() {
   }
 
   const handleReviewSuggestion = async (suggestionId: string, decision: 'accepted' | 'rejected') => {
+    const note = reviewNotes[suggestionId] || ''
     setReviewingId(suggestionId)
-    const res = await reviewSongSuggestion(suggestionId, decision, reviewNotes[suggestionId] || '')
+    const res = await reviewSongSuggestion(suggestionId, decision, note)
     setReviewingId(null)
     if (res.error) {
       showToast(res.error)
       return
     }
+    setSuggestions((prev) =>
+      prev.map((s) =>
+        s.id === suggestionId
+          ? {
+              ...s,
+              status: decision,
+              moderation_note: note || s.moderation_note,
+              reviewer_id: userId ?? s.reviewer_id,
+              decided_at: new Date().toISOString(),
+            }
+          : s
+      )
+    )
     showToast(
       decision === 'accepted'
         ? 'Suggestion accepted and applied safely.'
         : 'Suggestion rejected and logged.'
     )
-    await loadSong()
+    if (decision === 'accepted') {
+      await loadSong(true)
+    }
   }
 
   const handleDownload = (format: 'txt' | 'cho') => {
@@ -553,7 +645,7 @@ export function SongDetailPage() {
           .select('token')
           .single()
         if (data?.token) {
-          await navigator.clipboard?.writeText(`${getAppOrigin()}/share/${data.token}`)
+          await navigator.clipboard?.writeText(`${getShareOrigin()}/share/${data.token}`)
           showToast('Permanent share link copied to clipboard!')
           return
         }
@@ -566,7 +658,7 @@ export function SongDetailPage() {
   }
 
   if (loading) return <LoadingState label="Loading song details..." />
-  if (error) return <ErrorState message={error} onRetry={loadSong} />
+  if (error) return <ErrorState message={error} onRetry={() => void loadSong(false)} />
   if (!song) {
     return (
       <EmptyState
@@ -600,8 +692,8 @@ export function SongDetailPage() {
         {/* Header & Primary Actions */}
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
           <div className="flex flex-col sm:flex-row items-start gap-4">
-            {/* Song Cover Artwork Thumbnail */}
-            <div className="relative w-full sm:w-44 aspect-video sm:aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shrink-0 bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
+            {/* Song Cover Artwork Showcase */}
+            <div className="relative w-full sm:w-52 aspect-video sm:aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shrink-0 shadow-lg bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
               {song.cover_url && !coverImgError ? (
                 <img
                   key={song.cover_url}
@@ -611,19 +703,28 @@ export function SongDetailPage() {
                   className="h-full w-full object-cover"
                 />
               ) : (
-                <div className="h-full w-full flex flex-col items-center justify-center text-[#C4A5FF]/75 gap-1">
-                  <Music2 className="h-9 w-9" />
+                <div className="h-full w-full flex flex-col items-center justify-center text-[#C4A5FF]/75 gap-1.5">
+                  <Music2 className="h-10 w-10" />
                   <span className="text-[10px] uppercase tracking-wider font-semibold">Worship Song</span>
                 </div>
               )}
               {canEditSong ? (
                 <div className="absolute bottom-2 right-2 flex items-center gap-1">
-                  <label
-                    title="Upload or replace song cover image (PNG, JPG, WEBP <= 5MB)"
-                    className="h-7 px-2 rounded-lg bg-black/70 hover:bg-[#7041A5] text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                  <button
+                    type="button"
+                    disabled={uploadingCover}
+                    onClick={() => setArtworkModalOpen(true)}
+                    title="Search, upload, crop, or replace song cover artwork"
+                    className="h-7 px-2.5 rounded-lg bg-black/75 hover:bg-[#7041A5] text-white text-[10px] font-semibold inline-flex items-center gap-1 transition"
                   >
-                    {uploadingCover ? <Loader2 className="h-3 w-3 animate-spin" /> : <Camera className="h-3 w-3" />}
-                    <span>{song.cover_url ? 'Replace' : 'Cover'}</span>
+                    {uploadingCover ? <Loader2 className="h-3 w-3 animate-spin" /> : <ImagePlus className="h-3 w-3" />}
+                    <span>{song.cover_url ? 'Artwork / Crop' : 'Add Cover'}</span>
+                  </button>
+                  <label
+                    title="Quick file upload"
+                    className="h-7 w-7 rounded-lg bg-black/75 hover:bg-[#7041A5] text-white inline-flex items-center justify-center cursor-pointer transition"
+                  >
+                    <Camera className="h-3 w-3" />
                     <input
                       type="file"
                       accept="image/png,image/jpeg,image/webp,image/gif"
@@ -638,7 +739,8 @@ export function SongDetailPage() {
                       disabled={uploadingCover}
                       onClick={handleCoverRemove}
                       title="Remove cover image"
-                      className="h-7 w-7 rounded-lg bg-black/70 hover:bg-red-600 text-white inline-flex items-center justify-center transition"
+                      aria-label="Remove cover image"
+                      className="h-7 w-7 rounded-lg bg-black/75 hover:bg-red-600 text-white inline-flex items-center justify-center transition"
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -884,36 +986,75 @@ export function SongDetailPage() {
             </div>
 
             {activeTab === 'chords' && chordPro.trim() ? (
-              <div className="flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-xs">
-                <span className="text-[var(--lc-text-muted)]">Transpose:</span>
-                <button
-                  type="button"
-                  onClick={() => handleTransposeStep(-1)}
-                  title="Transpose down 1 semitone"
-                  className="p-1 rounded hover:bg-[#7041A5]/20"
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-                <select
-                  aria-label="Transpose target key"
-                  value={displayKey}
-                  onChange={(e) => setDisplayKey(e.target.value)}
-                  className="bg-transparent font-bold text-[#C4A5FF] focus:outline-none"
-                >
-                  {ALL_MUSICAL_KEYS.map((k) => (
-                    <option key={k} value={k} className="bg-[#191920]">
-                      {k}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => handleTransposeStep(1)}
-                  title="Transpose up 1 semitone"
-                  className="p-1 rounded hover:bg-[#7041A5]/20"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-xs">
+                  <span className="text-[var(--lc-text-muted)]">Key:</span>
+                  <button
+                    type="button"
+                    onClick={() => handleTransposeStep(-1)}
+                    title="Transpose down 1 semitone"
+                    aria-label="Transpose down 1 semitone"
+                    className="p-1 rounded hover:bg-[#7041A5]/20"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <select
+                    aria-label="Transpose target key"
+                    value={displayKey}
+                    onChange={(e) => setDisplayKey(e.target.value)}
+                    className="bg-transparent font-bold text-[#C4A5FF] focus:outline-none"
+                  >
+                    <optgroup label="Major Keys" className="bg-[#191920]">
+                      {MAJOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value} className="bg-[#191920]">
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Minor Keys" className="bg-[#191920]">
+                      {MINOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value} className="bg-[#191920]">
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleTransposeStep(1)}
+                    title="Transpose up 1 semitone"
+                    aria-label="Transpose up 1 semitone"
+                    className="p-1 rounded hover:bg-[#7041A5]/20"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                  {displayKey !== (chordBaseKey || song.original_key || 'C') ? (
+                    <button
+                      type="button"
+                      onClick={() => setDisplayKey(chordBaseKey || song.original_key || 'C')}
+                      title="Reset to original key"
+                      className="ml-1 inline-flex items-center gap-1 rounded bg-[#7041A5]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#C4A5FF]"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" /> Reset
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-xs">
+                  <Guitar className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                  <select
+                    aria-label="Worship instrument selector"
+                    value={selectedInstrument}
+                    onChange={(e) => setSelectedInstrument(e.target.value)}
+                    className="bg-transparent font-medium focus:outline-none"
+                  >
+                    {WORSHIP_INSTRUMENTS.map((inst) => (
+                      <option key={inst} value={inst} className="bg-[#191920]">
+                        {inst}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             ) : null}
           </div>
@@ -1258,11 +1399,20 @@ export function SongDetailPage() {
                     onChange={(e) => setMetaDraft((d) => ({ ...d, original_key: e.target.value }))}
                     className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
                   >
-                    {[...ALL_MUSICAL_KEYS, 'Am', 'Bm', 'Cm', 'Dm', 'Em', 'Fm', 'Gm'].map((k) => (
-                      <option key={k} value={k}>
-                        {k}
-                      </option>
-                    ))}
+                    <optgroup label="Major Keys">
+                      {MAJOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Minor Keys">
+                      {MINOR_KEY_OPTIONS.map((k) => (
+                        <option key={k.value} value={k.value}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                 </div>
                 <div className="space-y-1">
@@ -1655,6 +1805,20 @@ export function SongDetailPage() {
           reportedUserId={song.created_by}
           onClose={() => setReportModalOpen(false)}
           onSubmitted={(msg) => showToast(msg)}
+        />
+      ) : null}
+
+      {artworkModalOpen && song && canEditSong ? (
+        <SongArtworkModal
+          songTitle={song.title}
+          artistName={song.artist_name}
+          currentCoverUrl={song.cover_url}
+          currentAttribution={coverAttribution || song.cover_attribution || ''}
+          busy={uploadingCover}
+          onClose={() => setArtworkModalOpen(false)}
+          onSelectUrl={handleSelectArtworkUrl}
+          onUploadCroppedFile={handleUploadCroppedArtwork}
+          onRemoveArtwork={handleCoverRemove}
         />
       ) : null}
     </div>

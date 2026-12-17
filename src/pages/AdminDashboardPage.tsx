@@ -63,6 +63,19 @@ import {
 } from '../services/adminStore'
 import { reviewSongSuggestion } from '../services/communityStore'
 import { createSongUnified, updateSongDetailsUnified } from '../services/songStore'
+import {
+  adjustAdminOverviewCounts,
+  patchAdminUserProfileInList,
+  patchAdminUserRoleInList,
+  patchAdminUserStatusInList,
+  patchReportResolutionInList,
+  patchSongInAdminList,
+  patchSongModerationInList,
+  patchSuggestionDecisionInList,
+  patchTemplateModerationInList,
+  removeEntityById,
+  upsertPlatformSettingInList,
+} from '../lib/adminStateHelpers'
 import { ALL_MUSICAL_KEYS } from '../lib/chords'
 import type {
   ActivityLogItem,
@@ -117,9 +130,11 @@ export function AdminDashboardPage() {
   const [completeAuditLogs, setCompleteAuditLogs] = useState<PlatformAuditLog[]>([])
   const [auditLoading, setAuditLoading] = useState(false)
   const [auditSearch, setAuditSearch] = useState('')
+  const [debouncedAuditSearch, setDebouncedAuditSearch] = useState('')
   const [auditActorType, setAuditActorType] = useState<AuditActorType | ''>('')
   const [auditEntityTable, setAuditEntityTable] = useState('')
   const [auditActionQuery, setAuditActionQuery] = useState('')
+  const [debouncedAuditActionQuery, setDebouncedAuditActionQuery] = useState('')
   const [auditFromDate, setAuditFromDate] = useState('')
   const [auditToDate, setAuditToDate] = useState('')
   const [selectedAuditRow, setSelectedAuditRow] = useState<PlatformAuditLog | null>(null)
@@ -192,6 +207,14 @@ export function AdminDashboardPage() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500)
   }
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedAuditSearch(auditSearch)
+      setDebouncedAuditActionQuery(auditActionQuery)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [auditSearch, auditActionQuery])
+
   const loadAuditHistory = useCallback(async () => {
     if (!isPlatformOwner) return
     setAuditLoading(true)
@@ -200,8 +223,8 @@ export function AdminDashboardPage() {
         limit: 150,
         actorType: auditActorType,
         entityTable: auditEntityTable,
-        actionQuery: auditActionQuery,
-        search: auditSearch,
+        actionQuery: debouncedAuditActionQuery,
+        search: debouncedAuditSearch,
         fromTs: auditFromDate ? new Date(`${auditFromDate}T00:00:00`).toISOString() : null,
         toTs: auditToDate ? new Date(`${auditToDate}T23:59:59`).toISOString() : null,
       })
@@ -210,7 +233,26 @@ export function AdminDashboardPage() {
     } finally {
       setAuditLoading(false)
     }
-  }, [isPlatformOwner, auditActorType, auditEntityTable, auditActionQuery, auditSearch, auditFromDate, auditToDate])
+  }, [
+    isPlatformOwner,
+    auditActorType,
+    auditEntityTable,
+    debouncedAuditActionQuery,
+    debouncedAuditSearch,
+    auditFromDate,
+    auditToDate,
+  ])
+
+  const refreshGovernanceSlice = useCallback(async () => {
+    const [slotRes, ownerOvRes, uRes] = await Promise.all([
+      isPlatformOwner ? fetchSuperadminSlots() : Promise.resolve({ slots: [], error: null }),
+      isPlatformOwner ? fetchOwnerGovernanceOverview() : Promise.resolve({ overview: null, error: null }),
+      isPlatformAdmin ? fetchAdminUsers() : Promise.resolve({ users: [], error: null }),
+    ])
+    setSlots(slotRes.slots)
+    setOwnerOverview(ownerOvRes.overview)
+    if (!uRes.error) setUsers(uRes.users)
+  }, [isPlatformAdmin, isPlatformOwner])
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -357,7 +399,11 @@ export function AdminDashboardPage() {
     return reports.filter((r) => (repStatusFilter === 'all' ? true : r.status === repStatusFilter))
   }, [reports, repStatusFilter])
 
-  const runAction = async (fn: () => Promise<{ error: string | null }>, successMsg: string) => {
+  const runAction = async (
+    fn: () => Promise<{ error: string | null }>,
+    successMsg: string,
+    onSuccess?: () => void | Promise<void>
+  ) => {
     setBusy(true)
     try {
       const res = await fn()
@@ -365,7 +411,11 @@ export function AdminDashboardPage() {
         setError(res.error)
       } else {
         showToast(successMsg)
-        await loadAll()
+        if (onSuccess) {
+          await onSuccess()
+        } else {
+          await loadAll()
+        }
       }
     } finally {
       setBusy(false)
@@ -374,6 +424,7 @@ export function AdminDashboardPage() {
 
   const handleRoleToggle = (target: AdminUserRecord, role: PlatformRole) => {
     const has = target.roles.includes(role)
+    const action = has ? 'revoke' : 'grant'
     setConfirmState({
       title: `${has ? 'Revoke' : 'Grant'} ${role} role`,
       description: `${has ? 'Remove' : 'Assign'} the "${role}" role for ${target.profile.display_name || target.profile.email}?`,
@@ -381,8 +432,11 @@ export function AdminDashboardPage() {
       danger: has && role === 'super_admin',
       onConfirm: async () => {
         await runAction(
-          () => adminSetUserRole(target.profile.id, role, has ? 'revoke' : 'grant'),
-          `Updated ${role} role cleanly.`
+          () => adminSetUserRole(target.profile.id, role, action),
+          `Updated ${role} role cleanly.`,
+          () => {
+            setUsers((prev) => patchAdminUserRoleInList(prev, target.profile.id, role, action))
+          }
         )
       },
     })
@@ -391,9 +445,14 @@ export function AdminDashboardPage() {
   const handleSaveUserEdit = async (e: FormEvent) => {
     e.preventDefault()
     if (!editUserTarget) return
+    const targetId = editUserTarget.profile.id
+    const draftCopy = { ...editUserDraft }
     await runAction(
-      () => adminUpdateUserProfile(editUserTarget.profile.id, editUserDraft),
-      'User profile updated.'
+      () => adminUpdateUserProfile(targetId, draftCopy),
+      'User profile updated.',
+      () => {
+        setUsers((prev) => patchAdminUserProfileInList(prev, targetId, draftCopy))
+      }
     )
     setEditUserTarget(null)
   }
@@ -401,10 +460,23 @@ export function AdminDashboardPage() {
   const handleConfirmSuspend = async (e: FormEvent) => {
     e.preventDefault()
     if (!suspendTarget) return
+    const targetId = suspendTarget.profile.id
     const nextStatus = suspendTarget.profile.account_status === 'suspended' ? 'active' : 'suspended'
+    const reason = suspendReason
     await runAction(
-      () => adminSetAccountStatus(suspendTarget.profile.id, nextStatus, suspendReason),
-      nextStatus === 'suspended' ? 'Account suspended (content preserved).' : 'Account restored.'
+      () => adminSetAccountStatus(targetId, nextStatus, reason),
+      nextStatus === 'suspended' ? 'Account suspended (content preserved).' : 'Account restored.',
+      () => {
+        setUsers((prev) => patchAdminUserStatusInList(prev, targetId, nextStatus, reason))
+        setOverview((prev) =>
+          adjustAdminOverviewCounts(
+            prev,
+            nextStatus === 'suspended'
+              ? { active_users: -1, suspended_users: 1 }
+              : { active_users: 1, suspended_users: -1 }
+          )
+        )
+      }
     )
     setSuspendTarget(null)
     setSuspendReason('')
@@ -417,7 +489,13 @@ export function AdminDashboardPage() {
     const dur = authBanDuration
     await runAction(
       () => adminAuthSetBan(targetId, dur),
-      dur === 'none' ? 'Supabase Auth login ban cleared.' : `Supabase Auth login locked for ${dur}.`
+      dur === 'none' ? 'Supabase Auth login ban cleared.' : `Supabase Auth login locked for ${dur}.`,
+      async () => {
+        if (isPlatformAdmin) {
+          const logRes = await fetchAdminAuditLogs(40)
+          if (!logRes.error) setAuditLogs(logRes.logs)
+        }
+      }
     )
     setAuthBanTarget(null)
   }
@@ -427,7 +505,7 @@ export function AdminDashboardPage() {
     if (!user || !newSongForm.title.trim()) return
     setBusy(true)
     try {
-      await createSongUnified(
+      const created = await createSongUnified(
         {
           title: newSongForm.title,
           artist_name: newSongForm.artist_name || 'Church Worship Team',
@@ -453,8 +531,9 @@ export function AdminDashboardPage() {
         bible_references: '',
         youtube_url: '',
       })
+      setSongs((prev) => patchSongInAdminList(prev, created))
+      setOverview((prev) => adjustAdminOverviewCounts(prev, { total_songs: 1 }))
       showToast('Song created.')
-      await loadAll()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create song.')
     } finally {
@@ -467,7 +546,7 @@ export function AdminDashboardPage() {
     if (!editSongTarget || !user) return
     setBusy(true)
     try {
-      await updateSongDetailsUnified(
+      const updated = await updateSongDetailsUnified(
         editSongTarget,
         {
           title: editSongTarget.title,
@@ -482,8 +561,8 @@ export function AdminDashboardPage() {
         user.id
       )
       setEditSongTarget(null)
+      setSongs((prev) => patchSongInAdminList(prev, updated))
       showToast('Song updated while preserving creator attribution.')
-      await loadAll()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update song.')
     } finally {
@@ -501,7 +580,12 @@ export function AdminDashboardPage() {
           is_public: true,
           creator_id: user.id,
         }),
-      'Template created.'
+      'Template created.',
+      async () => {
+        const res = await fetchAdminTemplates()
+        if (!res.error) setTemplates(res.templates)
+        setOverview((prev) => adjustAdminOverviewCounts(prev, { total_templates: 1 }))
+      }
     )
     setCreateTplOpen(false)
   }
@@ -511,9 +595,15 @@ export function AdminDashboardPage() {
     if (!user) return
     try {
       const parsed = JSON.parse(settingJson) as Record<string, unknown>
+      const key = settingKey
+      const isPub = settingPublic
+      const actorId = user.id
       await runAction(
-        () => adminUpsertPlatformSetting(settingKey, parsed, '', settingPublic, user.id),
-        'Platform setting saved.'
+        () => adminUpsertPlatformSetting(key, parsed, '', isPub, actorId),
+        'Platform setting saved.',
+        () => {
+          setSettings((prev) => upsertPlatformSettingInList(prev, key, parsed, isPub, actorId))
+        }
       )
     } catch {
       setError('Settings value must be valid JSON.')
@@ -753,7 +843,7 @@ export function AdminDashboardPage() {
                     <select
                       value={slotAssignDraft[slotNum] ?? ''}
                       onChange={(e) => setSlotAssignDraft((p) => ({ ...p, [slotNum]: e.target.value }))}
-                      className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 min-w-[200px]"
+                      className="w-full sm:w-auto sm:min-w-[200px] rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5"
                     >
                       <option value="">{occupant ? 'Replace occupant with...' : 'Appoint user to Slot #' + slotNum}</option>
                       {eligibleUsers.map((eu) => (
@@ -775,7 +865,8 @@ export function AdminDashboardPage() {
                           onConfirm: async () => {
                             await runAction(
                               () => ownerManageSuperadminSlot(slotNum, 'assign', targetId),
-                              `Superadmin Slot #${slotNum} updated.`
+                              `Superadmin Slot #${slotNum} updated.`,
+                              refreshGovernanceSlice
                             )
                             setSlotAssignDraft((p) => ({ ...p, [slotNum]: '' }))
                           },
@@ -795,7 +886,8 @@ export function AdminDashboardPage() {
                             onClick={() =>
                               void runAction(
                                 () => ownerManageSuperadminSlot(slotNum, 'move_up'),
-                                `Promoted occupant to Slot #${slotNum - 1}.`
+                                `Promoted occupant to Slot #${slotNum - 1}.`,
+                                refreshGovernanceSlice
                               )
                             }
                             title="Promote rank (swap up)"
@@ -811,7 +903,8 @@ export function AdminDashboardPage() {
                             onClick={() =>
                               void runAction(
                                 () => ownerManageSuperadminSlot(slotNum, 'move_down'),
-                                `Demoted occupant to Slot #${slotNum + 1}.`
+                                `Demoted occupant to Slot #${slotNum + 1}.`,
+                                refreshGovernanceSlice
                               )
                             }
                             title="Demote rank (swap down)"
@@ -832,7 +925,8 @@ export function AdminDashboardPage() {
                               onConfirm: async () => {
                                 await runAction(
                                   () => ownerManageSuperadminSlot(slotNum, 'vacate'),
-                                  `Superadmin Slot #${slotNum} is now vacant.`
+                                  `Superadmin Slot #${slotNum} is now vacant.`,
+                                  refreshGovernanceSlice
                                 )
                               },
                             })
@@ -954,7 +1048,7 @@ export function AdminDashboardPage() {
                 value={auditActionQuery}
                 onChange={(e) => setAuditActionQuery(e.target.value)}
                 placeholder="Filter by action verb (e.g. created, updated, deleted, slot)..."
-                className="flex-1 min-w-[240px] rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5"
+                className="w-full sm:flex-1 sm:min-w-[240px] rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5"
               />
               {(auditSearch || auditActorType || auditEntityTable || auditActionQuery || auditFromDate || auditToDate) ? (
                 <button
@@ -1218,9 +1312,21 @@ export function AdminDashboardPage() {
                                 confirmLabel: 'Delete Auth User',
                                 danger: true,
                                 onConfirm: async () => {
+                                  const deletedId = rec.profile.id
+                                  const wasSuspended = rec.profile.account_status === 'suspended'
                                   await runAction(
-                                    () => adminAuthDeleteUser(rec.profile.id),
-                                    'Auth user permanently deleted via Owner Edge Function.'
+                                    () => adminAuthDeleteUser(deletedId),
+                                    'Auth user permanently deleted via Owner Edge Function.',
+                                    () => {
+                                      setUsers((prev) => prev.filter((u) => u.profile.id !== deletedId))
+                                      setOverview((prev) =>
+                                        adjustAdminOverviewCounts(prev, {
+                                          total_users: -1,
+                                          active_users: wasSuspended ? 0 : -1,
+                                          suspended_users: wasSuspended ? -1 : 0,
+                                        })
+                                      )
+                                    }
                                   )
                                 },
                               })
@@ -1313,12 +1419,16 @@ export function AdminDashboardPage() {
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() =>
+                        onClick={() => {
+                          const nextFeatured = !s.is_featured
                           void runAction(
-                            () => adminModerateContent('song', s.id, mod, !s.is_featured),
-                            s.is_featured ? 'Unfeatured song.' : 'Featured song.'
+                            () => adminModerateContent('song', s.id, mod, nextFeatured),
+                            nextFeatured ? 'Featured song.' : 'Unfeatured song.',
+                            () => {
+                              setSongs((prev) => patchSongModerationInList(prev, s.id, mod, nextFeatured))
+                            }
                           )
-                        }
+                        }}
                         className="rounded-lg border border-[var(--lc-border)] hover:border-amber-400 px-2.5 py-1.5 inline-flex items-center gap-1"
                       >
                         <Star className={`h-3 w-3 ${s.is_featured ? 'fill-amber-400 text-amber-400' : ''}`} />
@@ -1326,12 +1436,18 @@ export function AdminDashboardPage() {
                       </button>
                       <select
                         value={mod}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextMod = e.target.value as ModerationStatus
                           void runAction(
-                            () => adminModerateContent('song', s.id, e.target.value as ModerationStatus, null),
-                            `Song status updated to ${e.target.value}.`
+                            () => adminModerateContent('song', s.id, nextMod, null),
+                            `Song status updated to ${nextMod}.`,
+                            () => {
+                              setSongs((prev) =>
+                                patchSongModerationInList(prev, s.id, nextMod, Boolean(s.is_featured))
+                              )
+                            }
                           )
-                        }
+                        }}
                         className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-1.5"
                       >
                         <option value="published">Published</option>
@@ -1355,7 +1471,14 @@ export function AdminDashboardPage() {
                             confirmLabel: 'Delete Song',
                             danger: true,
                             onConfirm: async () => {
-                              await runAction(() => adminDeleteSong(s.id), 'Song deleted.')
+                              await runAction(
+                                () => adminDeleteSong(s.id),
+                                'Song deleted.',
+                                () => {
+                                  setSongs((prev) => removeEntityById(prev, s.id))
+                                  setOverview((prev) => adjustAdminOverviewCounts(prev, { total_songs: -1 }))
+                                }
+                              )
                             },
                           })
                         }
@@ -1409,12 +1532,16 @@ export function AdminDashboardPage() {
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const nextFeatured = !t.is_featured
                           void runAction(
-                            () => adminModerateContent('template', t.id, mod, !t.is_featured),
-                            t.is_featured ? 'Unfeatured template.' : 'Featured template.'
+                            () => adminModerateContent('template', t.id, mod, nextFeatured),
+                            nextFeatured ? 'Featured template.' : 'Unfeatured template.',
+                            () => {
+                              setTemplates((prev) => patchTemplateModerationInList(prev, t.id, mod, nextFeatured))
+                            }
                           )
-                        }
+                        }}
                         className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1.5 inline-flex items-center gap-1"
                       >
                         <Sparkles className="h-3 w-3 text-[#C4A5FF]" />
@@ -1422,12 +1549,18 @@ export function AdminDashboardPage() {
                       </button>
                       <select
                         value={mod}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextMod = e.target.value as ModerationStatus
                           void runAction(
-                            () => adminModerateContent('template', t.id, e.target.value as ModerationStatus, null),
-                            `Template status set to ${e.target.value}.`
+                            () => adminModerateContent('template', t.id, nextMod, null),
+                            `Template status set to ${nextMod}.`,
+                            () => {
+                              setTemplates((prev) =>
+                                patchTemplateModerationInList(prev, t.id, nextMod, Boolean(t.is_featured))
+                              )
+                            }
                           )
-                        }
+                        }}
                         className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-1.5"
                       >
                         <option value="published">Published</option>
@@ -1444,7 +1577,14 @@ export function AdminDashboardPage() {
                             confirmLabel: 'Delete Template',
                             danger: true,
                             onConfirm: async () => {
-                              await runAction(() => adminDeleteTemplate(t.id), 'Template deleted.')
+                              await runAction(
+                                () => adminDeleteTemplate(t.id),
+                                'Template deleted.',
+                                () => {
+                                  setTemplates((prev) => removeEntityById(prev, t.id))
+                                  setOverview((prev) => adjustAdminOverviewCounts(prev, { total_templates: -1 }))
+                                }
+                              )
                             },
                           })
                         }
@@ -1535,12 +1675,21 @@ export function AdminDashboardPage() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() =>
+                          onClick={() => {
+                            const note = sugNotes[sug.id] || ''
                             void runAction(
-                              () => reviewSongSuggestion(sug.id, 'accepted', sugNotes[sug.id] || ''),
-                              'Suggestion accepted & applied while preserving creator attribution.'
+                              () => reviewSongSuggestion(sug.id, 'accepted', note),
+                              'Suggestion accepted & applied while preserving creator attribution.',
+                              async () => {
+                                setSuggestions((prev) =>
+                                  patchSuggestionDecisionInList(prev, sug.id, 'accepted', note, user?.id)
+                                )
+                                setOverview((prev) => adjustAdminOverviewCounts(prev, { pending_suggestions: -1 }))
+                                const sRes = await fetchAdminSongs()
+                                if (!sRes.error) setSongs(sRes.songs)
+                              }
                             )
-                          }
+                          }}
                           className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
                         >
                           <Check className="h-3.5 w-3.5" /> Accept & Apply
@@ -1548,12 +1697,19 @@ export function AdminDashboardPage() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() =>
+                          onClick={() => {
+                            const note = sugNotes[sug.id] || ''
                             void runAction(
-                              () => reviewSongSuggestion(sug.id, 'rejected', sugNotes[sug.id] || ''),
-                              'Suggestion rejected.'
+                              () => reviewSongSuggestion(sug.id, 'rejected', note),
+                              'Suggestion rejected.',
+                              () => {
+                                setSuggestions((prev) =>
+                                  patchSuggestionDecisionInList(prev, sug.id, 'rejected', note, user?.id)
+                                )
+                                setOverview((prev) => adjustAdminOverviewCounts(prev, { pending_suggestions: -1 }))
+                              }
                             )
-                          }
+                          }}
                           className="inline-flex items-center gap-1 rounded-xl border border-red-500/40 bg-red-500/15 text-red-300 px-4 py-2 font-semibold"
                         >
                           <X className="h-3.5 w-3.5" /> Reject
@@ -1636,7 +1792,18 @@ export function AdminDashboardPage() {
                           onClick={() =>
                             void runAction(
                               () => adminResolveReport(rep.id, nextSt, draft.action, draft.note),
-                              `Report marked ${nextSt}.`
+                              `Report marked ${nextSt}.`,
+                              () => {
+                                setReports((prev) =>
+                                  patchReportResolutionInList(prev, rep.id, nextSt, draft.action, draft.note)
+                                )
+                                if (
+                                  (rep.status === 'pending' || rep.status === 'investigating') &&
+                                  (nextSt === 'resolved' || nextSt === 'rejected')
+                                ) {
+                                  setOverview((prev) => adjustAdminOverviewCounts(prev, { pending_reports: -1 }))
+                                }
+                              }
                             )
                           }
                           className="rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 capitalize font-semibold"
@@ -1657,7 +1824,22 @@ export function AdminDashboardPage() {
                                   null,
                                   draft.note || rep.reason
                                 ),
-                              'Reported content hidden.'
+                              'Reported content hidden.',
+                              () => {
+                                if (rep.content_type === 'song') {
+                                  setSongs((prev) =>
+                                    prev.map((item) =>
+                                      item.id === rep.content_id ? { ...item, moderation_status: 'hidden' } : item
+                                    )
+                                  )
+                                } else if (rep.content_type === 'template') {
+                                  setTemplates((prev) =>
+                                    prev.map((item) =>
+                                      item.id === rep.content_id ? { ...item, moderation_status: 'hidden' } : item
+                                    )
+                                  )
+                                }
+                              }
                             )
                           }
                           className="rounded-xl border border-red-500/40 bg-red-500/15 text-red-300 px-3 py-1.5 font-semibold"
@@ -1690,7 +1872,11 @@ export function AdminDashboardPage() {
                   if (!newCatName.trim()) return
                   void runAction(
                     () => adminCreateCategory(newCatName, newCatDesc, categories.length + 1),
-                    'Category added.'
+                    'Category added.',
+                    async () => {
+                      const catList = await fetchSongCategories()
+                      setCategories(catList)
+                    }
                   ).then(() => {
                     setNewCatName('')
                     setNewCatDesc('')
@@ -1734,7 +1920,13 @@ export function AdminDashboardPage() {
                           confirmLabel: 'Delete Category',
                           danger: true,
                           onConfirm: async () => {
-                            await runAction(() => adminDeleteCategory(cat.id), 'Category deleted.')
+                            await runAction(
+                              () => adminDeleteCategory(cat.id),
+                              'Category deleted.',
+                              () => {
+                                setCategories((prev) => removeEntityById(prev, cat.id))
+                              }
+                            )
                           },
                         })
                       }
