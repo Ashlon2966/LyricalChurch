@@ -13,6 +13,46 @@ BEGIN;
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS share_bible_progress BOOLEAN NOT NULL DEFAULT FALSE;
 
+-- Preserve Migration 010's least-privilege table & column ACLs on public.profiles:
+-- never grant table-wide INSERT/UPDATE to authenticated or any table access to anon,
+-- and explicitly grant INSERT/UPDATE on share_bible_progress alongside existing editable columns.
+REVOKE ALL ON TABLE public.profiles FROM anon;
+GRANT SELECT ON TABLE public.profiles TO authenticated;
+GRANT INSERT (
+  id,
+  email,
+  full_name,
+  display_name,
+  avatar_url,
+  church_name,
+  role_title,
+  bio,
+  is_public,
+  preferred_theme,
+  preferred_language,
+  username,
+  country_region,
+  ministry_interests,
+  notification_prefs,
+  share_bible_progress
+) ON TABLE public.profiles TO authenticated;
+GRANT UPDATE (
+  full_name,
+  display_name,
+  avatar_url,
+  church_name,
+  role_title,
+  bio,
+  is_public,
+  preferred_theme,
+  preferred_language,
+  username,
+  country_region,
+  ministry_interests,
+  notification_prefs,
+  share_bible_progress
+) ON TABLE public.profiles TO authenticated;
+
 CREATE OR REPLACE FUNCTION public.get_public_creator_bible_progress(p_user_id UUID)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -60,7 +100,7 @@ BEGIN
   LIMIT 1;
 
   SELECT COALESCE(
-    jsonb_agg(sub ORDER BY sub.visited_at DESC),
+    jsonb_agg(sub ORDER BY sub."visitedAt" DESC),
     '[]'::jsonb
   )
   INTO v_recent

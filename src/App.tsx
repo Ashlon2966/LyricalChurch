@@ -10,6 +10,7 @@ import { AccountPage } from './pages/AccountPage'
 import { AdminDashboardPage } from './pages/AdminDashboardPage'
 import { AuthCallbackPage, AuthPage } from './pages/AuthPage'
 import { BiblePage } from './pages/BiblePage'
+import { ContactPage } from './pages/ContactPage'
 import { CreatorProfilePage } from './pages/CreatorProfilePage'
 import { JournalPage } from './pages/JournalPage'
 import { LandingHomePage } from './pages/LandingHomePage'
@@ -54,6 +55,7 @@ export function App() {
                     <Route path="/auth/callback" element={<AuthCallbackPage />} />
                     <Route path="/share/:token" element={<SharedResourcePage />} />
                     <Route path="/creator/:username" element={<CreatorProfilePage />} />
+                    <Route path="/contact" element={<ContactPage />} />
                     <Route path="/remote" element={<RemoteControlPage />} />
                     <Route path="/remote/:code" element={<RemoteControlPage />} />
 

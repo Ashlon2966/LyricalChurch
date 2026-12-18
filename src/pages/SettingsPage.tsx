@@ -139,6 +139,10 @@ export function SettingsPage() {
           showToast(res.error, 'error')
           return
         }
+        if (res.warning) {
+          showToast(res.warning, 'info')
+          return
+        }
       }
       showToast('Application settings and preferences saved.', 'success')
     } finally {

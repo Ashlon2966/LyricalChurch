@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { FileText, Guitar, Music2, Presentation, User } from 'lucide-react'
 import type { PublicCreatorProfile, Song } from '../../types/database'
+import { parseSongVariantMeta } from '../../lib/songVariants'
 import { cn } from '../../lib/utils'
+import { HoverPopup } from '../ui/HoverPopup'
 
 const THUMB_GRADIENTS = [
   'from-[#7041A5]/80 via-[#3B1D63] to-[#191920]',
@@ -23,9 +25,10 @@ export function SongCard({
   const gradient = THUMB_GRADIENTS[index % THUMB_GRADIENTS.length]
   const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null)
   const hasValidCover = Boolean(song.cover_url && failedCoverUrl !== song.cover_url)
+  const variantMeta = parseSongVariantMeta(song)
 
   return (
-    <article className="lc-card group overflow-hidden flex flex-col hover:border-[#8B5CF6]/55 transition-all duration-200 hover:-translate-y-0.5">
+    <article className="lc-card lc-hover-card group overflow-hidden flex flex-col">
       <Link to={`/songs/${song.slug || song.id}`} className="block relative aspect-[16/9] w-full overflow-hidden">
         {hasValidCover ? (
           <img
@@ -61,9 +64,45 @@ export function SongCard({
 
       <div className="p-4 flex-1 flex flex-col justify-between gap-3">
         <div className="space-y-1">
-          <p className="text-[11px] font-medium text-[#8B5CF6] uppercase tracking-wide truncate">
-            {song.category_name}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-medium text-[#8B5CF6] uppercase tracking-wide truncate">
+              {song.category_name}
+            </p>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <HoverPopup
+                title={song.title}
+                subtitle={`${song.artist_name}${song.bible_references ? ` • ${song.bible_references}` : ''}`}
+                details={[
+                  `Key ${song.original_key || 'C'}`,
+                  song.tempo_bpm ? `${song.tempo_bpm} BPM` : 'Free tempo',
+                  song.time_signature || '4/4',
+                  song.has_chords ? 'Chords included' : 'Lyrics ready',
+                ]}
+                align="right"
+              >
+                <span className="cursor-help rounded bg-[#7041A5]/15 border border-[#8B5CF6]/30 px-1.5 py-0.5 text-[10px] font-semibold text-[#C4A5FF]">
+                  Quick Info
+                </span>
+              </HoverPopup>
+              {variantMeta.reviewStatus === 'pending_review' ? (
+                <span className="shrink-0 rounded-md bg-amber-500/20 text-amber-300 px-1.5 py-0.5 text-[10px] font-semibold">
+                  In Review
+                </span>
+              ) : variantMeta.reviewStatus === 'private' ? (
+                <span className="shrink-0 rounded-md bg-slate-500/20 text-slate-300 px-1.5 py-0.5 text-[10px] font-semibold">
+                  My Library
+                </span>
+              ) : variantMeta.kind === 'variant' ? (
+                <span className="shrink-0 rounded-md bg-[#7041A5]/20 text-[#C4A5FF] px-1.5 py-0.5 text-[10px] font-semibold">
+                  {variantMeta.versionLabel || 'Variant'}
+                </span>
+              ) : variantMeta.kind === 'remix' ? (
+                <span className="shrink-0 rounded-md bg-sky-500/20 text-sky-300 px-1.5 py-0.5 text-[10px] font-semibold">
+                  Remix
+                </span>
+              ) : null}
+            </div>
+          </div>
           <h3 className="font-semibold text-base leading-snug">
             <Link
               to={`/songs/${song.slug || song.id}`}

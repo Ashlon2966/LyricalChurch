@@ -25,6 +25,7 @@ const MAX_SOURCE_IMAGE_BYTES = 18 * 1024 * 1024
 export function ImageCropperModal({
   initialFile = null,
   initialAspect = 'square',
+  lockAspect = false,
   title = 'Crop & Adjust Image',
   maxDimension = 1280,
   onCancel,
@@ -32,6 +33,7 @@ export function ImageCropperModal({
 }: {
   initialFile?: File | null
   initialAspect?: CropAspectPreset
+  lockAspect?: boolean
   title?: string
   maxDimension?: number
   onCancel: () => void
@@ -286,23 +288,32 @@ export function ImageCropperModal({
 
             {/* Aspect Ratio Selector */}
             <div className="space-y-1.5 text-xs">
-              <span className="font-semibold">Aspect Ratio</span>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {CROP_ASPECT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setCrop((prev) => ({ ...prev, aspect: opt.id }))}
-                    className={`rounded-xl border py-2 px-2.5 font-semibold transition ${
-                      crop.aspect === opt.id
-                        ? 'border-[#8B5CF6] bg-[#7041A5] text-white'
-                        : 'border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Aspect Ratio</span>
+                {lockAspect ? (
+                  <span className="rounded-md bg-[#7041A5]/25 border border-[#8B5CF6]/40 px-2 py-0.5 text-[10px] font-semibold text-[#C4A5FF]">
+                    Fixed: {CROP_ASPECT_OPTIONS.find((o) => o.id === crop.aspect)?.label || crop.aspect}
+                  </span>
+                ) : null}
               </div>
+              {!lockAspect ? (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {CROP_ASPECT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCrop((prev) => ({ ...prev, aspect: opt.id }))}
+                      className={`rounded-xl border py-2 px-2.5 font-semibold transition ${
+                        crop.aspect === opt.id
+                          ? 'border-[#8B5CF6] bg-[#7041A5] text-white'
+                          : 'border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
 
             {/* Zoom + Pan Controls */}

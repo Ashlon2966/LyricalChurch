@@ -293,7 +293,7 @@ export function QuotesLibraryPage() {
             <LoadingState label="Loading quotations..." />
           ) : (
             filtered.map((q) => (
-              <div key={q.id} className="lc-card p-5 space-y-3">
+              <div key={q.id} className="lc-card lc-hover-card p-5 space-y-3">
                 <span className="inline-block rounded-lg bg-[#7041A5]/20 text-[#C4A5FF] px-2.5 py-0.5 text-[11px] font-semibold">
                   {q.category}
                 </span>

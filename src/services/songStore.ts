@@ -2,9 +2,10 @@ import { SEED_CHORDS_BY_SLUG, SEED_LYRICS_BY_SLUG, SEED_SONGS, SEED_TEMPLATES } 
 import { optimizeImageForUpload } from '../lib/imageOptimizer.ts'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter.ts'
 import { decodeArrangementNotes } from '../lib/songArrangement.ts'
+import { encodeSongVariantTags, parseSongVariantMeta } from '../lib/songVariants.ts'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import { slugify } from '../lib/utils.ts'
-import type { Collection, LyricSection, Song, Template } from '../types/database.ts'
+import type { Collection, LyricSection, ModerationStatus, Song, Template } from '../types/database.ts'
 import { getBibleLocalKV, setBibleLocalKV } from './localCache.ts'
 
 function userScopedKey(userId: string | null | undefined, name: string) {
@@ -29,6 +30,10 @@ export interface NewSongPayload {
   chordProText?: string
   credits?: string
   copyright_info?: string
+  is_public?: boolean
+  moderation_status?: ModerationStatus
+  occasion_tags?: string[]
+  mood_tags?: string[]
 }
 
 export type SongSortMode = 'popularity' | 'recent' | 'updated' | 'title_asc' | 'title_desc'
@@ -248,8 +253,8 @@ export async function createSongUnified(
     language: payload.language || 'English',
     category_id: null,
     category_name: payload.category_name || 'Contemporary Worship',
-    mood_tags: [],
-    occasion_tags: ['Sunday Worship'],
+    mood_tags: payload.mood_tags ?? [],
+    occasion_tags: payload.occasion_tags ?? ['Sunday Worship'],
     bible_references: payload.bible_references.trim(),
     description: payload.description?.trim() || '',
     cover_url: payload.cover_url?.trim() || '',
@@ -264,7 +269,8 @@ export async function createSongUnified(
     has_chords: hasChords,
     has_presentation: false,
     is_featured: false,
-    is_public: true,
+    is_public: payload.is_public ?? true,
+    moderation_status: payload.moderation_status ?? (payload.is_public === false ? 'unpublished' : 'published'),
     popularity_score: 75,
     workspace_id: null,
     created_by: userId,
@@ -293,9 +299,12 @@ export async function createSongUnified(
         cover_attribution: newSong.cover_attribution,
         youtube_url: newSong.youtube_url,
         youtube_videos: newSong.youtube_videos,
+        occasion_tags: newSong.occasion_tags,
+        mood_tags: newSong.mood_tags,
         has_lyrics: hasLyrics,
         has_chords: hasChords,
-        is_public: true,
+        is_public: newSong.is_public,
+        moderation_status: newSong.moderation_status ?? 'published',
         created_by: userId,
       })
       .select()
@@ -447,6 +456,76 @@ export async function updateSongDetailsUnified(
   else existingLocal.unshift(updated)
   await setBibleLocalKV(localKey, existingLocal)
   return updated
+}
+
+export async function submitPrivateSongForReview(
+  song: Song,
+  userId?: string | null
+): Promise<Song> {
+  if (!userId) throw new Error('Authentication required to submit a song for review.')
+  if (song.created_by && song.created_by !== userId) {
+    throw new Error('Only the creator who added this private copy can submit it for review.')
+  }
+  const meta = parseSongVariantMeta(song)
+  const nextTags = encodeSongVariantTags(song.occasion_tags, {
+    kind: meta.kind,
+    parentSongId: meta.parentSongId,
+    remixOfId: meta.remixOfId,
+    versionLabel: meta.versionLabel,
+    changedAspects: meta.changedAspects,
+    reviewPending: true,
+  })
+  return updateSongDetailsUnified(
+    song,
+    {
+      occasion_tags: nextTags,
+      is_public: false,
+      moderation_status: 'unpublished',
+    },
+    userId
+  )
+}
+
+export async function publishReviewedSongToPublicLibrary(
+  song: Song,
+  reviewerUserId?: string | null
+): Promise<Song> {
+  const meta = parseSongVariantMeta(song)
+  const nextTags = encodeSongVariantTags(song.occasion_tags, {
+    kind: meta.kind,
+    parentSongId: meta.parentSongId,
+    remixOfId: meta.remixOfId,
+    versionLabel: meta.versionLabel,
+    changedAspects: meta.changedAspects,
+    reviewPending: false,
+  })
+  if (supabase && /^[0-9a-f-]{36}$/i.test(song.id)) {
+    const { error } = await supabase
+      .from('songs')
+      .update({
+        occasion_tags: nextTags,
+        is_public: true,
+        moderation_status: 'published',
+      })
+      .eq('id', song.id)
+    if (error) {
+      throw new Error(getSupabaseErrorMessage(error, 'Could not publish song to the public library.'))
+    }
+  }
+  if (reviewerUserId) {
+    return updateSongDetailsUnified(
+      song,
+      { occasion_tags: nextTags, is_public: true, moderation_status: 'published' },
+      reviewerUserId
+    )
+  }
+  return {
+    ...song,
+    occasion_tags: nextTags,
+    is_public: true,
+    moderation_status: 'published',
+    updated_at: new Date().toISOString(),
+  }
 }
 
 export async function getFavouriteSongIds(userId?: string | null): Promise<Set<string>> {

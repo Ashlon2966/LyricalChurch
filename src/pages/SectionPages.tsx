@@ -324,7 +324,7 @@ export function DiscoverPage() {
             <h2 className="font-bold text-lg">Templates ({matchedTemplates.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               {matchedTemplates.map((t) => (
-                <Link key={t.id} to="/templates" className="lc-card p-4 space-y-2 hover:border-[#8B5CF6]">
+                <Link key={t.id} to="/templates" className="lc-card lc-hover-card p-4 space-y-2">
                   <p className="font-semibold text-sm">{t.title}</p>
                   <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{t.description}</p>
                   <span className="inline-block text-[11px] text-[#C4A5FF]">{t.category}</span>
@@ -967,7 +967,7 @@ export function TemplatesPage() {
                   !tpl.is_featured &&
                   !tpl.is_platform_approved))
             return (
-              <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
+              <div key={tpl.id} className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-3">
                 <div className="space-y-2.5">
                   <div className="relative">
                     <TemplateThumbnail template={tpl} />

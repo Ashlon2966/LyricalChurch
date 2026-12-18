@@ -452,15 +452,23 @@ export function LyricsEditor({
         {sections.map((sec, idx) => (
           <div
             key={sec.id}
-            draggable
-            onDragStart={() => setDragIdx(idx)}
             onDragOver={(e) => e.preventDefault()}
             onDrop={() => handleDrop(idx)}
             className="rounded-2xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 space-y-2.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <GripVertical className="h-4 w-4 text-[var(--lc-text-muted)] cursor-grab" />
+                <button
+                  type="button"
+                  draggable
+                  onDragStart={() => setDragIdx(idx)}
+                  onDragEnd={() => setDragIdx(null)}
+                  aria-label="Drag section handle"
+                  title="Drag six-dot handle to reorder section"
+                  className="p-1 rounded-md text-[var(--lc-text-muted)] hover:text-[#C4A5FF] cursor-grab active:cursor-grabbing"
+                >
+                  <GripVertical className="h-4 w-4" />
+                </button>
                 <select
                   aria-label="Section type"
                   value={sec.section_type}
@@ -522,11 +530,21 @@ export function LyricsEditor({
             </div>
 
             <textarea
-              rows={4}
+              rows={Math.max(3, (sec.content || '').split('\n').length)}
               value={sec.content}
-              onChange={(e) => updateSection(sec.id, { content: e.target.value })}
+              ref={(el) => {
+                if (el) {
+                  el.style.height = 'auto'
+                  el.style.height = `${el.scrollHeight}px`
+                }
+              }}
+              onChange={(e) => {
+                e.currentTarget.style.height = 'auto'
+                e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`
+                updateSection(sec.id, { content: e.target.value })
+              }}
               placeholder="Enter worship lyrics or instrumental cues for this section..."
-              className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] p-3 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50"
+              className="w-full resize-none overflow-hidden rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] p-3 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50"
             />
           </div>
         ))}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -30,6 +30,11 @@ import { GuardedLink, GuardedNavLink, useNavigationGuard } from '../../contexts/
 import { useTheme } from '../../contexts/ThemeContext'
 import { useToast } from '../../contexts/ToastContext'
 import { usePwaInstall } from '../../hooks/usePwaInstall'
+import {
+  fetchPlatformUiConfig,
+  fetchContactPageConfig,
+  DEFAULT_CONTACT_PAGE_CONFIG,
+} from '../../lib/platformUiSettings'
 import { supabase } from '../../lib/supabase'
 import { cn } from '../../lib/utils'
 import { loadStudioDraft, saveStudioDraft, type SyncOperationRecord } from '../../services/localCache'
@@ -56,6 +61,7 @@ const SECONDARY_NAV_ITEMS = [
   { to: '/quotes', label: 'Christian Quotes', icon: Quote },
   { to: '/account', label: 'My Account', icon: UserCircle2 },
   { to: '/settings', label: 'Settings', icon: Settings },
+  { to: '/contact', label: 'Contact & Leadership', icon: Users },
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -74,14 +80,31 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [updateReady, setUpdateReady] = useState(false)
   const [syncSnap, setSyncSnap] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
   const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null)
+  const [rightsStatement, setRightsStatement] = useState<string>(DEFAULT_CONTACT_PAGE_CONFIG.rightsStatement)
   const notifContainerRef = useRef<HTMLDivElement | null>(null)
   const notifiedConflictIdsRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    void fetchPlatformUiConfig()
+    void fetchContactPageConfig().then((cfg) => setRightsStatement(cfg.rightsStatement))
+    const onUiUpdated = () => {
+      void fetchPlatformUiConfig()
+      void fetchContactPageConfig().then((cfg) => setRightsStatement(cfg.rightsStatement))
+    }
+    window.addEventListener('lc:ui-config-updated', onUiUpdated)
+    return () => {
+      window.removeEventListener('lc:ui-config-updated', onUiUpdated)
+    }
+  }, [])
 
   useEffect(() => {
     return appSyncCoordinator.subscribe(setSyncSnap)
   }, [])
 
-  const syncConflicts = user ? syncSnap.items.filter((op) => op.status === 'conflict') : []
+  const syncConflicts = useMemo(
+    () => (user ? syncSnap.items.filter((op) => op.status === 'conflict') : []),
+    [user, syncSnap.items]
+  )
 
   useEffect(() => {
     for (const conflict of syncConflicts) {
@@ -526,6 +549,24 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         {/* Page Body */}
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-[1440px] w-full mx-auto">{children}</main>
+
+        {/* Global Footer & Website Rights Statement */}
+        <footer className="border-t border-[var(--lc-border)] bg-[var(--lc-surface)]/65 px-4 sm:px-6 py-4 text-[11px] text-[var(--lc-text-muted)]">
+          <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <p className="leading-relaxed">{rightsStatement}</p>
+            <div className="flex flex-wrap items-center gap-3 shrink-0 font-semibold">
+              <GuardedLink to="/contact" className="text-[#C4A5FF] hover:underline">
+                Contact &amp; Leadership Tree
+              </GuardedLink>
+              <GuardedLink to="/discover" className="hover:text-[var(--lc-text)]">
+                Discover
+              </GuardedLink>
+              <GuardedLink to="/songs" className="hover:text-[var(--lc-text)]">
+                Song Library
+              </GuardedLink>
+            </div>
+          </div>
+        </footer>
       </div>
 
       {/* Mobile Bottom Navigation */}

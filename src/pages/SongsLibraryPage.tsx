@@ -35,6 +35,7 @@ export function SongsLibraryPage() {
   const [language, setLanguage] = useState(() => searchParams.get('lang') || 'All')
   const [category, setCategory] = useState(() => searchParams.get('cat') || 'All')
   const [keyFilter, setKeyFilter] = useState(() => searchParams.get('key') || 'All')
+  const [libraryScope, setLibraryScope] = useState<'public' | 'mine' | 'all'>('public')
   const [sort, setSort] = useState<SongSortMode>(() => parseSortParam(searchParams.get('sort')))
 
   const [createOpen, setCreateOpen] = useState(false)
@@ -80,9 +81,24 @@ export function SongsLibraryPage() {
     void fetchSongs()
   }, [fetchSongs])
 
+  const privateCount = useMemo(
+    () =>
+      songs.filter(
+        (s) =>
+          Boolean(songUserId && s.created_by === songUserId) &&
+          (s.is_public === false || s.moderation_status === 'unpublished')
+      ).length,
+    [songs, songUserId]
+  )
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     const matches = songs.filter((s) => {
+      const isPrivateCopy = s.is_public === false || s.moderation_status === 'unpublished'
+      if (libraryScope === 'public' && isPrivateCopy) return false
+      if (libraryScope === 'mine') {
+        if (!songUserId || s.created_by !== songUserId || !isPrivateCopy) return false
+      }
       if (language !== 'All' && s.language !== language) return false
       if (category !== 'All' && s.category_name !== category) return false
       if (keyFilter !== 'All' && s.original_key !== keyFilter) return false
@@ -96,7 +112,7 @@ export function SongsLibraryPage() {
       )
     })
     return sortSongsList(matches, sort)
-  }, [songs, query, language, category, keyFilter, sort])
+  }, [songs, libraryScope, songUserId, query, language, category, keyFilter, sort])
 
   const categories = useMemo(
     () => ['All', ...Array.from(new Set(songs.map((s) => s.category_name).filter(Boolean)))],
@@ -206,6 +222,44 @@ export function SongsLibraryPage() {
       </div>
 
       {/* Filters */}
+      {user ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => setLibraryScope('public')}
+            className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
+              libraryScope === 'public'
+                ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
+                : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50 text-[var(--lc-text-muted)]'
+            }`}
+          >
+            Public Song Library
+          </button>
+          <button
+            type="button"
+            onClick={() => setLibraryScope('mine')}
+            className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
+              libraryScope === 'mine'
+                ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
+                : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50 text-[var(--lc-text-muted)]'
+            }`}
+          >
+            My Private Library & Review ({privateCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => setLibraryScope('all')}
+            className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
+              libraryScope === 'all'
+                ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
+                : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50 text-[var(--lc-text-muted)]'
+            }`}
+          >
+            All Accessible ({songs.length})
+          </button>
+        </div>
+      ) : null}
+
       <div className="lc-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="lg:col-span-2 relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />

@@ -6,6 +6,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
@@ -18,15 +20,18 @@ import {
   ListOrdered,
   ListPlus,
   Loader2,
+  Lock,
   MessageSquarePlus,
   Minus,
   Music2,
   Plus,
   Presentation,
   RotateCcw,
+  Send,
   Settings2,
   Share2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User,
   X,
@@ -37,6 +42,7 @@ import { ReportContentModal } from '../components/community/ReportContentModal'
 import { ChordEditor, ChordSheetDisplay } from '../components/songs/ChordEditor'
 import { LyricsEditor } from '../components/songs/LyricsEditor'
 import { SongArtworkModal } from '../components/songs/SongArtworkModal'
+import { ImageCropperModal } from '../components/media/ImageCropperModal'
 import { YouTubeIntegration } from '../components/songs/YouTubeIntegration'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
@@ -54,6 +60,12 @@ import { collectYouTubeThumbnailCandidates } from '../lib/youtube'
 import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter'
 import { expandChordProByArrangement, expandSongSectionsByArrangement } from '../lib/songArrangement'
+import {
+  encodeSongVariantTags,
+  organizeSongFamilyVersions,
+  parseSongVariantMeta,
+  type OrganizedSongVersion,
+} from '../lib/songVariants'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import {
   fetchPublicCreatorsMap,
@@ -67,7 +79,9 @@ import {
   getFavouriteSongIds,
   getSongDetailUnified,
   listCollectionsUnified,
+  listSongsUnified,
   removeSongCoverImage,
+  submitPrivateSongForReview,
   toggleFavouriteSongUnified,
   updateSongDetailsUnified,
   uploadSongCoverImage,
@@ -116,7 +130,19 @@ export function SongDetailPage() {
   const [selectedInstrument, setSelectedInstrument] = useState<string>('Guitar')
   const [coverImgError, setCoverImgError] = useState(false)
   const [uploadingCover, setUploadingCover] = useState(false)
+  const [coverCropFile, setCoverCropFile] = useState<File | null>(null)
   const [coverAttribution, setCoverAttribution] = useState('')
+  const [familyVersions, setFamilyVersions] = useState<OrganizedSongVersion[]>([])
+  const [touchStartX, setTouchStartX] = useState<number | null>(null)
+  const [submittingReview, setSubmittingReview] = useState(false)
+  const [duplicateModalOpen, setDuplicateModalOpen] = useState(false)
+  const [dupMode, setDupMode] = useState<'variant' | 'remix'>('variant')
+  const [dupVersionLabel, setDupVersionLabel] = useState('')
+  const [dupTitle, setDupTitle] = useState('')
+  const [dupKey, setDupKey] = useState('C')
+  const [dupBpm, setDupBpm] = useState('')
+  const [dupTimeSig, setDupTimeSig] = useState('4/4')
+  const [dupChangedAspects, setDupChangedAspects] = useState<string[]>(['Key', 'Chords'])
 
   const [metaDraft, setMetaDraft] = useState({
     title: '',
@@ -204,6 +230,15 @@ export function SongDetailPage() {
       const favs = await getFavouriteSongIds(user?.id)
       setIsFavourite(favs.has(s.id))
 
+      const allAccessible = await listSongsUnified(user?.id)
+      setFamilyVersions(
+        organizeSongFamilyVersions({
+          currentSong: s,
+          allSongs: allAccessible,
+          userId: user?.id,
+        })
+      )
+
       const isUuidSong = /^[0-9a-f-]{36}$/i.test(s.id)
       setCoverImgError(false)
       setCoverAttribution(s.cover_attribution || '')
@@ -249,16 +284,22 @@ export function SongDetailPage() {
     showToast(next ? 'Saved to favourites.' : 'Removed from favourites.')
   }
 
-  const handleCoverUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+  const handleCoverUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file || !song || !user || !canEditSong) return
+    setCoverCropFile(file)
+  }
+
+  const handleApplyQuickCroppedCover = async (croppedFile: File) => {
+    if (!song || !user || !canEditSong) return
+    setCoverCropFile(null)
     setUploadingCover(true)
     try {
-      const updated = await uploadSongCoverImage(song, file, user.id, coverAttribution)
+      const updated = await uploadSongCoverImage(song, croppedFile, user.id, coverAttribution)
       setSong(updated)
       setCoverImgError(false)
-      showToast('Song cover artwork updated.')
+      showToast('Cropped song cover artwork updated.')
     } catch (err) {
       showToast(getSupabaseErrorMessage(err, 'Could not upload cover artwork.'))
     } finally {
@@ -378,38 +419,117 @@ export function SongDetailPage() {
     }
   }
 
-  const handleDuplicateSong = async () => {
+  const openDuplicateDialog = () => {
     if (!song) return
+    if (!user) {
+      showToast('Please sign in to save a duplicate copy to your library.')
+      navigate('/auth')
+      return
+    }
+    setDupMode('variant')
+    setDupVersionLabel(`${displayKey || song.original_key || 'C'} Worship Arrangement`)
+    setDupTitle(`${song.title} (Remix)`)
+    setDupKey(displayKey || song.original_key || 'C')
+    setDupBpm(song.tempo_bpm ? String(song.tempo_bpm) : '')
+    setDupTimeSig(song.time_signature || '4/4')
+    setDupChangedAspects(['Key', 'Chords'])
+    setDuplicateModalOpen(true)
+  }
+
+  const toggleDupAspect = (aspect: string) => {
+    setDupChangedAspects((prev) =>
+      prev.includes(aspect) ? prev.filter((a) => a !== aspect) : [...prev, aspect]
+    )
+  }
+
+  const handleDuplicateSong = async (e?: FormEvent) => {
+    if (e) e.preventDefault()
+    if (!song || !user) return
     setActionBusy(true)
     try {
+      const songMeta = parseSongVariantMeta(song)
+      const rootOriginalId =
+        songMeta.kind === 'variant' && songMeta.parentSongId ? songMeta.parentSongId : song.id
+      const parsedBpm = dupBpm.trim() ? Number(dupBpm.trim()) : song.tempo_bpm
+      const safeBpm =
+        parsedBpm && Number.isFinite(parsedBpm) && parsedBpm > 20 && parsedBpm < 300
+          ? Math.round(parsedBpm)
+          : song.tempo_bpm
+
       const lyricsText = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+      const cleanLabel = dupVersionLabel.trim() || `${dupKey} Arrangement`
+
+      const autoAspects = new Set<string>(dupMode === 'variant' ? dupChangedAspects : [])
+      if (dupMode === 'variant') {
+        if (dupKey !== (song.original_key || 'C')) autoAspects.add(`Key ${dupKey}`)
+        if (safeBpm && safeBpm !== song.tempo_bpm) autoAspects.add(`${safeBpm} BPM`)
+        if (dupTimeSig !== (song.time_signature || '4/4')) autoAspects.add(`Time ${dupTimeSig}`)
+      }
+
+      const nextTags = encodeSongVariantTags(song.occasion_tags, {
+        kind: dupMode,
+        parentSongId: dupMode === 'variant' ? rootOriginalId : null,
+        remixOfId: dupMode === 'remix' ? song.id : null,
+        versionLabel: dupMode === 'variant' ? cleanLabel : 'Remix',
+        changedAspects: dupMode === 'variant' ? Array.from(autoAspects) : [],
+        reviewPending: false,
+      })
+
+      const targetTitle =
+        dupMode === 'variant'
+          ? `${song.title} (${cleanLabel})`
+          : dupTitle.trim() || `${song.title} (Remix)`
+
       const duplicated = await createSongUnified(
         {
-          title: `${song.title} (Copy)`,
+          title: targetTitle,
           artist_name: song.artist_name,
           worship_band: song.worship_band,
-          original_key: displayKey || song.original_key,
-          tempo_bpm: song.tempo_bpm,
-          time_signature: song.time_signature,
+          original_key: dupKey || displayKey || song.original_key,
+          tempo_bpm: safeBpm,
+          time_signature: dupTimeSig || song.time_signature,
           language: song.language,
           category_name: song.category_name,
           bible_references: song.bible_references,
           description: song.description,
+          cover_url: song.cover_url,
+          cover_attribution: song.cover_attribution,
           youtube_url: song.youtube_url,
           lyricsText,
           chordProText: chordPro,
-          credits: song.credits,
+          credits:
+            dupMode === 'remix'
+              ? `${song.credits ? `${song.credits} • ` : ''}Remix / adaptation based on "${song.title}"`
+              : song.credits,
           copyright_info: song.copyright_info,
+          is_public: false,
+          moderation_status: 'unpublished',
+          occasion_tags: nextTags,
         },
-        user?.id
+        user.id
       )
+      setDuplicateModalOpen(false)
       setWorkspaceModal(false)
-      showToast('Duplicated song to your editable library.')
+      showToast('Saved privately to your library. Submit for review anytime to publish publicly.')
       navigate(`/songs/${duplicated.slug}`)
     } catch (err) {
       showToast(getSupabaseErrorMessage(err, 'Could not duplicate song.'))
     } finally {
       setActionBusy(false)
+    }
+  }
+
+  const handleSubmitForReview = async () => {
+    if (!song || !user || submittingReview) return
+    setSubmittingReview(true)
+    try {
+      const updated = await submitPrivateSongForReview(song, user.id)
+      setSong(updated)
+      showToast('Sent for admin review. Once approved, it will appear in the public library.')
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not submit song for review.'))
+    } finally {
+      setSubmittingReview(false)
     }
   }
 
@@ -702,9 +822,33 @@ export function SongDetailPage() {
         ) : null}
       </div>
 
-      <div className="lc-card p-6 sm:p-8 space-y-6">
+      <div className="lc-card relative overflow-hidden p-6 sm:p-8 space-y-6">
+        {/* Top Atmospheric Artwork Background with Bottom Dissolving Gradient */}
+        {song.cover_url && !coverImgError ? (
+          <div className="pointer-events-none select-none absolute inset-x-0 top-0 h-72 sm:h-80 overflow-hidden">
+            <img
+              src={song.cover_url}
+              alt=""
+              aria-hidden="true"
+              className="h-full w-full object-cover scale-110 blur-2xl opacity-55"
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'linear-gradient(to bottom, rgba(16, 16, 22, 0.18) 0%, color-mix(in srgb, var(--lc-surface) 72%, transparent) 58%, var(--lc-surface) 100%)',
+              }}
+            />
+          </div>
+        ) : (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none select-none absolute inset-x-0 top-0 h-56 bg-gradient-to-b from-[#7041A5]/25 via-[#8B5CF6]/10 to-transparent"
+          />
+        )}
+
         {/* Hero Header: Artwork + Song Identity */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-center">
+        <div className="relative z-10 grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-center">
           {/* Song Cover Artwork Showcase */}
           <div className="md:col-span-4 lg:col-span-3">
             <div className="relative w-full max-w-[260px] mx-auto md:mx-0 aspect-square rounded-2xl overflow-hidden border border-[var(--lc-border)] shadow-lg bg-gradient-to-br from-[#7041A5]/65 via-[#2B194D] to-[#101014]">
@@ -824,7 +968,7 @@ export function SongDetailPage() {
         </div>
 
         {/* Dedicated Clean Action Toolbar Strip */}
-        <div className="pt-4 border-t border-[var(--lc-border)]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="relative z-10 pt-4 border-t border-[var(--lc-border)]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to={`/studio?song=${encodeURIComponent(song.slug || song.id)}`}
@@ -880,7 +1024,7 @@ export function SongDetailPage() {
 
             <button
               type="button"
-              onClick={handleDuplicateSong}
+              onClick={openDuplicateDialog}
               disabled={actionBusy}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-2 text-xs font-semibold"
             >
@@ -930,8 +1074,135 @@ export function SongDetailPage() {
           </div>
         </div>
 
+        {/* Private Library & Review Submission Status Strip */}
+        {(() => {
+          const songMeta = parseSongVariantMeta(song)
+          const isPrivateSong = song.is_public === false || song.moderation_status === 'unpublished'
+          if (!isPrivateSong) return null
+          return (
+            <div className="relative z-10 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <p className="font-bold text-amber-200 flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5" />
+                  {songMeta.reviewStatus === 'pending_review'
+                    ? 'Private Library Copy — Pending Admin Review'
+                    : 'Stored in Your Private Library (Not Public Yet)'}
+                </p>
+                <p className="text-[var(--lc-text-muted)]">
+                  {songMeta.reviewStatus === 'pending_review'
+                    ? 'Submitted for Superadmin / Admin approval before appearing in the shared worship library.'
+                    : 'Customize lyrics, chords, key, or BPM privately. Send to review whenever ready for the public library.'}
+                </p>
+              </div>
+              {user && song.created_by === user.id && songMeta.reviewStatus !== 'pending_review' ? (
+                <button
+                  type="button"
+                  disabled={submittingReview || isSuspended}
+                  onClick={handleSubmitForReview}
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold shadow disabled:opacity-50"
+                >
+                  {submittingReview ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                  Send to Review
+                </button>
+              ) : null}
+            </div>
+          )
+        })()}
+
+        {/* Swipeable Alternate Versions Strip (Original pinned at front, rest grouped by changes) */}
+        {familyVersions.length > 1 ? (
+          (() => {
+            const activeIdx = Math.max(0, familyVersions.findIndex((v) => v.song.id === song.id))
+            const prevVer = activeIdx > 0 ? familyVersions[activeIdx - 1] : null
+            const nextVer = activeIdx < familyVersions.length - 1 ? familyVersions[activeIdx + 1] : null
+            return (
+              <div
+                className="relative z-10 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)]/85 p-3.5 space-y-2.5"
+                onTouchStart={(e) => setTouchStartX(e.touches[0]?.clientX ?? null)}
+                onTouchEnd={(e) => {
+                  if (touchStartX === null) return
+                  const delta = (e.changedTouches[0]?.clientX ?? touchStartX) - touchStartX
+                  setTouchStartX(null)
+                  if (delta < -48 && nextVer) navigate(`/songs/${nextVer.song.slug || nextVer.song.id}`)
+                  else if (delta > 48 && prevVer) navigate(`/songs/${prevVer.song.slug || prevVer.song.id}`)
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                    Song Versions & Changes ({familyVersions.length})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={!prevVer}
+                      onClick={() => prevVer && navigate(`/songs/${prevVer.song.slug || prevVer.song.id}`)}
+                      aria-label="Previous version"
+                      className="rounded-lg border border-[var(--lc-border)] p-1 disabled:opacity-35 hover:border-[#8B5CF6]"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!nextVer}
+                      onClick={() => nextVer && navigate(`/songs/${nextVer.song.slug || nextVer.song.id}`)}
+                      aria-label="Next version"
+                      className="rounded-lg border border-[var(--lc-border)] p-1 disabled:opacity-35 hover:border-[#8B5CF6]"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex gap-2.5 overflow-x-auto snap-x snap-mandatory pb-1">
+                  {familyVersions.map((ver) => {
+                    const isCurrent = ver.song.id === song.id
+                    return (
+                      <button
+                        key={ver.song.id}
+                        type="button"
+                        onClick={() => {
+                          if (!isCurrent) navigate(`/songs/${ver.song.slug || ver.song.id}`)
+                        }}
+                        className={`snap-start shrink-0 min-w-[185px] max-w-[240px] text-left rounded-xl border p-2.5 transition ${
+                          isCurrent
+                            ? 'border-[#8B5CF6] bg-[#7041A5]/20 shadow-sm'
+                            : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/55 bg-[var(--lc-surface)]/75'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold uppercase tracking-wide">
+                          <span className={ver.isOriginal ? 'text-emerald-300' : 'text-[#C4A5FF]'}>
+                            {ver.isOriginal ? 'Original' : ver.changeGroup}
+                          </span>
+                          {ver.meta.reviewStatus === 'private' ? (
+                            <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[9px] text-slate-300">Private</span>
+                          ) : ver.meta.reviewStatus === 'pending_review' ? (
+                            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-300">In Review</span>
+                          ) : null}
+                        </div>
+                        <p className="text-xs font-semibold truncate mt-0.5">
+                          {ver.isOriginal ? ver.song.title : ver.meta.versionLabel || ver.song.title}
+                        </p>
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {ver.changeBadges.slice(0, 3).map((b) => (
+                            <span
+                              key={b}
+                              className="rounded-md bg-[var(--lc-bg)] border border-[var(--lc-border)] px-1.5 py-0.5 text-[10px] text-[var(--lc-text-muted)]"
+                            >
+                              {b}
+                            </span>
+                          ))}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })()
+        ) : null}
+
         {/* Metadata */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 border-t border-[var(--lc-border)] text-xs">
+        <div className="relative z-10 grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 border-t border-[var(--lc-border)] text-xs">
           <div className="rounded-xl bg-[var(--lc-bg)] p-3">
             <p className="text-[var(--lc-text-muted)]">Original Key</p>
             <p className="font-bold text-sm mt-0.5">{song.original_key || '—'}</p>
@@ -1581,7 +1852,7 @@ export function SongDetailPage() {
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={handleDuplicateSong}
+                    onClick={openDuplicateDialog}
                     className="rounded-xl bg-[#7041A5] text-white px-4 py-2 font-semibold"
                   >
                     Duplicate Song
@@ -1598,7 +1869,7 @@ export function SongDetailPage() {
                     key={ws.id}
                     type="button"
                     disabled={actionBusy}
-                    onClick={handleDuplicateSong}
+                    onClick={openDuplicateDialog}
                     className="w-full text-left rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] p-3 text-xs font-medium flex items-center justify-between"
                   >
                     <span>{ws.name}</span>
@@ -1881,6 +2152,180 @@ export function SongDetailPage() {
           reportedUserId={song.created_by}
           onClose={() => setReportModalOpen(false)}
           onSubmitted={(msg) => showToast(msg)}
+        />
+      ) : null}
+
+      {duplicateModalOpen && song ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Duplicate Song to Library"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="lc-card max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-bold text-base">Duplicate Song to Your Library</h2>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  Saved privately to your library first. Submit for admin review whenever ready to publish publicly.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDuplicateModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-white/5"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleDuplicateSong} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setDupMode('variant')}
+                  className={`text-left rounded-xl border p-3 transition ${
+                    dupMode === 'variant'
+                      ? 'border-[#8B5CF6] bg-[#7041A5]/20'
+                      : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50'
+                  }`}
+                >
+                  <p className="font-bold">Alternate Version</p>
+                  <p className="text-[11px] text-[var(--lc-text-muted)] mt-0.5">
+                    Same song with different Key, BPM, Chords, or Lyrics. Appears in the Original song&apos;s swipeable Versions strip.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDupMode('remix')}
+                  className={`text-left rounded-xl border p-3 transition ${
+                    dupMode === 'remix'
+                      ? 'border-[#8B5CF6] bg-[#7041A5]/20'
+                      : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50'
+                  }`}
+                >
+                  <p className="font-bold">Remix / New Song</p>
+                  <p className="text-[11px] text-[var(--lc-text-muted)] mt-0.5">
+                    Independent standalone song in your library derived from this song (separate title & catalog entry).
+                  </p>
+                </button>
+              </div>
+
+              {dupMode === 'variant' ? (
+                <>
+                  <div className="space-y-1">
+                    <label className="font-medium">Version Label *</label>
+                    <input
+                      required
+                      value={dupVersionLabel}
+                      onChange={(e) => setDupVersionLabel(e.target.value)}
+                      placeholder="e.g. Acoustic Key G • 84 BPM"
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-medium">What changed in this version?</label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {['Key', 'BPM', 'Lyrics', 'Chords', 'Arrangement', 'Language'].map((aspect) => (
+                        <button
+                          key={aspect}
+                          type="button"
+                          onClick={() => toggleDupAspect(aspect)}
+                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                            dupChangedAspects.includes(aspect)
+                              ? 'border-[#8B5CF6] bg-[#7041A5]/25 text-[#C4A5FF]'
+                              : 'border-[var(--lc-border)] text-[var(--lc-text-muted)]'
+                          }`}
+                        >
+                          {aspect}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-1">
+                  <label className="font-medium">New Remix / Song Title *</label>
+                  <input
+                    required
+                    value={dupTitle}
+                    onChange={(e) => setDupTitle(e.target.value)}
+                    placeholder={`${song.title} (Remix)`}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label className="font-medium">Key</label>
+                  <select
+                    value={dupKey}
+                    onChange={(e) => setDupKey(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  >
+                    {ALL_MUSICAL_KEYS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium">Tempo (BPM)</label>
+                  <input
+                    type="number"
+                    min={21}
+                    max={299}
+                    value={dupBpm}
+                    onChange={(e) => setDupBpm(e.target.value)}
+                    placeholder="72"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium">Time Sig</label>
+                  <input
+                    value={dupTimeSig}
+                    onChange={(e) => setDupTimeSig(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDuplicateModalOpen(false)}
+                  className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                >
+                  {actionBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
+                  Save to Private Library
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {coverCropFile && song && canEditSong ? (
+        <ImageCropperModal
+          initialFile={coverCropFile}
+          initialAspect="square"
+          lockAspect
+          title="Crop Song Cover Picture (1:1 Fixed Ratio)"
+          maxDimension={1280}
+          onCancel={() => setCoverCropFile(null)}
+          onApply={(res) => {
+            void handleApplyQuickCroppedCover(res.file)
+          }}
         />
       ) : null}
 

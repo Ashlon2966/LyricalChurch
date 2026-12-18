@@ -7,7 +7,11 @@ import {
   buildSignupCallbackUrl,
 } from '../lib/appOrigin'
 import { AuthFetchCoordinator, stabilizeUserReference } from '../lib/authSessionStabilizer'
-import { ensureVerifiedCallerProfile, type ProfileRecoveryClient } from '../lib/profileRecovery'
+import {
+  ensureVerifiedCallerProfile,
+  updateOwnProfileSafely,
+  type ProfileRecoveryClient,
+} from '../lib/profileRecovery'
 import { isTauriRuntime } from '../lib/runtime'
 import { getSupabaseErrorMessage, isSupabaseConfigured, supabase } from '../lib/supabase'
 import { lockSessionLocalPointers } from '../services/localCache'
@@ -16,6 +20,7 @@ import type { PlatformRole, Profile } from '../types/database'
 
 interface AuthResult {
   error: string | null
+  warning?: string | null
   needsEmailConfirmation?: boolean
 }
 
@@ -427,67 +432,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const updateProfile = async (patch: Partial<Profile>): Promise<AuthResult> => {
     if (!supabase || !user) return { error: notConfiguredError }
-    const profileCheck = await ensureVerifiedCallerProfile(
+    const res = await updateOwnProfileSafely(
       supabase as unknown as ProfileRecoveryClient,
-      user.id
+      user.id,
+      patch as Record<string, unknown>
     )
-    if (!profileCheck.ok) {
-      return { error: profileCheck.message }
+    if (res.error) return { error: res.error }
+    if (res.data) {
+      activeProfileOwnerRef.current =
+        typeof res.data.id === 'string' && res.data.id ? res.data.id : user.id
+      setProfile(res.data as unknown as Profile)
     }
-    const verifiedUid = profileCheck.user.id
-
-    // Restrict update payload to explicitly editable user profile columns (never send protected columns)
-    const allowedPatch: Record<string, unknown> = {}
-    const editableKeys = [
-      'full_name',
-      'display_name',
-      'avatar_url',
-      'church_name',
-      'role_title',
-      'bio',
-      'is_public',
-      'preferred_theme',
-      'preferred_language',
-      'username',
-      'country_region',
-      'ministry_interests',
-      'notification_prefs',
-      'share_bible_progress',
-    ] as const
-    for (const k of editableKeys) {
-      if (k in patch && patch[k] !== undefined) {
-        allowedPatch[k] = patch[k]
-      }
-    }
-
-    let { data, error } = await supabase
-      .from('profiles')
-      .update(allowedPatch)
-      .eq('id', verifiedUid)
-      .select()
-      .single()
-
-    if (error && /share_bible_progress/i.test(getSupabaseErrorMessage(error)) && 'share_bible_progress' in allowedPatch) {
-      const { share_bible_progress: _omit, ...fallbackPatch } = allowedPatch
-      if (Object.keys(fallbackPatch).length > 0) {
-        const retry = await supabase
-          .from('profiles')
-          .update(fallbackPatch)
-          .eq('id', verifiedUid)
-          .select()
-          .single()
-        data = retry.data
-        error = retry.error
-      } else {
-        data = profile
-        error = null
-      }
-    }
-
-    if (error) return { error: getSupabaseErrorMessage(error) }
-    activeProfileOwnerRef.current = verifiedUid
-    setProfile(data as Profile)
-    return { error: null }
+    return { error: null, warning: res.warning ?? null }
   }
 
   const isSuspended = !isPlatformOwner && profile?.account_status === 'suspended'

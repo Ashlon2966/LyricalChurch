@@ -119,7 +119,12 @@ export function LivePresenterPage() {
     }
   }, [id])
 
-  // Broadcast live slide/timer state out whenever slideIdx/blackout/countdown changes
+  const lastRemoteSyncRef = useRef<{ slideIdx: number; blackout: boolean; countdownRunning: boolean; at: number } | null>(null)
+
+  // Broadcast live slide/timer state out:
+  // - Local BroadcastChannel ticks immediately for same-device Stage Display (0 Supabase quota).
+  // - Supabase Realtime state_sync broadcasts only when slide/blackout/running state changes,
+  //   or at most once every 15s during an active countdown (saving ~93% of free-tier messages).
   useEffect(() => {
     if (!id) return
     const payload = { slideIdx, blackout, countdownSec, countdownRunning }
@@ -128,7 +133,18 @@ export function LivePresenterPage() {
     bc.close()
 
     if (liveChannelRef.current) {
-      void liveChannelRef.current.send({ type: 'broadcast', event: 'state_sync', payload })
+      const now = Date.now()
+      const prev = lastRemoteSyncRef.current
+      const stateChanged =
+        !prev ||
+        prev.slideIdx !== slideIdx ||
+        prev.blackout !== blackout ||
+        prev.countdownRunning !== countdownRunning
+      const driftDue = countdownRunning && prev && now - prev.at >= 15000
+      if (stateChanged || driftDue) {
+        lastRemoteSyncRef.current = { slideIdx, blackout, countdownRunning, at: now }
+        void liveChannelRef.current.send({ type: 'broadcast', event: 'state_sync', payload })
+      }
     }
   }, [id, slideIdx, blackout, countdownSec, countdownRunning])
 
@@ -688,9 +704,6 @@ export function RemoteControlPage() {
 
     if (remoteChannelRef.current) {
       await remoteChannelRef.current.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
-    } else if (supabase) {
-      const ch = supabase.channel(`live:${resolvedDeckId}`)
-      await ch.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
     }
 
     if (supabase && activeCode && user) {

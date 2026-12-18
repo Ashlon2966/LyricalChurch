@@ -81,16 +81,31 @@ import {
   type HomepageCopyConfig,
 } from '../lib/heroBranding'
 import { SEED_TEMPLATES } from '../data/seedSongs'
+import { ImageCropperModal } from '../components/media/ImageCropperModal'
+import { AdminOverviewCharts } from '../components/admin/AdminOverviewCharts'
 import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
+import {
+  DEFAULT_CONTACT_PAGE_CONFIG,
+  DEFAULT_PLATFORM_UI_CONFIG,
+  cachePlatformUiConfig,
+  fetchContactPageConfig,
+  fetchPlatformUiConfig,
+  resolveContactPageConfig,
+  resolvePlatformUiConfig,
+  type ContactPageConfig,
+  type PlatformUiConfig,
+} from '../lib/platformUiSettings'
 import { reviewSongSuggestion } from '../services/communityStore'
 import {
   createSongUnified,
   getSeedOverrideTargetId,
   isStarterTemplateId,
   mergeTemplatesCatalog,
+  publishReviewedSongToPublicLibrary,
   saveUserTemplateUnified,
   updateSongDetailsUnified,
 } from '../services/songStore'
+import { parseSongVariantMeta } from '../lib/songVariants'
 import {
   adjustAdminOverviewCounts,
   patchAdminUserProfileInList,
@@ -191,6 +206,9 @@ export function AdminDashboardPage() {
   const [heroDraft, setHeroDraft] = useState<HeroBrandingConfig>(() => ({ ...DEFAULT_HERO_BRANDING }))
   const [heroCopyDraft, setHeroCopyDraft] = useState<HomepageCopyConfig>(() => ({ ...DEFAULT_HOMEPAGE_COPY }))
   const [heroUploading, setHeroUploading] = useState(false)
+  const [heroCropFile, setHeroCropFile] = useState<File | null>(null)
+  const [uiConfigDraft, setUiConfigDraft] = useState<PlatformUiConfig>(() => ({ ...DEFAULT_PLATFORM_UI_CONFIG }))
+  const [contactDraft, setContactDraft] = useState<ContactPageConfig>(() => ({ ...DEFAULT_CONTACT_PAGE_CONFIG }))
   const [editTemplateTarget, setEditTemplateTarget] = useState<Template | null>(null)
   const [suggestions, setSuggestions] = useState<Array<SongEditSuggestion & { song_title?: string; song_slug?: string }>>([])
   const [reports, setReports] = useState<ContentReport[]>([])
@@ -325,6 +343,8 @@ export function AdminDashboardPage() {
         catalogRes,
         heroCfg,
         heroCopyCfg,
+        uiCfg,
+        contactCfg,
       ] = await Promise.all([
         isPlatformAdmin ? fetchAdminOverview() : Promise.resolve({ stats: null, error: null }),
         isPlatformAdmin ? fetchAdminUsers() : Promise.resolve({ users: [], error: null }),
@@ -341,6 +361,8 @@ export function AdminDashboardPage() {
         isPlatformAdmin ? fetchAdminCuratedCatalogs() : Promise.resolve({ masterSlides: [], backgrounds: [], error: null }),
         fetchPublicHeroBranding(),
         fetchPublicHomepageContent(),
+        fetchPlatformUiConfig(),
+        fetchContactPageConfig(),
       ])
 
       const firstErr = ovRes.error || uRes.error || sRes.error || tRes.error || sugRes.error || repRes.error
@@ -356,6 +378,8 @@ export function AdminDashboardPage() {
       setBackgrounds(catalogRes.backgrounds)
       setHeroDraft(heroCfg)
       setHeroCopyDraft(heroCopyCfg)
+      setUiConfigDraft(uiCfg)
+      setContactDraft(contactCfg)
       setSuggestions(sugRes.suggestions)
       setReports(repRes.reports)
       setCategories(catList)
@@ -784,6 +808,61 @@ export function AdminDashboardPage() {
             ))}
           </div>
 
+          <AdminOverviewCharts
+            users={users}
+            songs={songs}
+            templates={templates}
+            reviewPresentations={reviewPresentations}
+            suggestions={suggestions}
+            reports={reports}
+            auditLogs={auditLogs}
+            baselineIso={uiConfigDraft.analyticsBaselineIso}
+            canManageBaseline={isSuperAdmin}
+            onSetBaselineNow={() => {
+              const nowIso = new Date().toISOString()
+              const nextUi = resolvePlatformUiConfig({
+                ...uiConfigDraft,
+                analyticsBaselineIso: nowIso,
+                analyticsBaselineLabel: `From ${new Date(nowIso).toLocaleDateString()}`,
+              })
+              setUiConfigDraft(nextUi)
+              cachePlatformUiConfig(nextUi)
+              window.dispatchEvent(new Event('lc:ui-config-updated'))
+              void runAction(
+                () =>
+                  adminUpsertPlatformSetting(
+                    'platform_ui_config',
+                    nextUi as unknown as Record<string, unknown>,
+                    'Platform UI hover glow and non-destructive overview tracking baseline',
+                    true,
+                    user?.id || ''
+                  ),
+                'Overview change tracking started fresh from this moment onwards (stored logs preserved).'
+              )
+            }}
+            onClearBaseline={() => {
+              const nextUi = resolvePlatformUiConfig({
+                ...uiConfigDraft,
+                analyticsBaselineIso: null,
+                analyticsBaselineLabel: 'All Recorded Activity',
+              })
+              setUiConfigDraft(nextUi)
+              cachePlatformUiConfig(nextUi)
+              window.dispatchEvent(new Event('lc:ui-config-updated'))
+              void runAction(
+                () =>
+                  adminUpsertPlatformSetting(
+                    'platform_ui_config',
+                    nextUi as unknown as Record<string, unknown>,
+                    'Platform UI hover glow and non-destructive overview tracking baseline',
+                    true,
+                    user?.id || ''
+                  ),
+                'Overview chart restored to all recorded activity.'
+              )
+            }}
+          />
+
           <div className="lc-card p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="font-bold text-sm flex items-center gap-2">
@@ -1115,119 +1194,6 @@ export function AdminDashboardPage() {
               </div>
             </div>
           ) : null}
-        </div>
-      ) : null}
-
-      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
-      {tab === 'presentations' && isPlatformAdmin ? (
-        <div className="space-y-3">
-          {reviewPresentations.length === 0 ? (
-            <EmptyState
-              title="No presentation submissions"
-              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
-            />
-          ) : (
-            reviewPresentations.map((pres) => {
-              const creator = userById.get(pres.created_by)
-              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
-              const noteDraft = presReviewNotes[pres.id] ?? ''
-              return (
-                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-sm">{pres.title}</span>
-                        <span
-                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            pubStatus === 'under_review'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : pubStatus === 'published'
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-red-500/20 text-red-300'
-                          }`}
-                        >
-                          {pubStatus.replace('_', ' ')}
-                        </span>
-                      </div>
-                      <p className="text-[var(--lc-text-muted)]">
-                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
-                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
-                      </p>
-                      {pres.review_note ? (
-                        <p className="text-red-200">Review note: {pres.review_note}</p>
-                      ) : null}
-                    </div>
-
-                    <Link
-                      to={`/present/${pres.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
-                    >
-                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                      Inspect Slides
-                    </Link>
-                  </div>
-
-                  {pubStatus === 'under_review' ? (
-                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={noteDraft}
-                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
-                        placeholder="Optional approval note, or required reason when rejecting..."
-                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
-                            'Presentation approved and published.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
-                      >
-                        Approve & Publish
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !noteDraft.trim()}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
-                            'Presentation rejected with feedback.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })
-          )}
         </div>
       ) : null}
 
@@ -1732,119 +1698,6 @@ export function AdminDashboardPage() {
         </div>
       ) : null}
 
-      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
-      {tab === 'presentations' && isPlatformAdmin ? (
-        <div className="space-y-3">
-          {reviewPresentations.length === 0 ? (
-            <EmptyState
-              title="No presentation submissions"
-              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
-            />
-          ) : (
-            reviewPresentations.map((pres) => {
-              const creator = userById.get(pres.created_by)
-              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
-              const noteDraft = presReviewNotes[pres.id] ?? ''
-              return (
-                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-sm">{pres.title}</span>
-                        <span
-                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            pubStatus === 'under_review'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : pubStatus === 'published'
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-red-500/20 text-red-300'
-                          }`}
-                        >
-                          {pubStatus.replace('_', ' ')}
-                        </span>
-                      </div>
-                      <p className="text-[var(--lc-text-muted)]">
-                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
-                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
-                      </p>
-                      {pres.review_note ? (
-                        <p className="text-red-200">Review note: {pres.review_note}</p>
-                      ) : null}
-                    </div>
-
-                    <Link
-                      to={`/present/${pres.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
-                    >
-                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                      Inspect Slides
-                    </Link>
-                  </div>
-
-                  {pubStatus === 'under_review' ? (
-                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={noteDraft}
-                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
-                        placeholder="Optional approval note, or required reason when rejecting..."
-                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
-                            'Presentation approved and published.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
-                      >
-                        Approve & Publish
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !noteDraft.trim()}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
-                            'Presentation rejected with feedback.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })
-          )}
-        </div>
-      ) : null}
-
       {/* TAB 3: SONG MANAGEMENT */}
       {tab === 'songs' ? (
         <div className="space-y-4">
@@ -1884,6 +1737,8 @@ export function AdminDashboardPage() {
               const creator = s.created_by ? userById.get(s.created_by) : undefined
               const vs = songVoteStats[s.id]
               const mod = s.moderation_status || 'published'
+              const variantMeta = parseSongVariantMeta(s)
+              const isPendingPublicReview = variantMeta.reviewStatus === 'pending_review'
               return (
                 <div key={s.id} className="lc-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
                   <div className="space-y-1">
@@ -1897,6 +1752,16 @@ export function AdminDashboardPage() {
                         </span>
                       ) : null}
                       <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] uppercase">{mod}</span>
+                      {s.is_public === false ? (
+                        <span className="rounded bg-slate-500/20 text-slate-300 px-1.5 py-0.5 text-[10px] font-semibold">
+                          Private Library
+                        </span>
+                      ) : null}
+                      {isPendingPublicReview ? (
+                        <span className="rounded bg-amber-500/20 border border-amber-500/35 text-amber-200 px-1.5 py-0.5 text-[10px] font-semibold">
+                          Pending Public Review
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-[var(--lc-text-muted)]">
                       {s.artist_name} • {s.category_name} • Key {s.original_key} • Creator:{' '}
@@ -1915,6 +1780,25 @@ export function AdminDashboardPage() {
 
                   {isPlatformAdmin ? (
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {(s.is_public === false || isPendingPublicReview) ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(
+                              async () => {
+                                const published = await publishReviewedSongToPublicLibrary(s, user?.id)
+                                setSongs((prev) => patchSongInAdminList(prev, published))
+                                return { error: null }
+                              },
+                              'Song approved and published to the public library.'
+                            )
+                          }
+                          className="rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-1.5 font-semibold"
+                        >
+                          Approve & Publish
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         disabled={busy}
@@ -2091,119 +1975,6 @@ export function AdminDashboardPage() {
               </div>
             </div>
           ) : null}
-        </div>
-      ) : null}
-
-      {/* TAB 4B: PRESENTATION PUBLICATION REVIEWS */}
-      {tab === 'presentations' && isPlatformAdmin ? (
-        <div className="space-y-3">
-          {reviewPresentations.length === 0 ? (
-            <EmptyState
-              title="No presentation submissions"
-              description="Submitted presentations awaiting review (draft -> under_review) will appear here."
-            />
-          ) : (
-            reviewPresentations.map((pres) => {
-              const creator = userById.get(pres.created_by)
-              const pubStatus = pres.publication_status || (pres.is_public ? 'published' : 'draft')
-              const noteDraft = presReviewNotes[pres.id] ?? ''
-              return (
-                <div key={pres.id} className="lc-card p-5 space-y-3 text-xs">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-sm">{pres.title}</span>
-                        <span
-                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            pubStatus === 'under_review'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : pubStatus === 'published'
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-red-500/20 text-red-300'
-                          }`}
-                        >
-                          {pubStatus.replace('_', ' ')}
-                        </span>
-                      </div>
-                      <p className="text-[var(--lc-text-muted)]">
-                        Creator: {creator?.profile.display_name || pres.created_by} • {pres.aspect_ratio} ({pres.canvas_width}×{pres.canvas_height})
-                        {pres.submitted_at ? ` • Submitted ${new Date(pres.submitted_at).toLocaleString()}` : ''}
-                      </p>
-                      {pres.review_note ? (
-                        <p className="text-red-200">Review note: {pres.review_note}</p>
-                      ) : null}
-                    </div>
-
-                    <Link
-                      to={`/present/${pres.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3 py-1.5 font-semibold"
-                    >
-                      <Eye className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                      Inspect Slides
-                    </Link>
-                  </div>
-
-                  {pubStatus === 'under_review' ? (
-                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={noteDraft}
-                        onChange={(e) => setPresReviewNotes((prev) => ({ ...prev, [pres.id]: e.target.value }))}
-                        placeholder="Optional approval note, or required reason when rejecting..."
-                        className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'published', noteDraft),
-                            'Presentation approved and published.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'published', is_public: true, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
-                      >
-                        Approve & Publish
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !noteDraft.trim()}
-                        onClick={() =>
-                          void runAction(
-                            () => adminReviewPresentation(pres.id, 'rejected', noteDraft),
-                            'Presentation rejected with feedback.',
-                            () => {
-                              setReviewPresentations((prev) =>
-                                prev.map((x) =>
-                                  x.id === pres.id
-                                    ? { ...x, publication_status: 'rejected', is_public: false, review_note: noteDraft }
-                                    : x
-                                )
-                              )
-                            }
-                          )
-                        }
-                        className="rounded-xl bg-red-600/80 hover:bg-red-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })
-          )}
         </div>
       ) : null}
 
@@ -3008,20 +2779,10 @@ export function AdminDashboardPage() {
                         type="file"
                         accept="image/png,image/webp,image/jpeg,image/avif"
                         disabled={heroUploading}
-                        onChange={async (e) => {
+                        onChange={(e) => {
                           const file = e.target.files?.[0]
-                          if (!file) return
-                          setHeroUploading(true)
-                          try {
-                            const res = await uploadPlatformHeroImage(file)
-                            if (res.error) setError(res.error)
-                            else if (res.url) {
-                              setHeroDraft((prev) => ({ ...prev, imageUrl: res.url!, source: 'platform_approved' }))
-                              showToast('Uploaded hero image to platform-branding bucket.')
-                            }
-                          } finally {
-                            setHeroUploading(false)
-                          }
+                          e.target.value = ''
+                          if (file) setHeroCropFile(file)
                         }}
                         className="hidden"
                       />
@@ -3260,6 +3021,169 @@ export function AdminDashboardPage() {
                 Only the permanent Owner and active Superadmins may update homepage hero branding.
               </p>
             )}
+          </div>
+
+          {/* Library Hover Glow & Contact / Leadership Page Controls */}
+          <div className="lc-card p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-bold text-base">Library Card Effects &amp; Contact Page (Owner / Superadmin)</h2>
+                <p className="text-[var(--lc-text-muted)]">
+                  Control the global library card hover enlarge + glow animation and edit your Owner story, quote, motto, and rights notice on /contact.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!isSuperAdmin}
+                  checked={uiConfigDraft.libraryHoverGlow}
+                  onChange={(e) => {
+                    const nextUi = resolvePlatformUiConfig({
+                      ...uiConfigDraft,
+                      libraryHoverGlow: e.target.checked,
+                    })
+                    setUiConfigDraft(nextUi)
+                    cachePlatformUiConfig(nextUi)
+                    window.dispatchEvent(new Event('lc:ui-config-updated'))
+                  }}
+                />
+                <span>Enable Library Card Hover Enlarge &amp; Glow</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="font-semibold">Owner / Founder Name</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.ownerName}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, ownerName: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Owner Creator @Username</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.ownerUsername}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, ownerUsername: e.target.value }))}
+                  placeholder="optional handle for profile link"
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Owner Title</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.ownerRoleTitle}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, ownerRoleTitle: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-3">
+                <label className="font-semibold">Motto</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.motto}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, motto: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-3">
+                <label className="font-semibold">Owner Description</label>
+                <textarea
+                  rows={2}
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.ownerDescription}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, ownerDescription: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-3">
+                <label className="font-semibold">Why LyricalChurch Was Built</label>
+                <textarea
+                  rows={2}
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.whyBuilt}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, whyBuilt: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-semibold">Quote (Optional)</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.ownerQuote}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, ownerQuote: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Contact Guidance Note</label>
+                <input
+                  type="text"
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.contactEmailNote}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, contactEmailNote: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-3">
+                <label className="font-semibold">Website Rights &amp; Attribution Statement (Footer &amp; Contact Page)</label>
+                <textarea
+                  rows={2}
+                  disabled={!isSuperAdmin}
+                  value={contactDraft.rightsStatement}
+                  onChange={(e) => setContactDraft((p) => ({ ...p, rightsStatement: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+            </div>
+
+            {isSuperAdmin ? (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      async () => {
+                        const cleanUi = resolvePlatformUiConfig(uiConfigDraft)
+                        const cleanContact = resolveContactPageConfig(contactDraft)
+                        cachePlatformUiConfig(cleanUi)
+                        window.dispatchEvent(new Event('lc:ui-config-updated'))
+                        const [r1, r2] = await Promise.all([
+                          adminUpsertPlatformSetting(
+                            'platform_ui_config',
+                            cleanUi as unknown as Record<string, unknown>,
+                            'Global library card hover glow and overview analytics baseline',
+                            true,
+                            user?.id || ''
+                          ),
+                          adminUpsertPlatformSetting(
+                            'contact_page_config',
+                            cleanContact as unknown as Record<string, unknown>,
+                            'Public Owner bio, motto, story, quote, leadership tree, and website rights',
+                            true,
+                            user?.id || ''
+                          ),
+                        ])
+                        return { error: r1.error || r2.error }
+                      },
+                      'Library hover effects and Contact & Rights configuration saved.'
+                    )
+                  }
+                  className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                >
+                  Save Library Effects &amp; Contact Page
+                </button>
+              </div>
+            ) : null}
           </div>
 
           {/* Platform Settings (Super Admin edits) */}
@@ -3702,6 +3626,31 @@ export function AdminDashboardPage() {
             </form>
           </div>
         </div>
+      ) : null}
+
+      {heroCropFile ? (
+        <ImageCropperModal
+          initialFile={heroCropFile}
+          initialAspect="landscape"
+          lockAspect
+          title="Crop Homepage Hero Background (16:9 Fixed Ratio)"
+          maxDimension={1920}
+          onCancel={() => setHeroCropFile(null)}
+          onApply={async ({ file }) => {
+            setHeroCropFile(null)
+            setHeroUploading(true)
+            try {
+              const res = await uploadPlatformHeroImage(file)
+              if (res.error) setError(res.error)
+              else if (res.url) {
+                setHeroDraft((prev) => ({ ...prev, imageUrl: res.url!, source: 'platform_approved' }))
+                showToast('Cropped & uploaded hero image to platform-branding bucket.')
+              }
+            } finally {
+              setHeroUploading(false)
+            }
+          }}
+        />
       ) : null}
 
       {editTemplateTarget && user ? (

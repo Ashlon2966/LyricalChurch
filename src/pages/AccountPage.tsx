@@ -20,6 +20,7 @@ import {
   UserCircle2,
 } from 'lucide-react'
 import { BibleProgressSection } from '../components/bible/BibleProgressSection'
+import { ImageCropperModal } from '../components/media/ImageCropperModal'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import {
@@ -108,6 +109,7 @@ export function AccountPage() {
 
   const [saving, setSaving] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
+  const [avatarCropFile, setAvatarCropFile] = useState<File | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
 
   useEffect(() => {
@@ -237,6 +239,9 @@ export function AccountPage() {
     if (res.error) {
       setFeedback({ type: 'err', text: res.error })
       showToast(res.error, 'error')
+    } else if (res.warning) {
+      setFeedback({ type: 'ok', text: res.warning })
+      showToast(res.warning, 'info')
     } else {
       const msg = 'Profile and privacy settings saved.'
       setFeedback({ type: 'ok', text: msg })
@@ -267,8 +272,9 @@ export function AccountPage() {
     }
   }
 
-  const handleAvatarUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file || !supabase || uploadingAvatar) return
     if (isSuspended) {
       const msg = 'Suspended accounts cannot upload or modify profile images.'
@@ -282,7 +288,13 @@ export function AccountPage() {
       showToast(msg, 'error')
       return
     }
-    if (file.size > 5 * 1024 * 1024) {
+    setAvatarCropFile(file)
+  }
+
+  const handleUploadCroppedAvatar = async (croppedFile: File) => {
+    setAvatarCropFile(null)
+    if (!supabase || uploadingAvatar) return
+    if (croppedFile.size > 5 * 1024 * 1024) {
       const msg = 'Profile image must be 5 MB or smaller.'
       setFeedback({ type: 'err', text: msg })
       showToast(msg, 'error')
@@ -291,11 +303,11 @@ export function AccountPage() {
     setUploadingAvatar(true)
     setFeedback(null)
     try {
-      const ext = file.name.split('.').pop() || 'png'
+      const ext = croppedFile.name.split('.').pop() || 'webp'
       const path = `${user.id}/avatar-${Date.now()}.${ext}`
       const { error: uploadErr } = await supabase.storage
         .from('avatars')
-        .upload(path, file, { upsert: true })
+        .upload(path, croppedFile, { upsert: true })
       if (uploadErr) throw uploadErr
       void supabase.rpc('record_storage_audit_event', {
         p_bucket_id: 'avatars',
@@ -306,7 +318,7 @@ export function AccountPage() {
       const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path)
       const res = await updateProfile({ avatar_url: pub.publicUrl })
       if (res.error) throw new Error(res.error)
-      const msg = 'Profile picture updated.'
+      const msg = 'Cropped profile picture updated.'
       setFeedback({ type: 'ok', text: msg })
       showToast(msg, 'success')
     } catch (err) {
@@ -1045,6 +1057,20 @@ export function AccountPage() {
           </div>
         </div>
       </div>
+
+      {avatarCropFile ? (
+        <ImageCropperModal
+          initialFile={avatarCropFile}
+          initialAspect="square"
+          lockAspect
+          title="Crop Profile Picture (1:1 Fixed Ratio)"
+          maxDimension={768}
+          onCancel={() => setAvatarCropFile(null)}
+          onApply={(res) => {
+            void handleUploadCroppedAvatar(res.file)
+          }}
+        />
+      ) : null}
     </div>
   )
 }

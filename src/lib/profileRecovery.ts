@@ -23,7 +23,40 @@ export interface ProfileRecoveryClient {
       }
     }
     insert: (values: Record<string, unknown>) => Promise<{ error: unknown }>
+    update?: (values: Record<string, unknown>) => {
+      eq: (col: string, val: string) => {
+        select: () => {
+          single: () => Promise<{
+            data: Record<string, unknown> | null
+            error: unknown
+          }>
+        }
+      }
+    }
   }
+}
+
+export const EDITABLE_PROFILE_KEYS = [
+  'full_name',
+  'display_name',
+  'avatar_url',
+  'church_name',
+  'role_title',
+  'bio',
+  'is_public',
+  'preferred_theme',
+  'preferred_language',
+  'username',
+  'country_region',
+  'ministry_interests',
+  'notification_prefs',
+  'share_bible_progress',
+] as const
+
+export interface SafeProfileUpdateResult {
+  error: string | null
+  warning?: string | null
+  data: Record<string, unknown> | null
 }
 
 export type ProfileFailureReason =
@@ -337,4 +370,144 @@ export async function ensureVerifiedCallerProfile(
   })
   clientMap.set(cacheKey, runPromise)
   return runPromise
+}
+
+function isShareBibleColumnOrGrantError(err: unknown): boolean {
+  const { code, status, lower } = getErrorMeta(err)
+  return (
+    lower.includes('share_bible_progress') ||
+    code === 'PGRST204' ||
+    code === '42703' ||
+    code === '42501' ||
+    status === 403 ||
+    lower.includes('permission denied') ||
+    lower.includes('schema cache')
+  )
+}
+
+function formatProfileUpdateError(err: unknown): string {
+  const { code, status, lower, message } = getErrorMeta(err)
+  if (
+    code === '42501' ||
+    status === 403 ||
+    lower.includes('permission denied for table profiles')
+  ) {
+    return 'Permission denied for table profiles. Ensure authenticated SELECT and column UPDATE grants from Migration 010 and Migration 022 are applied in Supabase, and confirm your account is active.'
+  }
+  return message || 'Could not update your profile.'
+}
+
+/**
+ * Safely updates only explicitly permitted profile fields for the verified Auth UID.
+ * - Verifies caller identity via `ensureVerifiedCallerProfile` (`supabase.auth.getUser()`).
+ * - Strips all non-editable/protected columns (roles, moderation fields, email, id).
+ * - Handles pre-Migration-022 databases or missing column grants on `share_bible_progress`
+ *   gracefully without blocking other profile or settings saves.
+ */
+export async function updateOwnProfileSafely(
+  client: ProfileRecoveryClient | null | undefined,
+  expectedUserId: string | null | undefined,
+  patch: Record<string, unknown>
+): Promise<SafeProfileUpdateResult> {
+  const profileCheck = await ensureVerifiedCallerProfile(client, expectedUserId)
+  if (!profileCheck.ok) {
+    return { error: profileCheck.message, data: null }
+  }
+  const verifiedUid = profileCheck.user.id
+
+  const allowedPatch: Record<string, unknown> = {}
+  for (const key of EDITABLE_PROFILE_KEYS) {
+    if (key in patch && patch[key] !== undefined) {
+      allowedPatch[key] = patch[key]
+    }
+  }
+
+  if (Object.keys(allowedPatch).length === 0) {
+    return { error: null, data: profileCheck.profile }
+  }
+
+  const fromProfiles = client?.from('profiles')
+  if (!fromProfiles?.update) {
+    return { error: 'Profile update operation is unavailable on this client.', data: null }
+  }
+
+  const hasRemoteShareColumn = Object.prototype.hasOwnProperty.call(
+    profileCheck.profile,
+    'share_bible_progress'
+  )
+
+  if (!hasRemoteShareColumn && 'share_bible_progress' in allowedPatch) {
+    const requestedShareValue = Boolean(allowedPatch.share_bible_progress)
+    const { share_bible_progress: _omit, ...corePatch } = allowedPatch
+
+    if (Object.keys(corePatch).length === 0) {
+      return {
+        error:
+          'Cloud Bible progress sharing requires Migration 022 on Supabase. Your preference is saved locally on this device.',
+        data: null,
+      }
+    }
+
+    const { data: coreData, error: coreErr } = await fromProfiles
+      .update(corePatch)
+      .eq('id', verifiedUid)
+      .select()
+      .single()
+
+    if (coreErr) {
+      return { error: formatProfileUpdateError(coreErr), data: null }
+    }
+
+    return {
+      error: null,
+      data: coreData,
+      warning: requestedShareValue
+        ? 'Profile settings saved, but cloud Bible progress sharing requires Migration 022 in Supabase. Your sharing preference is saved locally on this device.'
+        : null,
+    }
+  }
+
+  let { data, error } = await fromProfiles
+    .update(allowedPatch)
+    .eq('id', verifiedUid)
+    .select()
+    .single()
+
+  if (
+    error &&
+    'share_bible_progress' in allowedPatch &&
+    isShareBibleColumnOrGrantError(error)
+  ) {
+    const requestedShareValue = Boolean(allowedPatch.share_bible_progress)
+    const { share_bible_progress: _omit, ...fallbackPatch } = allowedPatch
+
+    if (Object.keys(fallbackPatch).length === 0) {
+      return { error: formatProfileUpdateError(error), data: null }
+    }
+
+    const retry = await fromProfiles
+      .update(fallbackPatch)
+      .eq('id', verifiedUid)
+      .select()
+      .single()
+
+    if (!retry.error) {
+      return {
+        error: null,
+        data: retry.data,
+        warning: requestedShareValue
+          ? 'Profile settings saved, but cloud Bible progress sharing was blocked by missing Migration 022 column permissions on Supabase. Your sharing preference is saved locally on this device.'
+          : null,
+      }
+    }
+
+    data = retry.data
+    error = retry.error
+  }
+
+  if (error) {
+    return { error: formatProfileUpdateError(error), data: null }
+  }
+
+  return { error: null, data }
 }

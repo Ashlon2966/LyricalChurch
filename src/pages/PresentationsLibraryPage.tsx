@@ -521,7 +521,7 @@ export function PresentationsLibraryPage() {
                     return (
                       <div
                         key={deck.id}
-                        className="lc-card p-4 flex flex-col justify-between gap-4 border-[var(--lc-border)] hover:border-[#8B5CF6]/55 transition"
+                        className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-4 border-[var(--lc-border)]"
                       >
                         <div className="space-y-2.5">
                           <div className="flex items-start justify-between gap-2">
@@ -678,7 +678,7 @@ export function PresentationsLibraryPage() {
                     const isFav = favSongIds.has(song.id)
                     const isLiked = likedSongIds.has(song.id)
                     return (
-                      <div key={song.id} className="lc-card p-4 flex flex-col justify-between gap-3">
+                      <div key={song.id} className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-3">
                         <div className="flex items-start gap-3">
                           {song.cover_url ? (
                             <img src={song.cover_url} alt={song.title} className="h-12 w-12 rounded-xl object-cover border border-white/10 shrink-0" />
@@ -774,7 +774,7 @@ export function PresentationsLibraryPage() {
                       (canGlobalEditTemplates ||
                         (!isStarterTemplateId(tpl.id) && tpl.creator_id === userId && !tpl.is_featured && !tpl.is_platform_approved))
                     return (
-                      <div key={tpl.id} className="lc-card p-4 flex flex-col justify-between gap-3">
+                      <div key={tpl.id} className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-3">
                         <div className="space-y-2.5">
                           <TemplateThumbnail template={tpl} />
                           <div className="flex items-start justify-between gap-2">

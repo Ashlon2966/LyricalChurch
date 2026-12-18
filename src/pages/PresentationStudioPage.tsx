@@ -410,6 +410,16 @@ export function PresentationStudioPage() {
   const [shareToast, setShareToast] = useState<string | null>(null)
   const [cropPendingImage, setCropPendingImage] = useState<{ file: File; asLogo: boolean } | null>(null)
   const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
+  const onlineUsersCountRef = useRef(0)
+  const myCollabIdentityRef = useRef<{ name: string; color: string }>({
+    name: 'Collaborator',
+    color: COLLAB_COLORS[0],
+  })
+  const lastCursorSentRef = useRef<{ at: number; xPct: number; yPct: number }>({
+    at: 0,
+    xPct: -1,
+    yPct: -1,
+  })
 
   const currentSlide = deck.slides[activeSlideIdx] ?? deck.slides[0]
   const selectedLayer = currentSlide?.layers.find((l) => l.id === selectedLayerId) ?? null
@@ -595,14 +605,27 @@ export function PresentationStudioPage() {
     })
   }, [deck.id])
 
-  // Supabase Realtime Collaboration (Presence + Cursors + Deck Sync)
   useEffect(() => {
-    if (!supabase || !user || !deck.id) return
-    const myColor = COLLAB_COLORS[user.id.charCodeAt(0) % COLLAB_COLORS.length]
-    const myName = profile?.display_name || user.email?.split('@')[0] || 'Collaborator'
+    onlineUsersCountRef.current = onlineUsers.length
+  }, [onlineUsers.length])
+
+  useEffect(() => {
+    if (!user?.id) return
+    myCollabIdentityRef.current = {
+      name: profile?.display_name || user.email?.split('@')[0] || 'Collaborator',
+      color: COLLAB_COLORS[user.id.charCodeAt(0) % COLLAB_COLORS.length],
+    }
+  }, [user?.id, user?.email, profile?.display_name])
+
+  // Supabase Realtime Collaboration (Presence + Throttled Cursors + Deck Sync)
+  // Only connects for cloud/UUID decks and skips token-refresh re-subscriptions to conserve Supabase Free Tier quota.
+  useEffect(() => {
+    const isUuidDeck = /^[0-9a-f-]{36}$/i.test(deck.id)
+    if (!supabase || !userId || !isUuidDeck) return
+    const { color: myColor, name: myName } = myCollabIdentityRef.current
 
     const channel = supabase.channel(`studio:${deck.id}`, {
-      config: { presence: { key: user.id } },
+      config: { presence: { key: userId } },
     })
 
     channel
@@ -613,17 +636,18 @@ export function PresentationStudioPage() {
           name: metas[0]?.name || 'Member',
           color: metas[0]?.color || '#8B5CF6',
         }))
+        onlineUsersCountRef.current = list.length
         setOnlineUsers(list)
       })
       .on('broadcast', { event: 'cursor' }, ({ payload }) => {
-        if (!payload || payload.userId === user.id) return
+        if (!payload || payload.userId === userId) return
         setRemoteCursors((prev) => [
           ...prev.filter((c) => c.userId !== payload.userId),
           payload as RemoteCursor,
         ])
       })
       .on('broadcast', { event: 'deck_update' }, ({ payload }) => {
-        if (!payload || payload.senderId === user.id) return
+        if (!payload || payload.senderId === userId) return
         if (payload.deck) {
           setSession((prev) => applyStudioEdit(prev, () => payload.deck as PresentationDeck, { pushUndo: false }))
         }
@@ -634,7 +658,7 @@ export function PresentationStudioPage() {
           await upsertCollaborationPresence({
             resourceType: 'presentation',
             resourceId: deck.id,
-            userId: user.id,
+            userId,
             cursorColor: myColor,
           })
         }
@@ -654,13 +678,13 @@ export function PresentationStudioPage() {
       void leaveCollaborationPresence({
         resourceType: 'presentation',
         resourceId: deck.id,
-        userId: user.id,
+        userId,
       })
       void supabase?.removeChannel(channel)
       void supabase?.removeChannel(liveRemoteChannel)
       realtimeChannelRef.current = null
     }
-  }, [deck.id, user, profile?.display_name, setActiveSlideIdx])
+  }, [deck.id, userId, setActiveSlideIdx])
 
   const publicationStatus = getPresentationPublicationStatus(deck)
   const contentLock = isPresentationContentLocked({ deck, userId })
@@ -1649,8 +1673,6 @@ export function PresentationStudioPage() {
             {deck.slides.map((slide, idx) => (
               <div
                 key={slide.id}
-                draggable
-                onDragStart={() => setDragSlideIdx(idx)}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => handleSlideDrop(idx)}
                 onClick={() => {
@@ -1665,7 +1687,21 @@ export function PresentationStudioPage() {
               >
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="inline-flex items-center gap-1 font-semibold truncate">
-                    <GripVertical className="h-3 w-3 opacity-50" />
+                    <button
+                      type="button"
+                      draggable
+                      onDragStart={(e) => {
+                        e.stopPropagation()
+                        setDragSlideIdx(idx)
+                      }}
+                      onDragEnd={() => setDragSlideIdx(null)}
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label={`Drag slide ${idx + 1} handle`}
+                      title="Drag six-dot handle to reorder slide"
+                      className="p-0.5 rounded hover:bg-[#7041A5]/20 cursor-grab active:cursor-grabbing text-[var(--lc-text-muted)]"
+                    >
+                      <GripVertical className="h-3 w-3" />
+                    </button>
                     {idx + 1}. {slide.label}
                   </span>
                   <div className="flex items-center gap-1 opacity-75 group-hover:opacity-100">
@@ -1889,13 +1925,17 @@ export function PresentationStudioPage() {
                   onBeforeInteract={() => setSession((prev) => pushStudioUndoCheckpoint(prev))}
                   onUpdateLayer={updateLayer}
                   onPointerMoveCanvas={(xPct, yPct) => {
-                    if (!realtimeChannelRef.current || !user) return
-                    const myColor = COLLAB_COLORS[user.id.charCodeAt(0) % COLLAB_COLORS.length]
-                    const myName = profile?.display_name || user.email?.split('@')[0] || 'Collaborator'
+                    if (!realtimeChannelRef.current || !userId || onlineUsersCountRef.current <= 1) return
+                    const now = Date.now()
+                    const last = lastCursorSentRef.current
+                    if (now - last.at < 150) return
+                    if (Math.abs(xPct - last.xPct) < 0.6 && Math.abs(yPct - last.yPct) < 0.6) return
+                    lastCursorSentRef.current = { at: now, xPct, yPct }
+                    const { color: myColor, name: myName } = myCollabIdentityRef.current
                     void realtimeChannelRef.current.send({
                       type: 'broadcast',
                       event: 'cursor',
-                      payload: { userId: user.id, name: myName, color: myColor, xPct, yPct, slideId: currentSlide.id },
+                      payload: { userId, name: myName, color: myColor, xPct, yPct, slideId: currentSlide.id },
                     })
                   }}
                   remoteCursors={remoteCursors}
