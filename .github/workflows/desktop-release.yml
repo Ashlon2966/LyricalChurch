@@ -35,12 +35,15 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify MSVC and Windows SDK toolchain
+      - name: Configure and verify MSVC & Windows SDK toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Confirm MSVC compiler & linker in PATH
         shell: pwsh
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) { & $vswhere -latest -property installationPath }
-          where.exe cl.exe 2>$null; $true
+          where.exe cl.exe
+          where.exe link.exe
+          rustup show
 
       - name: Install dependencies
         run: npm ci
