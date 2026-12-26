@@ -11,10 +11,12 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage'
 import { AuthCallbackPage, AuthPage } from './pages/AuthPage'
 import { BiblePage } from './pages/BiblePage'
 import { ContactPage } from './pages/ContactPage'
+import { CreatorCollectionPage } from './pages/CreatorCollectionPage'
 import { CreatorProfilePage } from './pages/CreatorProfilePage'
 import { JournalPage } from './pages/JournalPage'
 import { LandingHomePage } from './pages/LandingHomePage'
 import { LivePresenterPage, RemoteControlPage, StageDisplayPage } from './pages/LivePresentationPages'
+import { PrayersPage } from './pages/PrayersPage'
 import { PresentationsLibraryPage } from './pages/PresentationsLibraryPage'
 import { PresentationStudioPage } from './pages/PresentationStudioPage'
 import { QuotesLibraryPage } from './pages/QuotesLibraryPage'
@@ -30,6 +32,7 @@ import { SettingsPage } from './pages/SettingsPage'
 import { SharedResourcePage } from './pages/SharedResourcePage'
 import { SongDetailPage } from './pages/SongDetailPage'
 import { SongsLibraryPage } from './pages/SongsLibraryPage'
+import { TestimoniesPage } from './pages/TestimoniesPage'
 
 export function App() {
   return (
@@ -55,7 +58,13 @@ export function App() {
                     <Route path="/auth/callback" element={<AuthCallbackPage />} />
                     <Route path="/share/:token" element={<SharedResourcePage />} />
                     <Route path="/creator/:username" element={<CreatorProfilePage />} />
+                    <Route path="/creator/:username/songs" element={<CreatorCollectionPage defaultTab="songs" />} />
+                    <Route path="/creator/:username/presentations" element={<CreatorCollectionPage defaultTab="presentations" />} />
+                    <Route path="/creator/:username/collection" element={<CreatorCollectionPage />} />
                     <Route path="/contact" element={<ContactPage />} />
+                    <Route path="/prayers" element={<PrayersPage />} />
+                    <Route path="/prayers/:id" element={<PrayersPage />} />
+                    <Route path="/testimonies" element={<TestimoniesPage />} />
                     <Route path="/remote" element={<RemoteControlPage />} />
                     <Route path="/remote/:code" element={<RemoteControlPage />} />
 

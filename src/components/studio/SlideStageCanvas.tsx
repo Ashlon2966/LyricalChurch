@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, GripVertical } from 'lucide-react'
 import { ensureGoogleFontLoaded } from '../../lib/fonts'
 import type { PresentationDeck, SlideLayer, StudioSlide } from '../../types/studio'
 
@@ -159,8 +160,40 @@ export function SlideStageCanvas({
     }
   }
 
+  const getSlideTransitionStyle = (): React.CSSProperties => {
+    if (editable && timelinePlayTick === 0) return {}
+    const trans = slide.transition
+    if (!trans || trans.type === 'none') return {}
+    const transMap: Record<string, string> = {
+      fade: 'lcSlideTransFade',
+      crossfade: 'lcSlideTransFade',
+      dissolve: 'lcSlideTransFade',
+      slide: 'lcSlideTransSlide',
+      'slide-left': 'lcSlideTransSlide',
+      'slide-right': 'lcSlideTransSlide',
+      'slide-up': 'lcSlideTransSlide',
+      'slide-down': 'lcSlideTransSlide',
+      zoom: 'lcSlideTransZoom',
+      'zoom-in': 'lcSlideTransZoom',
+      'zoom-out': 'lcSlideTransZoom',
+      flip: 'lcSlideTransFlip',
+      wipe: 'lcSlideTransSlide',
+      blur: 'lcSlideTransFade',
+    }
+    const animName = transMap[trans.type] || 'lcSlideTransFade'
+    const dur = Math.max(0.15, (trans.durationMs || 380) / 1000)
+    return {
+      animationName: animName,
+      animationDuration: `${dur}s`,
+      animationTimingFunction: 'ease-out',
+      animationFillMode: 'both',
+      animationPlayState: timelinePaused ? 'paused' : 'running',
+    }
+  }
+
   return (
     <div
+      key={`${slide.id}-trans-${timelinePlayTick}`}
       ref={containerRef}
       tabIndex={editable ? 0 : undefined}
       onPointerMove={(e) => {
@@ -176,7 +209,7 @@ export function SlideStageCanvas({
         if (e.target === e.currentTarget) onSelectLayer?.(null)
       }}
       className="relative overflow-hidden rounded-xl shadow-2xl border border-white/10 select-none mx-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]/60"
-      style={{ width: displayW, height: displayH }}
+      style={{ width: displayW, height: displayH, ...getSlideTransitionStyle() }}
     >
       {/* Scaled Virtual Canvas */}
       <div
@@ -259,19 +292,6 @@ export function SlideStageCanvas({
                 e.stopPropagation()
                 containerRef.current?.focus()
                 onSelectLayer?.(layer.id)
-                if (layer.locked) return
-                interactionCheckpointSentRef.current = false
-                setDragState({
-                  mode: 'move',
-                  layerId: layer.id,
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  origX: layer.x,
-                  origY: layer.y,
-                  origW: layer.width,
-                  origH: layer.height,
-                  origRot: layer.rotation,
-                })
               }}
               style={{
                 position: 'absolute',
@@ -281,7 +301,7 @@ export function SlideStageCanvas({
                 height: layer.height,
                 zIndex: layer.zIndex,
                 transform: `rotate(${layer.rotation}deg)`,
-                cursor: editable ? (layer.locked ? 'not-allowed' : 'move') : 'default',
+                cursor: editable ? (layer.locked ? 'not-allowed' : 'pointer') : 'default',
                 ...animStyle,
               }}
               className={isSelected ? 'ring-4 ring-[#C4A5FF] ring-offset-2 ring-offset-transparent' : ''}
@@ -360,10 +380,72 @@ export function SlideStageCanvas({
                 />
               ) : null}
 
-              {/* Interactive Resize & Rotate Handles */}
+              {/* Interactive Move Handle, Nudge Controls, Resize & Rotate Handles */}
               {isSelected && !layer.locked ? (
                 <>
-                  <div
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      e.stopPropagation()
+                      containerRef.current?.focus()
+                      interactionCheckpointSentRef.current = false
+                      setDragState({
+                        mode: 'move',
+                        layerId: layer.id,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origX: layer.x,
+                        origY: layer.y,
+                        origW: layer.width,
+                        origH: layer.height,
+                        origRot: layer.rotation,
+                      })
+                    }}
+                    style={{ touchAction: 'none' }}
+                    title="Drag 6-dot handle to move layer"
+                    aria-label="Drag handle to move layer"
+                    className="absolute -top-9 left-0 h-7 px-1.5 rounded-lg bg-[#7041A5] border-2 border-white text-white cursor-grab active:cursor-grabbing shadow-lg inline-flex items-center gap-0.5 text-[10px] font-bold"
+                  >
+                    <GripVertical className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Move</span>
+                  </button>
+
+                  {onUpdateLayer ? (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      style={{ touchAction: 'none' }}
+                      className="absolute -bottom-10 left-0 inline-flex items-center gap-0.5 rounded-lg bg-[#191920]/95 border border-white/25 px-1 py-0.5 shadow-lg"
+                    >
+                      {[
+                        { dir: 'Left', dx: -1, dy: 0, Icon: ArrowLeft },
+                        { dir: 'Up', dx: 0, dy: -1, Icon: ArrowUp },
+                        { dir: 'Down', dx: 0, dy: 1, Icon: ArrowDown },
+                        { dir: 'Right', dx: 1, dy: 0, Icon: ArrowRight },
+                      ].map(({ dir, dx, dy, Icon }) => (
+                        <button
+                          key={dir}
+                          type="button"
+                          title={`Move ${dir.toLowerCase()} 10px (Hold Shift for 40px)`}
+                          aria-label={`Move layer ${dir.toLowerCase()}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            const step = e.shiftKey ? 40 : 10
+                            onBeforeInteract?.(layer.id, 'move')
+                            onUpdateLayer(layer.id, {
+                              x: layer.x + dx * step,
+                              y: layer.y + dy * step,
+                            })
+                          }}
+                          className="h-6 w-6 rounded inline-flex items-center justify-center text-white hover:bg-[#7041A5]"
+                        >
+                          <Icon className="h-3.5 w-3.5" />
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="button"
                     onPointerDown={(e) => {
                       e.stopPropagation()
                       containerRef.current?.focus()
@@ -380,10 +462,13 @@ export function SlideStageCanvas({
                         origRot: layer.rotation,
                       })
                     }}
-                    title="Resize layer"
+                    style={{ touchAction: 'none' }}
+                    title="Drag corner to resize layer"
+                    aria-label="Resize layer"
                     className="absolute -bottom-3 -right-3 h-7 w-7 rounded-full bg-white border-4 border-[#7041A5] cursor-nwse-resize shadow-lg"
                   />
-                  <div
+                  <button
+                    type="button"
                     onPointerDown={(e) => {
                       e.stopPropagation()
                       containerRef.current?.focus()
@@ -400,11 +485,13 @@ export function SlideStageCanvas({
                         origRot: layer.rotation,
                       })
                     }}
-                    title="Drag horizontally to rotate"
+                    style={{ touchAction: 'none' }}
+                    title="Drag horizontally to rotate layer"
+                    aria-label="Rotate layer"
                     className="absolute -top-9 left-1/2 -translate-x-1/2 h-7 w-7 rounded-full bg-[#8B5CF6] border-2 border-white cursor-grab shadow-lg flex items-center justify-center text-white text-xs font-bold"
                   >
                     ↻
-                  </div>
+                  </button>
                 </>
               ) : null}
             </div>
@@ -441,16 +528,6 @@ export function SlideStageCanvas({
             </span>
           </div>
         ))}
-
-      <style>{`
-        @keyframes lcAnimFadeIn { from { opacity: 0; } to { opacity: 1; } }
-        @keyframes lcAnimFadeOut { from { opacity: 1; } to { opacity: 0; } }
-        @keyframes lcAnimSlideUp { from { opacity: 0; transform: translateY(45px); } to { opacity: 1; transform: translateY(0); } }
-        @keyframes lcAnimSlideLeft { from { opacity: 0; transform: translateX(65px); } to { opacity: 1; transform: translateX(0); } }
-        @keyframes lcAnimZoomIn { from { opacity: 0; transform: scale(0.84); } to { opacity: 1; transform: scale(1); } }
-        @keyframes lcAnimRotateIn { from { opacity: 0; transform: rotate(-10deg) scale(0.92); } to { opacity: 1; transform: rotate(0deg) scale(1); } }
-        @keyframes lcAnimBlurReveal { from { opacity: 0; filter: blur(18px); } to { opacity: 1; filter: blur(0px); } }
-      `}</style>
     </div>
   )
 }

@@ -52,7 +52,7 @@ test('Phase 5 admin-auth Edge Function enforces JWT, Owner-only delete_user, slo
 
 test('Phase 5.1 protects Owner row in non-Owner Admin UI without leaking private slots or hardcoding email', () => {
   assert.match(ADMIN_DASHBOARD, /const isProtectedGovernanceTarget =\s*isTargetOwner \|\| \(!isPlatformOwner && rec\.roles\.includes\('super_admin'\)\)/)
-  assert.match(ADMIN_DASHBOARD, /if \(rec\.roles\.includes\('super_admin'\)\) return isPlatformOwner \? 5 : 0/)
+  assert.match(ADMIN_DASHBOARD, /if \(rec\.roles\.includes\('super_admin'\)\) return isPlatformOwner \? (?:5|SUPERADMIN_CAPACITY_MAX) : 0/)
   assert.match(ADMIN_DASHBOARD, /Protected Governance Account/)
   assert.match(ADMIN_DASHBOARD, /\{isSuperAdmin && !isProtectedGovernanceTarget \?/)
   assert.match(ADMIN_DASHBOARD, /\{rec\.profile\.id === user\?\.id \|\| canModifyTarget \?/)

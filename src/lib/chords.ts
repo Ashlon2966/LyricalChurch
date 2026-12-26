@@ -97,7 +97,7 @@ export const WORSHIP_INSTRUMENTS = [
 ] as const
 
 const SECTION_LABEL_REGEX =
-  /^(?:intro|verse|pre-?chorus|chorus|bridge|tag|outro|ending|interlude|instrumental|refrain|coda|vamp|turnaround|solo|break|hook|note|comment)(?:\s*#?\d*[a-z]?)?(?:\s*[:\-].*)?$/i
+  /^(?:intro|verse|pre-?chorus|chorus|bridge|tag|outro|ending|interlude|instrumental|refrain|coda|vamp|turnaround|solo|break|hook|note|comment)(?:\s*#?\d*[a-z]?)?(?:\s*\([^)]+\))?(?:\s*[:\-].*)?$/i
 
 const CHORD_QUALITY_REGEX =
   /^(?:maj|min|m|M|dim|aug|sus|add|dom|no|alt|°|ø|\+|\d|[#b♯♭()\-\s])*$/

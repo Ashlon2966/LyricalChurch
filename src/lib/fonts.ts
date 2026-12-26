@@ -51,7 +51,24 @@ export const WORLD_FONTS: WorldFontMeta[] = [
   { family: 'Noto Sans KR', category: 'Sans Serif', languages: ['Korean'], sampleLyric: '주님의 은혜가 내게 족하도다', license: 'SIL OFL 1.1' },
 ]
 
+import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache.ts'
+
+export interface PersistedCustomFont {
+  family: string
+  dataUrl: string
+  addedAt: string
+}
+
 const loadedFamilies = new Set<string>(['Inter', 'Playfair Display', 'Cormorant Garamond', 'JetBrains Mono', 'Plus Jakarta Sans'])
+const registeredCustomFamilies = new Set<string>()
+
+function customFontsStorageKey(userId?: string | null): string {
+  return userId ? `lyricalchurch:${userId}:custom_fonts` : 'lyricalchurch:guest:custom_fonts'
+}
+
+export function listRegisteredCustomFonts(): string[] {
+  return Array.from(registeredCustomFamilies)
+}
 
 export function ensureGoogleFontLoaded(family: string) {
   if (!family || loadedFamilies.has(family) || typeof document === 'undefined') return
@@ -62,12 +79,67 @@ export function ensureGoogleFontLoaded(family: string) {
   document.head.appendChild(link)
 }
 
-export async function registerCustomFontFromFile(file: File): Promise<string> {
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+export async function registerCustomFontFromDataUrl(familyName: string, dataUrl: string): Promise<string> {
+  if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && !loadedFamilies.has(familyName)) {
+    try {
+      const res = await fetch(dataUrl)
+      const buffer = await res.arrayBuffer()
+      const face = new FontFace(familyName, buffer)
+      const loaded = await face.load()
+      document.fonts.add(loaded)
+    } catch {
+      // FontFace fails cleanly in headless/non-DOM tests
+    }
+  }
+  loadedFamilies.add(familyName)
+  registeredCustomFamilies.add(familyName)
+  return familyName
+}
+
+export async function hydrateSavedCustomFonts(userId?: string | null): Promise<PersistedCustomFont[]> {
+  const list = (await getBibleLocalKV<PersistedCustomFont[]>(customFontsStorageKey(userId))) ?? []
+  for (const item of list) {
+    if (item?.family && item?.dataUrl) {
+      await registerCustomFontFromDataUrl(item.family, item.dataUrl)
+    }
+  }
+  return list
+}
+
+export async function registerCustomFontFromFile(file: File, userId?: string | null): Promise<string> {
   const familyName = file.name.replace(/\.(ttf|otf|woff2)$/i, '').replace(/[^a-zA-Z0-9\s_-]/g, '').trim() || 'CustomWorshipFont'
   const buffer = await file.arrayBuffer()
-  const face = new FontFace(familyName, buffer)
-  const loaded = await face.load()
-  document.fonts.add(loaded)
+  if (typeof FontFace !== 'undefined' && typeof document !== 'undefined') {
+    const face = new FontFace(familyName, buffer)
+    const loaded = await face.load()
+    document.fonts.add(loaded)
+  }
   loadedFamilies.add(familyName)
+  registeredCustomFamilies.add(familyName)
+
+  // Persist user's uploaded font across reloads up to 4 MB per font file
+  if (buffer.byteLength <= 4 * 1024 * 1024) {
+    const ext = file.name.toLowerCase().endsWith('.woff2')
+      ? 'font/woff2'
+      : file.name.toLowerCase().endsWith('.otf')
+        ? 'font/otf'
+        : 'font/ttf'
+    const dataUrl = `data:${ext};base64,${arrayBufferToBase64(buffer)}`
+    const key = customFontsStorageKey(userId)
+    const prev = (await getBibleLocalKV<PersistedCustomFont[]>(key)) ?? []
+    const next = [{ family: familyName, dataUrl, addedAt: new Date().toISOString() }, ...prev.filter((f) => f.family !== familyName)].slice(0, 12)
+    await setBibleLocalKV(key, next)
+  }
+
   return familyName
 }

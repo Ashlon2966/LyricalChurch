@@ -1,9 +1,17 @@
-import { useMemo, useState, type ChangeEvent } from 'react'
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react'
 import { Download, Loader2, Search, Star, Upload, X } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
-import { exportDeckAsZip, exportDeckToPdf, exportSingleSlideImage } from '../../lib/exporter'
-import { ensureGoogleFontLoaded, registerCustomFontFromFile, WORLD_FONTS } from '../../lib/fonts'
+import { exportDeckAsZip, exportDeckToPdf, exportDeckToPptx, exportSingleSlideImage } from '../../lib/exporter'
+import type { PptxExportReport } from '../../lib/pptxExporter'
+import {
+  ensureGoogleFontLoaded,
+  hydrateSavedCustomFonts,
+  registerCustomFontFromFile,
+  WORLD_FONTS,
+} from '../../lib/fonts'
 import { optimizeImageForUpload } from '../../lib/imageOptimizer'
+import { AutoResizeTextarea } from '../ui/AutoResizeTextarea'
+import { EmptyState } from '../ui/StateViews'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../../lib/lyricSplitter'
 import { createBlankDeck, createBlankSlide } from '../../lib/studioLifecycle'
 import { getSongDetailUnified, listSongsUnified } from '../../services/songStore'
@@ -27,15 +35,19 @@ export function ExportModal({
   currentSlide: StudioSlide
   onClose: () => void
 }) {
-  const [format, setFormat] = useState<'png' | 'jpg' | 'svg' | 'pdf' | 'zip_png' | 'zip_svg'>('pdf')
+  const [format, setFormat] = useState<'png' | 'jpg' | 'svg' | 'pdf' | 'pptx' | 'zip_png' | 'zip_svg'>('pdf')
   const [scope, setScope] = useState<'current' | 'all'>('all')
   const [pdfQuality, setPdfQuality] = useState<'standard' | 'high' | 'print'>('high')
   const [transparentBg, setTransparentBg] = useState(false)
   const [marginPt, setMarginPt] = useState(0)
   const [bleedMarks, setBleedMarks] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [pptxReport, setPptxReport] = useState<PptxExportReport | null>(null)
 
   const handleExport = async () => {
+    setExportError(null)
+    setPptxReport(null)
     setProgress(5)
     const slides = scope === 'current' ? [currentSlide] : deck.slides
     try {
@@ -44,8 +56,21 @@ export function ExportModal({
           scale: 1,
           quality: 0.94,
           transparentBg,
+          headerFooter: deck.headerFooter,
         })
         setProgress(100)
+      } else if (format === 'pptx') {
+        const res = await exportDeckToPptx(deck, slides, {
+          onProgress: (p) => setProgress(p),
+        })
+        setProgress(null)
+        setPptxReport(res.report)
+        if (res.report.rasterizedFallbacks.length === 0 && res.report.unsupportedNotes.length === 0) {
+          setTimeout(() => {
+            onClose()
+          }, 600)
+        }
+        return
       } else if (format === 'zip_png' || format === 'zip_svg') {
         await exportDeckAsZip(
           deck,
@@ -66,30 +91,49 @@ export function ExportModal({
         setProgress(null)
         onClose()
       }, 450)
-    } catch {
+    } catch (err) {
       setProgress(null)
+      setExportError(err instanceof Error ? err.message : 'Export failed. Please try another format.')
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Export Presentation"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose()
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    >
       <div className="lc-card max-w-md w-full p-6 space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-bold text-base">Export Presentation</h2>
-          <button type="button" onClick={onClose} className="p-1">
+          <button type="button" onClick={onClose} aria-label="Close export modal" className="p-1">
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {exportError ? (
+          <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
+            {exportError}
+          </div>
+        ) : null}
 
         <div className="space-y-3 text-xs">
           <div className="space-y-1">
             <label className="font-semibold">Format</label>
             <select
               value={format}
-              onChange={(e) => setFormat(e.target.value as typeof format)}
+              onChange={(e) => {
+                setFormat(e.target.value as typeof format)
+                setPptxReport(null)
+              }}
               className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
             >
               <option value="pdf">PDF Document (Standard / High / Print)</option>
+              <option value="pptx">PowerPoint Presentation (.pptx)</option>
               <option value="png">PNG Image (Current Slide)</option>
               <option value="jpg">JPG Image (Current Slide)</option>
               <option value="svg">Editable Vector SVG (Current Slide)</option>
@@ -98,7 +142,7 @@ export function ExportModal({
             </select>
           </div>
 
-          {format === 'pdf' || format.startsWith('zip') ? (
+          {format === 'pdf' || format === 'pptx' || format.startsWith('zip') ? (
             <div className="space-y-1">
               <label className="font-semibold">Slides to Export</label>
               <select
@@ -160,6 +204,16 @@ export function ExportModal({
               <span>Transparent background (for video switchers / overlays)</span>
             </label>
           ) : null}
+
+          <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 text-[11px] text-[var(--lc-text-muted)] space-y-1">
+            <p className="font-semibold text-[var(--lc-text)]">Export Capability Notes</p>
+            <p>
+              • PNG, JPG, PDF, and SVG include slide backgrounds, wrapped text, typography styles, and enabled headers/footers.
+            </p>
+            <p>
+              • PPTX exports native text boxes, shapes, transitions, and speaker notes (rasterizing complex layered effects where PowerPoint differs). Animations play in Live Presenter.
+            </p>
+          </div>
         </div>
 
         {progress !== null ? (
@@ -168,6 +222,35 @@ export function ExportModal({
               <div className="h-full bg-[#8B5CF6] transition-all" style={{ width: `${progress}%` }} />
             </div>
             <p className="text-[11px] text-center text-[#C4A5FF]">Rendering & packaging... {progress}%</p>
+          </div>
+        ) : null}
+
+        {pptxReport ? (
+          <div className="rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 p-3.5 space-y-2 text-xs">
+            <p className="font-bold text-[#C4A5FF]">
+              PowerPoint Export Complete ({pptxReport.slideCount} slide{pptxReport.slideCount === 1 ? '' : 's'})
+            </p>
+            <p className="text-[11px] text-[var(--lc-text-muted)]">
+              Native elements: {pptxReport.nativeTextBoxes} text boxes, {pptxReport.nativeShapes} shapes,{' '}
+              {pptxReport.nativeImages} embedded images, {pptxReport.nativeTransitions} slide transitions,{' '}
+              {pptxReport.speakerNotesCount} speaker notes.
+            </p>
+            {pptxReport.rasterizedFallbacks.length > 0 ? (
+              <div className="text-[11px] text-amber-200 space-y-0.5">
+                <p className="font-semibold">Rendered Fallbacks Used:</p>
+                {pptxReport.rasterizedFallbacks.slice(0, 4).map((fb, idx) => (
+                  <p key={idx}>• {fb.slideLabel}: {fb.reason}</p>
+                ))}
+              </div>
+            ) : null}
+            {pptxReport.unsupportedNotes.length > 0 ? (
+              <div className="text-[11px] text-[var(--lc-text-muted)] space-y-0.5 max-h-24 overflow-y-auto">
+                <p className="font-semibold text-[var(--lc-text)]">Compatibility Notes:</p>
+                {pptxReport.unsupportedNotes.map((note, idx) => (
+                  <p key={idx}>• {note}</p>
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -194,12 +277,14 @@ export function WorldFontsModal({
   onSelectFont: (family: string, applyAllSlides: boolean) => void
   onClose: () => void
 }) {
+  const { user } = useAuth()
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('All')
   const [language, setLanguage] = useState('All')
+  const favKey = user?.id ? `lc-fav-fonts:${user.id}` : 'lc-fav-fonts'
   const [favourites, setFavourites] = useState<string[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem('lc-fav-fonts') || '[]')
+      return JSON.parse(localStorage.getItem(favKey) || localStorage.getItem('lc-fav-fonts') || '[]')
     } catch {
       return []
     }
@@ -207,19 +292,31 @@ export function WorldFontsModal({
   const [customFonts, setCustomFonts] = useState<{ family: string }[]>([])
   const [applyAll, setApplyAll] = useState(false)
 
+  useEffect(() => {
+    let active = true
+    void hydrateSavedCustomFonts(user?.id).then((saved) => {
+      if (!active) return
+      setCustomFonts(saved.map((item) => ({ family: item.family })))
+    })
+    return () => {
+      active = false
+    }
+  }, [user?.id])
+
   const toggleFav = (family: string) => {
     const next = favourites.includes(family)
       ? favourites.filter((f) => f !== family)
       : [...favourites, family]
     setFavourites(next)
-    localStorage.setItem('lc-fav-fonts', JSON.stringify(next))
+    localStorage.setItem(favKey, JSON.stringify(next))
   }
 
   const handleUploadFont = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
-    const family = await registerCustomFontFromFile(file)
-    setCustomFonts((prev) => [{ family }, ...prev])
+    const family = await registerCustomFontFromFile(file, user?.id)
+    setCustomFonts((prev) => [{ family }, ...prev.filter((f) => f.family !== family)])
+    e.target.value = ''
   }
 
   const categories = useMemo(
@@ -383,6 +480,13 @@ export function WorldFontsModal({
               </div>
             )
           })}
+
+          {filtered.length === 0 && customFonts.length === 0 ? (
+            <EmptyState
+              title="No matching worship fonts"
+              description="Try another language script, font style, or upload your own TTF/OTF/WOFF2 font."
+            />
+          ) : null}
         </div>
       </div>
     </div>
@@ -519,16 +623,16 @@ export function LyricImportModal({
         </div>
 
         <div className={dualLang ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : ''}>
-          <textarea
-            rows={8}
+          <AutoResizeTextarea
+            minRows={8}
             value={rawLyrics}
             onChange={(e) => setRawLyrics(e.target.value)}
             placeholder={`Paste lyrics with optional section headers:\n\n[Verse 1]\nAmazing grace how sweet the sound\nThat saved a wretch like me\n\n[Chorus]\n...`}
             className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 text-xs leading-relaxed"
           />
           {dualLang ? (
-            <textarea
-              rows={8}
+            <AutoResizeTextarea
+              minRows={8}
               value={secondLangLyrics}
               onChange={(e) => setSecondLangLyrics(e.target.value)}
               placeholder="Paste matching Hindi / Konkani / Marathi translation..."
@@ -1069,8 +1173,8 @@ export function NewPresentationWizardModal({
               <option value={4}>4 Lines / Slide</option>
             </select>
           </div>
-          <textarea
-            rows={4}
+          <AutoResizeTextarea
+            minRows={4}
             value={rawLyrics}
             onChange={(e) => setRawLyrics(e.target.value)}
             placeholder="Leave blank for an empty canvas, or paste [Verse 1] / [Chorus] lyrics..."

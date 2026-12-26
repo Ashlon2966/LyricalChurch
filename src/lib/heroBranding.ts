@@ -173,6 +173,8 @@ export async function fetchPublicHeroBranding(): Promise<HeroBrandingConfig> {
 export async function fetchPublicHomepageContent(): Promise<HomepageCopyConfig> {
   if (!supabase) return { ...DEFAULT_HOMEPAGE_COPY }
   try {
+    const { data: sessionRes } = await supabase.auth.getSession()
+    if (!sessionRes.session) return { ...DEFAULT_HOMEPAGE_COPY }
     const { data, error } = await supabase
       .from('platform_settings')
       .select('value')

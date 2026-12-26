@@ -139,8 +139,10 @@ export function parseChordProSections(chordProText: string): ChordProSectionBloc
     const match = line.match(SECTION_HEADER_LINE_REGEX)
     if (match) {
       const inner = match[1].trim()
-      // Distinguish `[Verse 1]` / `[Chorus]` section headers from single inline chords like `[C]`
-      const looksLikeChord = /^[A-G][#b]?(?:maj|min|m|dim|aug|sus|add|dom|no|\d|\/[A-G])/.test(inner) && !/\s/.test(inner)
+      // Distinguish `[Verse 1]` / `[Chorus]` section headers from single inline chords like `[C]`, `[G]`, `[F#m7]`, `[C/E]`
+      const looksLikeChord =
+        /^[A-G][#b]?(?:maj|min|m|M|dim|aug|sus|add|dom|no|alt|°|ø|\+|\d|\/[A-G][#b]?)*$/.test(inner) &&
+        !/\s/.test(inner)
       if (!looksLikeChord) {
         flush()
         currentLabel = inner

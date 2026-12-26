@@ -38,32 +38,35 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           : { ...input, type: input.type ?? typeOverride ?? 'info' }
 
       const id = crypto.randomUUID()
-      let addedEntry: ToastEntry | null = null
-
-      setToasts((prev) => {
-        const next = appendToastList(prev, {
+      setToasts((prev) =>
+        appendToastList(prev, {
           id,
           type: normalized.type ?? 'info',
           message: normalized.message,
           dedupeKey: normalized.dedupeKey,
           durationMs: normalized.durationMs,
         })
-        if (next.length > prev.length || next[next.length - 1]?.id === id) {
-          addedEntry = next.find((t) => t.id === id) ?? null
-        }
-        return next
-      })
-
-      queueMicrotask(() => {
-        if (!addedEntry) return
-        const timer = setTimeout(() => {
-          dismissToast(addedEntry!.id)
-        }, addedEntry.durationMs)
-        timersRef.current.set(addedEntry.id, timer)
-      })
+      )
     },
-    [dismissToast]
+    []
   )
+
+  useEffect(() => {
+    for (const entry of toasts) {
+      if (timersRef.current.has(entry.id)) continue
+      const timer = setTimeout(() => {
+        dismissToast(entry.id)
+      }, entry.durationMs)
+      timersRef.current.set(entry.id, timer)
+    }
+    const activeIds = new Set(toasts.map((t) => t.id))
+    for (const [id, timer] of timersRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        clearTimeout(timer)
+        timersRef.current.delete(id)
+      }
+    }
+  }, [toasts, dismissToast])
 
   useEffect(() => {
     const timers = timersRef.current

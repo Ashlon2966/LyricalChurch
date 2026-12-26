@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf'
 import JSZip from 'jszip'
+import { generatePptxPackage, type PptxExportReport } from './pptxExporter.ts'
 import type { PresentationDeck, SlideLayer, StudioSlide } from '../types/studio.ts'
 
 function escapeXml(str: string): string {
@@ -11,9 +12,10 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;')
 }
 
-function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+function wrapTextLinesByWidth(text: string, maxWidth: number, fontSize: number, measure?: (s: string) => number): string[] {
   const paragraphs = text.split(/\r?\n/)
   const lines: string[] = []
+  const estimate = measure ?? ((s: string) => s.length * fontSize * 0.54)
   for (const para of paragraphs) {
     if (!para.trim()) {
       lines.push('')
@@ -23,7 +25,7 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
     let current = ''
     for (const word of words) {
       const candidate = current ? `${current} ${word}` : word
-      if (ctx.measureText(candidate).width <= maxWidth || !current) {
+      if (estimate(candidate) <= maxWidth || !current) {
         current = candidate
       } else {
         lines.push(current)
@@ -35,6 +37,10 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
   return lines
 }
 
+function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  return wrapTextLinesByWidth(text, maxWidth, 32, (s) => ctx.measureText(s).width)
+}
+
 function parseGradientStops(gradientCss: string): { colors: string[]; isRadial: boolean } {
   const isRadial = gradientCss.toLowerCase().includes('radial-gradient')
   const matches = gradientCss.match(/#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)/g)
@@ -44,11 +50,21 @@ function parseGradientStops(gradientCss: string): { colors: string[]; isRadial: 
   }
 }
 
-export function exportSlideToSvg(slide: StudioSlide, width: number, height: number, transparentBg = false): string {
+export function exportSlideToSvg(
+  slide: StudioSlide,
+  width: number,
+  height: number,
+  transparentBg = false,
+  headerFooter?: PresentationDeck['headerFooter']
+): string {
   const defs: string[] = []
   const body: string[] = []
 
   if (!transparentBg) {
+    const bgFilterId = slide.background.blur > 0 ? 'url(#bgBlur)' : undefined
+    if (slide.background.blur > 0) {
+      defs.push(`<filter id="bgBlur"><feGaussianBlur stdDeviation="${Math.max(0.5, slide.background.blur * 0.6)}" /></filter>`)
+    }
     if (slide.background.type === 'solid') {
       body.push(`<rect width="${width}" height="${height}" fill="${escapeXml(slide.background.value)}" />`)
     } else if (slide.background.type === 'gradient') {
@@ -64,7 +80,7 @@ export function exportSlideToSvg(slide: StudioSlide, width: number, height: numb
       body.push(`<rect width="${width}" height="${height}" fill="url(#bgGrad)" />`)
     } else if (slide.background.type === 'image') {
       body.push(
-        `<image href="${escapeXml(slide.background.value)}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="xMidYMid slice" opacity="${slide.background.opacity}" />`
+        `<image href="${escapeXml(slide.background.value)}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="xMidYMid slice" opacity="${slide.background.opacity}"${bgFilterId ? ` filter="${bgFilterId}"` : ''} />`
       )
     }
 
@@ -72,6 +88,15 @@ export function exportSlideToSvg(slide: StudioSlide, width: number, height: numb
       body.push(
         `<rect width="${width}" height="${height}" fill="${escapeXml(slide.background.overlayColor)}" fill-opacity="${slide.background.overlayOpacity}" />`
       )
+    }
+  }
+
+  if (headerFooter?.showHeader && (headerFooter.churchName || headerFooter.eventName)) {
+    if (headerFooter.churchName) {
+      body.push(`<text x="40" y="48" font-family="Inter, sans-serif" font-size="24" font-weight="600" fill="#FFFFFF" opacity="0.78">${escapeXml(headerFooter.churchName)}</text>`)
+    }
+    if (headerFooter.eventName) {
+      body.push(`<text x="${width - 40}" y="48" text-anchor="end" font-family="Inter, sans-serif" font-size="24" font-weight="600" fill="#FFFFFF" opacity="0.78">${escapeXml(headerFooter.eventName)}</text>`)
     }
   }
 
@@ -103,8 +128,10 @@ export function exportSlideToSvg(slide: StudioSlide, width: number, height: numb
     } else if (layer.type === 'text' || layer.type === 'metadata_tag') {
       const ts = layer.textStyle
       if (!ts) continue
-      const lines = layer.content.split(/\r?\n/)
+      const usableWidth = Math.max(40, layer.width - ts.padding * 2)
+      const lines = wrapTextLinesByWidth(layer.content, usableWidth, ts.fontSize)
       const linePx = ts.fontSize * ts.lineHeight
+      const totalHeight = lines.length * linePx
       const anchor = ts.textAlign === 'left' ? 'start' : ts.textAlign === 'right' ? 'end' : 'middle'
       const textX =
         ts.textAlign === 'left'
@@ -112,7 +139,16 @@ export function exportSlideToSvg(slide: StudioSlide, width: number, height: numb
           : ts.textAlign === 'right'
             ? layer.x + layer.width - ts.padding
             : layer.x + layer.width / 2
-      const startY = layer.y + ts.padding + ts.fontSize
+      const startY = layer.y + Math.max(ts.padding, (layer.height - totalHeight) / 2) + ts.fontSize * 0.85
+
+      let shadowFilterAttr = ''
+      if (ts.glowEnabled || ts.shadowBlur > 0) {
+        const fid = `txtFx_${layer.id.replace(/[^a-zA-Z0-9_-]/g, '')}`
+        const blurStd = ts.glowEnabled ? Math.max(1, ts.glowBlur * 0.5) : Math.max(0.8, ts.shadowBlur * 0.45)
+        const flood = ts.glowEnabled ? ts.glowColor : ts.shadowColor
+        defs.push(`<filter id="${fid}" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="${ts.glowEnabled ? 0 : 3}" stdDeviation="${blurStd}" flood-color="${escapeXml(flood)}" flood-opacity="0.85" /></filter>`)
+        shadowFilterAttr = ` filter="url(#${fid})"`
+      }
 
       if (ts.backgroundColor && ts.backgroundColor !== 'transparent') {
         body.push(
@@ -125,8 +161,17 @@ export function exportSlideToSvg(slide: StudioSlide, width: number, height: numb
         .join('')
 
       body.push(
-        `<text font-family="${escapeXml(ts.fontFamily)}, sans-serif" font-size="${ts.fontSize}" font-weight="${ts.bold ? 700 : ts.fontWeight}" font-style="${ts.italic ? 'italic' : 'normal'}" fill="${escapeXml(ts.color)}" text-anchor="${anchor}" letter-spacing="${ts.letterSpacing}" opacity="${ts.opacity}"${ts.outlineWidth > 0 ? ` stroke="${escapeXml(ts.outlineColor)}" stroke-width="${ts.outlineWidth}"` : ''}${transform}>${tspans}</text>`
+        `<text font-family="${escapeXml(ts.fontFamily)}, sans-serif" font-size="${ts.fontSize}" font-weight="${ts.bold ? 700 : ts.fontWeight}" font-style="${ts.italic ? 'italic' : 'normal'}"${ts.underline ? ' text-decoration="underline"' : ''} fill="${escapeXml(ts.color)}" text-anchor="${anchor}" letter-spacing="${ts.letterSpacing}" opacity="${ts.opacity}"${ts.outlineWidth > 0 ? ` stroke="${escapeXml(ts.outlineColor)}" stroke-width="${ts.outlineWidth}"` : ''}${shadowFilterAttr}${transform}>${tspans}</text>`
       )
+    }
+  }
+
+  if (headerFooter?.showFooter && (headerFooter.locationText || headerFooter.dateText)) {
+    if (headerFooter.locationText) {
+      body.push(`<text x="40" y="${height - 28}" font-family="Inter, sans-serif" font-size="20" fill="#FFFFFF" opacity="0.72">${escapeXml(headerFooter.locationText)}</text>`)
+    }
+    if (headerFooter.dateText) {
+      body.push(`<text x="${width - 40}" y="${height - 28}" text-anchor="end" font-family="Inter, sans-serif" font-size="20" fill="#FFFFFF" opacity="0.72">${escapeXml(headerFooter.dateText)}</text>`)
     }
   }
 
@@ -149,7 +194,8 @@ export async function renderSlideToCanvas(
   width: number,
   height: number,
   scale = 1,
-  transparentBg = false
+  transparentBg = false,
+  headerFooter?: PresentationDeck['headerFooter']
 ): Promise<HTMLCanvasElement> {
   const canvas = document.createElement('canvas')
   canvas.width = Math.round(width * scale)
@@ -201,6 +247,38 @@ export async function renderSlideToCanvas(
   const orderedLayers = [...slide.layers].filter((l) => l.visible).sort((a, b) => a.zIndex - b.zIndex)
   for (const layer of orderedLayers) {
     await drawLayer(ctx, layer)
+  }
+
+  if (headerFooter?.showHeader && (headerFooter.churchName || headerFooter.eventName)) {
+    ctx.save()
+    ctx.font = '500 22px Inter, sans-serif'
+    ctx.fillStyle = 'rgba(255,255,255,0.75)'
+    ctx.textBaseline = 'top'
+    if (headerFooter.churchName) {
+      ctx.textAlign = 'left'
+      ctx.fillText(headerFooter.churchName, 40, 24)
+    }
+    if (headerFooter.eventName) {
+      ctx.textAlign = 'right'
+      ctx.fillText(headerFooter.eventName, width - 40, 24)
+    }
+    ctx.restore()
+  }
+
+  if (headerFooter?.showFooter && (headerFooter.locationText || headerFooter.dateText)) {
+    ctx.save()
+    ctx.font = '400 18px Inter, sans-serif'
+    ctx.fillStyle = 'rgba(255,255,255,0.70)'
+    ctx.textBaseline = 'bottom'
+    if (headerFooter.locationText) {
+      ctx.textAlign = 'left'
+      ctx.fillText(headerFooter.locationText, 40, height - 24)
+    }
+    if (headerFooter.dateText) {
+      ctx.textAlign = 'right'
+      ctx.fillText(headerFooter.dateText, width - 40, height - 24)
+    }
+    ctx.restore()
   }
 
   ctx.restore()
@@ -298,6 +376,16 @@ async function drawLayer(ctx: CanvasRenderingContext2D, layer: SlideLayer) {
       }
       ctx.fillStyle = ts.color
       ctx.fillText(line, xPos, yPos)
+      if (ts.underline && line.trim()) {
+        const w = ctx.measureText(line).width
+        const lineX =
+          ts.textAlign === 'left'
+            ? xPos
+            : ts.textAlign === 'right'
+              ? xPos - w
+              : xPos - w / 2
+        ctx.fillRect(lineX, yPos + ts.fontSize * 0.96, w, Math.max(1.5, ts.fontSize * 0.06))
+      }
     })
   }
 
@@ -319,14 +407,14 @@ export async function exportSingleSlideImage(
   width: number,
   height: number,
   format: 'png' | 'jpg' | 'svg',
-  options: { scale?: number; quality?: number; transparentBg?: boolean } = {}
+  options: { scale?: number; quality?: number; transparentBg?: boolean; headerFooter?: PresentationDeck['headerFooter'] } = {}
 ) {
   const safeName = `${deckTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${slide.label
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')}`
 
   if (format === 'svg') {
-    const svg = exportSlideToSvg(slide, width, height, options.transparentBg)
+    const svg = exportSlideToSvg(slide, width, height, options.transparentBg, options.headerFooter)
     triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${safeName}.svg`)
     return
   }
@@ -336,7 +424,8 @@ export async function exportSingleSlideImage(
     width,
     height,
     options.scale ?? 1,
-    format === 'png' && Boolean(options.transparentBg)
+    format === 'png' && Boolean(options.transparentBg),
+    options.headerFooter
   )
   const mime = format === 'png' ? 'image/png' : 'image/jpeg'
   const blob = await new Promise<Blob>((resolve, reject) => {
@@ -363,7 +452,7 @@ export async function exportDeckAsZip(
     const slide = slidesToExport[i]
     const num = String(i + 1).padStart(2, '0')
     if (format === 'svg') {
-      const svg = exportSlideToSvg(slide, deck.width, deck.height, options.transparentBg)
+      const svg = exportSlideToSvg(slide, deck.width, deck.height, options.transparentBg, deck.headerFooter)
       zip.file(`slide-${num}.svg`, svg)
     } else {
       const canvas = await renderSlideToCanvas(
@@ -371,7 +460,8 @@ export async function exportDeckAsZip(
         deck.width,
         deck.height,
         options.scale ?? 1,
-        format === 'png' && Boolean(options.transparentBg)
+        format === 'png' && Boolean(options.transparentBg),
+        deck.headerFooter
       )
       const mime = format === 'png' ? 'image/png' : 'image/jpeg'
       const blob = await new Promise<Blob>((resolve, reject) => {
@@ -414,7 +504,7 @@ export async function exportDeckToPdf(
 
   for (let i = 0; i < slidesToExport.length; i++) {
     if (i > 0) pdf.addPage([pageW, pageH], orientation)
-    const canvas = await renderSlideToCanvas(slidesToExport[i], deck.width, deck.height, scale, false)
+    const canvas = await renderSlideToCanvas(slidesToExport[i], deck.width, deck.height, scale, false, deck.headerFooter)
     const imgData = canvas.toDataURL('image/jpeg', options.quality === 'standard' ? 0.82 : 0.95)
     pdf.addImage(imgData, 'JPEG', margin, margin, pageW - margin * 2, pageH - margin * 2)
 
@@ -428,4 +518,29 @@ export async function exportDeckToPdf(
 
   const safeTitle = deck.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'presentation'
   pdf.save(`${safeTitle}-${options.quality}.pdf`)
+}
+
+export async function exportDeckToPptx(
+  deck: PresentationDeck,
+  slidesToExport: StudioSlide[],
+  options: {
+    onProgress?: (pct: number) => void
+  } = {}
+): Promise<{ filename: string; report: PptxExportReport }> {
+  const result = await generatePptxPackage(deck, slidesToExport, {
+    onProgress: options.onProgress,
+    rasterizeFallbackSlide: async (slide, width, height) => {
+      try {
+        const bgOnlySlide: StudioSlide = { ...slide, layers: [] }
+        const canvas = await renderSlideToCanvas(bgOnlySlide, width, height, 1, false)
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+        if (!blob) return null
+        return new Uint8Array(await blob.arrayBuffer())
+      } catch {
+        return null
+      }
+    },
+  })
+  triggerDownload(result.blob, result.filename)
+  return { filename: result.filename, report: result.report }
 }

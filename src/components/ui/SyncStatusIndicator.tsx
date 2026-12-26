@@ -18,6 +18,16 @@ function formatEntityLabel(entity: SyncOperationRecord['entityType']): string {
       return 'Journal Entry'
     case 'service_plan':
       return 'Service Plan'
+    case 'song':
+      return 'Song'
+    case 'song_version':
+      return 'Song Version'
+    case 'template':
+      return 'Template'
+    case 'song_arrangement':
+      return 'Arrangement'
+    case 'testimony':
+      return 'Testimony'
   }
 }
 

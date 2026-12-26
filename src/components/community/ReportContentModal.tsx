@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { Flag, Loader2, X } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
+import { AutoResizeTextarea } from '../ui/AutoResizeTextarea'
 import { submitContentReport } from '../../services/communityStore'
 import type { ReportContentType } from '../../types/database'
 
@@ -59,14 +60,22 @@ export function ReportContentModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Report ${contentType}`}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose()
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    >
       <div className="lc-card max-w-md w-full p-6 space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-bold text-base inline-flex items-center gap-2">
             <Flag className="h-4 w-4 text-amber-400" />
             Report {contentType}
           </h2>
-          <button type="button" onClick={onClose} className="p-1">
+          <button type="button" onClick={onClose} aria-label="Close report dialog" className="p-1">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -97,8 +106,8 @@ export function ReportContentModal({
           </div>
           <div className="space-y-1">
             <label className="font-semibold">Additional details (optional)</label>
-            <textarea
-              rows={3}
+            <AutoResizeTextarea
+              minRows={3}
               value={details}
               onChange={(e) => setDetails(e.target.value)}
               placeholder="Explain what needs review..."

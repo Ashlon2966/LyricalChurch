@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /studio/remote/
+Disallow: /auth/callback
+
+Sitemap: https://www.lyricalchurch.ashy404.cv/sitemap.xml

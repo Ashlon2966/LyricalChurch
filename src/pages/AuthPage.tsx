@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { validateEmailAddress, validateRequiredText } from '../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
+import { suggestUsernameCandidates, validateUsernameFormat } from '../lib/username'
 
 type AuthMode = 'signin' | 'signup' | 'forgot' | 'reset'
 
@@ -13,6 +14,7 @@ export function AuthPage() {
     user,
     isOnline,
     isPasswordRecovery,
+    clearPasswordRecovery,
     providersEnabled,
     signIn,
     signUp,
@@ -34,6 +36,7 @@ export function AuthPage() {
   const [password, setPassword] = useState('')
   const [fullName, setFullName] = useState('')
   const [churchName, setChurchName] = useState('')
+  const [username, setUsername] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
@@ -79,6 +82,13 @@ export function AuthPage() {
         showToast(msg, 'error')
         return
       }
+      const userCheck = validateUsernameFormat(username)
+      if (!userCheck.ok) {
+        const msg = userCheck.error || 'Please choose a valid username or leave it blank to auto-generate.'
+        setError(msg)
+        showToast(msg, 'error')
+        return
+      }
     }
 
     if ((mode === 'signup' || mode === 'reset') && password.length < 6) {
@@ -105,7 +115,7 @@ export function AuthPage() {
           showToast(res.error, 'error')
         }
       } else if (mode === 'signup') {
-        const res = await signUp(email.trim(), password, fullName.trim(), churchName.trim())
+        const res = await signUp(email.trim(), password, fullName.trim(), churchName.trim(), username.trim())
         if (res.error) {
           setError(res.error)
           showToast(res.error, 'error')
@@ -220,13 +230,17 @@ export function AuthPage() {
         ) : null}
 
         {error ? (
-          <div className="rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+          <div role="alert" className="rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-300">
             {error}
           </div>
         ) : null}
 
         {successMsg ? (
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-300 flex items-start gap-2">
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-300 flex items-start gap-2"
+          >
             <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
             <span>{successMsg}</span>
           </div>
@@ -262,6 +276,38 @@ export function AuthPage() {
                   placeholder="e.g. Grace Community Worship"
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/60"
                 />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium" htmlFor="auth-username">
+                    Creator Username (optional — auto-generated if blank)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const seed = fullName.trim() || email.split('@')[0] || 'worshipper'
+                      const options = suggestUsernameCandidates(seed)
+                      if (options[0]) setUsername(options[0])
+                    }}
+                    className="text-[11px] font-semibold text-[#C4A5FF] hover:underline"
+                  >
+                    Suggest
+                  </button>
+                </div>
+                <input
+                  id="auth-username"
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))}
+                  placeholder="Leave blank to auto-generate cleanly"
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/60"
+                />
+                {username ? (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">
+                    Profile link: <span className="text-[#C4A5FF]">/creator/{validateUsernameFormat(username).normalized || username}</span>
+                  </p>
+                ) : null}
               </div>
             </>
           ) : null}
@@ -401,7 +447,10 @@ export function AuthPage() {
         {(mode === 'forgot' || mode === 'reset') && (
           <button
             type="button"
-            onClick={() => setMode('signin')}
+            onClick={() => {
+              clearPasswordRecovery()
+              setMode('signin')
+            }}
             className="w-full text-center text-xs text-[#C4A5FF] hover:underline"
           >
             Back to Sign In

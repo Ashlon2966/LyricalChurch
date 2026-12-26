@@ -6,12 +6,30 @@ import {
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
 import {
   deleteSyncQueueItem,
+  getBibleLocalKV,
   getSyncQueueForUser,
   putSyncQueueItem,
   type SyncConflictInfo,
   type SyncEntityType,
   type SyncOperationRecord,
 } from './localCache.ts'
+
+const TOMBSTONE_SONGS_KEY = 'deleted_songs_tombstones_v1'
+const TOMBSTONE_VERSIONS_KEY = 'deleted_versions_tombstones_v1'
+
+export async function readDeletedSongTombstones(): Promise<{
+  songIds: Set<string>
+  versionIds: Set<string>
+}> {
+  const [songArr, verArr] = await Promise.all([
+    getBibleLocalKV<string[]>(TOMBSTONE_SONGS_KEY).catch(() => []),
+    getBibleLocalKV<string[]>(TOMBSTONE_VERSIONS_KEY).catch(() => []),
+  ])
+  return {
+    songIds: new Set((songArr ?? []).map((v) => String(v).trim().toLowerCase()).filter(Boolean)),
+    versionIds: new Set((verArr ?? []).map((v) => String(v).trim().toLowerCase()).filter(Boolean)),
+  }
+}
 
 export type SyncOverallState = 'synced' | 'offline' | 'pending' | 'syncing' | 'error' | 'conflict'
 
@@ -196,10 +214,11 @@ function isDuplicateKeyError(err: unknown): boolean {
   return code === '23505' || msg.includes('duplicate key')
 }
 
-function buildPresentationUpdateFields(
+export function buildPresentationUpdateFields(
   p: Record<string, unknown>,
   authenticatedUserId: string,
-  existingRow: Record<string, unknown> | null
+  existingRow: Record<string, unknown> | null,
+  tombstones?: { songIds: Set<string>; versionIds: Set<string> }
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = {
     title: (p.title as string) || 'Untitled Presentation',
@@ -220,10 +239,46 @@ function buildPresentationUpdateFields(
     fields.workspace_id = null
   }
 
-  if ('songId' in p && p.songId !== undefined) {
-    fields.song_id = (p.songId as string | null) ?? null
+  const rawSongId =
+    'songId' in p && p.songId !== undefined
+      ? ((p.songId as string | null) ?? null)
+      : 'song_id' in p && p.song_id !== undefined
+        ? ((p.song_id as string | null) ?? null)
+        : undefined
+  const songTombstoned = Boolean(
+    typeof rawSongId === 'string' && tombstones?.songIds.has(rawSongId.trim().toLowerCase())
+  )
+
+  if (songTombstoned) {
+    fields.song_id = null
+    fields.song_version_id = null
+  } else if (rawSongId !== undefined) {
+    fields.song_id = rawSongId
   } else if (!existingRow) {
     fields.song_id = null
+  }
+
+  const rawVersionId =
+    typeof p.songVersionId === 'string'
+      ? p.songVersionId
+      : typeof p.song_version_id === 'string'
+        ? p.song_version_id
+        : null
+  const versionTombstoned = Boolean(
+    rawVersionId && tombstones?.versionIds.has(rawVersionId.trim().toLowerCase())
+  )
+
+  if (!songTombstoned && !versionTombstoned && rawSongId !== null) {
+    if (
+      import.meta.env?.VITE_ENABLE_SONG_VERSIONS === 'true' &&
+      p.songVersionSourceKind === 'db_version' &&
+      rawVersionId &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawVersionId)
+    ) {
+      fields.song_version_id = rawVersionId
+    }
+  } else if (existingRow && (songTombstoned || versionTombstoned || rawSongId === null)) {
+    fields.song_version_id = null
   }
 
   return fields
@@ -234,9 +289,17 @@ const PRESENTATION_SELECT_COLS =
 
 async function checkUpdatedAtConflict(
   client: SyncSupabaseClient,
-  table: 'presentations' | 'bible_notes' | 'bible_journal_entries' | 'service_plans',
+  table:
+    | 'presentations'
+    | 'bible_notes'
+    | 'bible_journal_entries'
+    | 'service_plans'
+    | 'songs'
+    | 'song_versions'
+    | 'templates'
+    | 'testimonies',
   idCol: 'id',
-  ownerCol: 'created_by' | 'user_id' | null,
+  ownerCol: 'created_by' | 'user_id' | 'creator_id' | 'author_id' | null,
   selectCols: string,
   op: SyncOperationRecord
 ): Promise<{ conflict: SyncExecutionOutcome | null; existingRow: Record<string, unknown> | null }> {
@@ -322,7 +385,8 @@ async function updateExistingPresentationWithoutCreatorOverwrite(
   }
 
   // Never pass created_by on UPDATE so workspace/invited collaborators preserve original creator attribution
-  const updatePayload = buildPresentationUpdateFields(op.payload, op.userId, existingRow)
+  const tombstones = await readDeletedSongTombstones()
+  const updatePayload = buildPresentationUpdateFields(op.payload, op.userId, existingRow, tombstones)
   const { error: updErr, count } = await client
     .from('presentations')
     .update(updatePayload, { count: 'exact' })
@@ -413,9 +477,10 @@ export async function executeSupabaseSyncOperation(
       }
 
       // Insert new presentation without RETURNING/.select() so INSERT does not trigger STABLE SELECT RLS prematurely
+      const tombstones = await readDeletedSongTombstones()
       const insertPayload: Record<string, unknown> = {
         id: op.recordId,
-        ...buildPresentationUpdateFields(p, op.userId, null),
+        ...buildPresentationUpdateFields(p, op.userId, null, tombstones),
         created_by: op.userId,
       }
       const { error: insErr } = await client.from('presentations').insert(insertPayload)
@@ -587,19 +652,46 @@ export async function executeSupabaseSyncOperation(
       )
       if (conflict) return conflict
 
-      const { data, error } = await client
+      const corePayload = {
+        id: op.recordId,
+        user_id: op.userId,
+        title: (p.title as string) || '',
+        body: (p.body as string) || '',
+        entry_type: (p.entryType as string) || 'reflection',
+        tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
+        is_private: p.isPrivate !== false,
+      }
+      const extendedPayload = {
+        ...corePayload,
+        content_html: typeof p.contentHtml === 'string' ? p.contentHtml : '',
+        notebook_name: typeof p.notebookName === 'string' && p.notebookName.trim() ? p.notebookName.trim() : 'Personal Devotions',
+        folder_name: typeof p.folderName === 'string' && p.folderName.trim() ? p.folderName.trim() : 'General',
+        drawing_data_url: typeof p.drawingDataUrl === 'string' ? p.drawingDataUrl : '',
+        attachments: Array.isArray(p.attachments) ? p.attachments : [],
+        is_favourite: Boolean(p.isFavourite),
+        linked_passages: Array.isArray(p.linkedPassages) ? p.linkedPassages : [],
+      }
+
+      let { data, error } = await client
         .from('bible_journal_entries')
-        .upsert({
-          id: op.recordId,
-          user_id: op.userId,
-          title: (p.title as string) || '',
-          body: (p.body as string) || '',
-          entry_type: (p.entryType as string) || 'reflection',
-          tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
-          is_private: p.isPrivate !== false,
-        })
+        .upsert(extendedPayload)
         .select('updated_at')
         .single()
+
+      if (
+        error &&
+        ((error as { code?: string }).code === '42703' ||
+          (error as { code?: string }).code === 'PGRST204' ||
+          /column .* does not exist/i.test((error as { message?: string }).message || ''))
+      ) {
+        const retry = await client
+          .from('bible_journal_entries')
+          .upsert(corePayload)
+          .select('updated_at')
+          .single()
+        data = retry.data
+        error = retry.error
+      }
 
       if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
       return { status: 'synced', remoteUpdatedAt: (data?.updated_at as string) ?? new Date().toISOString() }
@@ -648,27 +740,338 @@ export async function executeSupabaseSyncOperation(
 
       const items = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : []
       if (items.length > 0) {
+        const tombstones = await readDeletedSongTombstones()
+        const isUuidStr = (val: unknown): val is string =>
+          typeof val === 'string' &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)
+        const activeSongIdOf = (rawId: unknown): string | null => {
+          if (typeof rawId !== 'string' || !rawId.trim()) return null
+          return tombstones.songIds.has(rawId.trim().toLowerCase()) ? null : rawId
+        }
+        const unresolvedSlugs = Array.from(
+          new Set(
+            items
+              .map((it) => activeSongIdOf(it.songId))
+              .filter((sid): sid is string => typeof sid === 'string' && sid.trim().length > 0 && !isUuidStr(sid))
+          )
+        )
+        const slugToUuid = new Map<string, string>()
+        if (unresolvedSlugs.length > 0) {
+          const slugResults = await Promise.all(
+            unresolvedSlugs.map((slug) =>
+              client.from('songs').select('id, slug').eq('slug', slug).maybeSingle()
+            )
+          )
+          for (const res of slugResults) {
+            const row = res.data as Record<string, unknown> | null
+            if (row && typeof row.slug === 'string' && typeof row.id === 'string') {
+              slugToUuid.set(row.slug, row.id)
+            }
+          }
+        }
+
         const { error: insItemsErr } = await client.from('service_plan_items').insert(
-          items.map((it, idx) => ({
-            id: it.id as string,
-            service_plan_id: op.recordId,
-            item_type: (it.itemType as string) || 'custom',
-            title: (it.title as string) || 'Section',
-            sort_order: idx + 1,
-            duration_minutes: Number(it.durationMinutes) || 5,
-            song_id:
-              typeof it.songId === 'string' &&
-              /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(it.songId)
-                ? it.songId
-                : null,
-            bible_reference: (it.bibleReference as string) || '',
-            assigned_to: (it.assignedTo as string) || '',
-            notes: (it.notes as string) || '',
-          }))
+          items.map((it, idx) => {
+            const cleanSongRef = activeSongIdOf(it.songId)
+            const resolvedSongId = isUuidStr(cleanSongRef)
+              ? cleanSongRef
+              : typeof cleanSongRef === 'string'
+                ? slugToUuid.get(cleanSongRef) ?? null
+                : null
+            const safeSongId =
+              resolvedSongId && tombstones.songIds.has(resolvedSongId.toLowerCase()) ? null : resolvedSongId
+            const rawVerId = typeof it.songVersionId === 'string' ? it.songVersionId : null
+            const safeVerId =
+              safeSongId &&
+              rawVerId &&
+              isUuidStr(rawVerId) &&
+              !tombstones.versionIds.has(rawVerId.trim().toLowerCase()) &&
+              import.meta.env?.VITE_ENABLE_SONG_VERSIONS === 'true' &&
+              it.songVersionSourceKind === 'db_version'
+                ? rawVerId
+                : null
+            return {
+              id: it.id as string,
+              service_plan_id: op.recordId,
+              item_type: (it.itemType as string) || 'custom',
+              title: (it.title as string) || 'Section',
+              sort_order: idx + 1,
+              duration_minutes: Number(it.durationMinutes) || 5,
+              song_id: safeSongId,
+              ...(safeVerId ? { song_version_id: safeVerId } : {}),
+              bible_reference: (it.bibleReference as string) || '',
+              assigned_to: (it.assignedTo as string) || '',
+              notes: (it.notes as string) || '',
+            }
+          })
         )
         if (insItemsErr) return { status: 'error', ...classifySupabaseSyncError(insItemsErr) }
       }
 
+      return { status: 'synced', remoteUpdatedAt: (data?.updated_at as string) ?? new Date().toISOString() }
+    }
+
+    if (op.entityType === 'song') {
+      const tombstones = await readDeletedSongTombstones()
+      if (tombstones.songIds.has(op.recordId.toLowerCase())) {
+        return {
+          status: 'error',
+          message: 'This song was permanently deleted or archived. Remove local offline entry instead of re-uploading.',
+          retryable: false,
+        }
+      }
+      if (op.operationType === 'delete') {
+        return {
+          status: 'error',
+          message: 'Songs must be archived or submitted for permanent deletion review through governed RPCs.',
+          retryable: false,
+        }
+      }
+      const { conflict, existingRow } = await checkUpdatedAtConflict(
+        client,
+        'songs',
+        'id',
+        null,
+        'id, created_by, updated_at',
+        op
+      )
+      if (conflict) return conflict
+
+      const fields: Record<string, unknown> = {
+        title: typeof p.title === 'string' ? p.title : 'Untitled Worship Song',
+        artist_name: typeof p.artist_name === 'string' ? p.artist_name : 'Church Worship Team',
+        worship_band: typeof p.worship_band === 'string' ? p.worship_band : '',
+        original_key: typeof p.original_key === 'string' ? p.original_key : 'C',
+        tempo_bpm: typeof p.tempo_bpm === 'number' ? p.tempo_bpm : null,
+        time_signature: typeof p.time_signature === 'string' ? p.time_signature : '4/4',
+        language: typeof p.language === 'string' ? p.language : 'English',
+        category_name: typeof p.category_name === 'string' ? p.category_name : 'Contemporary Worship',
+        bible_references: typeof p.bible_references === 'string' ? p.bible_references : '',
+        description: typeof p.description === 'string' ? p.description : '',
+        cover_url: typeof p.cover_url === 'string' ? p.cover_url : '',
+        cover_attribution: typeof p.cover_attribution === 'string' ? p.cover_attribution : '',
+        youtube_url: typeof p.youtube_url === 'string' ? p.youtube_url : '',
+        youtube_videos: Array.isArray(p.youtube_videos) ? p.youtube_videos : [],
+        credits: typeof p.credits === 'string' ? p.credits : '',
+        copyright_info: typeof p.copyright_info === 'string' ? p.copyright_info : '',
+        occasion_tags: Array.isArray(p.occasion_tags) ? p.occasion_tags : [],
+        mood_tags: Array.isArray(p.mood_tags) ? p.mood_tags : [],
+      }
+
+      if (existingRow) {
+        const { error: updErr, count } = await client
+          .from('songs')
+          .update(fields, { count: 'exact' })
+          .eq('id', op.recordId)
+        if (updErr) return { status: 'error', ...classifySupabaseSyncError(updErr) }
+        if (count === 0) {
+          return {
+            status: 'error',
+            message: 'Permission denied updating this song in Supabase.',
+            retryable: false,
+          }
+        }
+        return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+      }
+
+      const { error: insErr } = await client.from('songs').insert({
+        id: op.recordId,
+        slug: typeof p.slug === 'string' && p.slug.trim() ? p.slug.trim() : `song-${op.recordId.slice(0, 8)}`,
+        ...fields,
+        is_public: false,
+        moderation_status: 'unpublished',
+        created_by: op.userId,
+      })
+      if (insErr) return { status: 'error', ...classifySupabaseSyncError(insErr) }
+      return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+    }
+
+    if (op.entityType === 'song_version') {
+      const tombstones = await readDeletedSongTombstones()
+      if (tombstones.versionIds.has(op.recordId.toLowerCase())) {
+        return {
+          status: 'error',
+          message: 'This musical version was deleted. Skipping offline re-upload.',
+          retryable: false,
+        }
+      }
+      if (op.operationType === 'delete') {
+        const { error } = await client
+          .from('song_versions')
+          .delete()
+          .eq('id', op.recordId)
+          .eq('created_by', op.userId)
+        if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
+        return { status: 'synced', remoteUpdatedAt: null }
+      }
+      const { conflict, existingRow } = await checkUpdatedAtConflict(
+        client,
+        'song_versions',
+        'id',
+        null,
+        'id, canonical_song_id, updated_at',
+        op
+      )
+      if (conflict) return conflict
+      const fields: Record<string, unknown> = {
+        version_label: typeof p.version_label === 'string' ? p.version_label : '',
+        musical_key: typeof p.musical_key === 'string' ? p.musical_key : 'C',
+        tempo_bpm: typeof p.tempo_bpm === 'number' ? p.tempo_bpm : null,
+        time_signature: typeof p.time_signature === 'string' ? p.time_signature : '4/4',
+        language: typeof p.language === 'string' ? p.language : 'English',
+        arrangement_name: typeof p.arrangement_name === 'string' ? p.arrangement_name : '',
+        lyrics_text: typeof p.lyrics_text === 'string' ? p.lyrics_text : '',
+        chord_pro_text: typeof p.chord_pro_text === 'string' ? p.chord_pro_text : '',
+        arrangement_order: Array.isArray(p.arrangement_order) ? p.arrangement_order : [],
+        notes: typeof p.notes === 'string' ? p.notes : '',
+      }
+      if (existingRow) {
+        const { error: updErr, count } = await client
+          .from('song_versions')
+          .update(fields, { count: 'exact' })
+          .eq('id', op.recordId)
+        if (updErr) return { status: 'error', ...classifySupabaseSyncError(updErr) }
+        if (count === 0) {
+          return { status: 'error', message: 'Permission denied updating this musical version.', retryable: false }
+        }
+        return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+      }
+      const canonicalSongId = typeof p.canonical_song_id === 'string' ? p.canonical_song_id : ''
+      if (!canonicalSongId) {
+        return { status: 'error', message: 'Missing canonical song reference for version sync.', retryable: false }
+      }
+      const { error: insErr } = await client.from('song_versions').insert({
+        id: op.recordId,
+        canonical_song_id: canonicalSongId,
+        ...fields,
+        is_default: Boolean(p.is_default),
+        is_public: false,
+        moderation_status: 'unpublished',
+        created_by: op.userId,
+      })
+      if (insErr) return { status: 'error', ...classifySupabaseSyncError(insErr) }
+      return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+    }
+
+    if (op.entityType === 'template') {
+      if (op.operationType === 'delete') {
+        const { error } = await client
+          .from('templates')
+          .delete()
+          .eq('id', op.recordId)
+          .eq('creator_id', op.userId)
+        if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
+        return { status: 'synced', remoteUpdatedAt: null }
+      }
+      const { conflict, existingRow } = await checkUpdatedAtConflict(
+        client,
+        'templates',
+        'id',
+        null,
+        'id, creator_id, updated_at',
+        op
+      )
+      if (conflict) return conflict
+      const fields: Record<string, unknown> = {
+        title: typeof p.title === 'string' ? p.title : 'Untitled Template',
+        description: typeof p.description === 'string' ? p.description : '',
+        category: typeof p.category === 'string' ? p.category : 'Sunday Worship',
+        template_type: typeof p.template_type === 'string' ? p.template_type : 'presentation',
+        payload: p.payload && typeof p.payload === 'object' ? p.payload : {},
+        tags: Array.isArray(p.tags) ? p.tags : [],
+        slide_count: typeof p.slide_count === 'number' ? p.slide_count : 1,
+      }
+      if (existingRow) {
+        const { error: updErr, count } = await client
+          .from('templates')
+          .update(fields, { count: 'exact' })
+          .eq('id', op.recordId)
+        if (updErr) return { status: 'error', ...classifySupabaseSyncError(updErr) }
+        if (count === 0) {
+          return { status: 'error', message: 'Permission denied updating this template.', retryable: false }
+        }
+        return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+      }
+      const { error: insErr } = await client.from('templates').insert({
+        id: op.recordId,
+        ...fields,
+        is_public: false,
+        creator_id: op.userId,
+      })
+      if (insErr) return { status: 'error', ...classifySupabaseSyncError(insErr) }
+      return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+    }
+
+    if (op.entityType === 'song_arrangement') {
+      const order = Array.isArray(p.arrangement_order) ? (p.arrangement_order as string[]) : []
+      if (typeof p.song_version_id === 'string' && p.song_version_id) {
+        const { error, count } = await client
+          .from('song_versions')
+          .update({ arrangement_order: order }, { count: 'exact' })
+          .eq('id', p.song_version_id)
+        if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
+        if (count === 0) {
+          return { status: 'error', message: 'Permission denied updating version arrangement.', retryable: false }
+        }
+        return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+      }
+      const { error, count } = await client
+        .from('songs')
+        .update({ arrangement_order: order }, { count: 'exact' })
+        .eq('id', op.recordId)
+      if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
+      if (count === 0) {
+        return { status: 'error', message: 'Permission denied updating song arrangement.', retryable: false }
+      }
+      return { status: 'synced', remoteUpdatedAt: new Date().toISOString() }
+    }
+
+    if (op.entityType === 'testimony') {
+      if (op.operationType === 'delete') {
+        const { error } = await client
+          .from('testimonies')
+          .delete()
+          .eq('id', op.recordId)
+          .eq('author_id', op.userId)
+        if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
+        return { status: 'synced', remoteUpdatedAt: null }
+      }
+      const { conflict } = await checkUpdatedAtConflict(
+        client,
+        'testimonies',
+        'id',
+        'author_id',
+        'id, updated_at',
+        op
+      )
+      if (conflict) return conflict
+      const { data, error } = await client
+        .from('testimonies')
+        .upsert({
+          id: op.recordId,
+          author_id: op.userId,
+          source_journal_id: typeof p.source_journal_id === 'string' ? p.source_journal_id : null,
+          title: typeof p.title === 'string' ? p.title : 'Worship Testimony',
+          body: typeof p.body === 'string' ? p.body : '',
+          scripture_ref: typeof p.scripture_ref === 'string' ? p.scripture_ref : '',
+          tags: Array.isArray(p.tags) ? p.tags : [],
+          video_provider:
+            p.video_provider === 'google_drive' || p.video_provider === 'external_url'
+              ? p.video_provider
+              : 'none',
+          drive_file_id: typeof p.drive_file_id === 'string' ? p.drive_file_id : '',
+          drive_file_name: typeof p.drive_file_name === 'string' ? p.drive_file_name : '',
+          drive_mime_type: typeof p.drive_mime_type === 'string' ? p.drive_mime_type : '',
+          drive_thumbnail_url: typeof p.drive_thumbnail_url === 'string' ? p.drive_thumbnail_url : '',
+          video_url: typeof p.video_url === 'string' ? p.video_url : '',
+          explicit_consent: Boolean(p.explicit_consent),
+          consent_at: typeof p.consent_at === 'string' ? p.consent_at : null,
+          is_published: false,
+          moderation_status: 'draft',
+        })
+        .select('updated_at')
+        .single()
+      if (error) return { status: 'error', ...classifySupabaseSyncError(error) }
       return { status: 'synced', remoteUpdatedAt: (data?.updated_at as string) ?? new Date().toISOString() }
     }
 
@@ -1207,6 +1610,73 @@ export class SyncCoordinator {
     }
     return { resolved: true, remoteSnapshot, op: target }
   }
+
+  /**
+   * Strips references to a deleted song or its versions from queued sync operations
+   * so background sync never fails with 23503 or reintroduces stale song links.
+   * Handles both camelCase UI payload keys (songId / songVersionId) and snake_case DB keys.
+   */
+  async purgeDeletedSongReferences(songId: string, explicitVersionIds: string[] = []): Promise<void> {
+    const uid = this.activeUserId
+    const normSong = songId.trim().toLowerCase()
+    if (!uid || !normSong) return
+    const items = await this.storage.getAllForUser(uid)
+    const verSet = new Set(explicitVersionIds.map((v) => v.trim().toLowerCase()).filter(Boolean))
+    let changed = false
+
+    const matchesSong = (v: unknown) => typeof v === 'string' && v.trim().toLowerCase() === normSong
+    const matchesVer = (v: unknown) => typeof v === 'string' && verSet.has(v.trim().toLowerCase())
+
+    for (const op of items) {
+      if (op.operationType !== 'upsert') continue
+      const p = { ...op.payload }
+      let dirty = false
+
+      const songMatchedTop = matchesSong(p.songId) || matchesSong(p.song_id)
+      const verMatchedTop = matchesVer(p.songVersionId) || matchesVer(p.song_version_id)
+      if (songMatchedTop) {
+        if ('songId' in p || p.songId !== undefined) p.songId = null
+        if ('song_id' in p || p.song_id !== undefined) p.song_id = null
+        dirty = true
+      }
+      if (songMatchedTop || verMatchedTop) {
+        if ('songVersionId' in p || p.songVersionId !== undefined) p.songVersionId = null
+        if ('song_version_id' in p || p.song_version_id !== undefined) p.song_version_id = null
+        if ('songVersionSourceKind' in p) p.songVersionSourceKind = null
+        dirty = true
+      }
+
+      if (Array.isArray(p.items)) {
+        p.items = p.items.map((raw) => {
+          if (!raw || typeof raw !== 'object') return raw
+          const row = { ...(raw as Record<string, unknown>) }
+          const songMatchedRow = matchesSong(row.songId) || matchesSong(row.song_id)
+          const verMatchedRow = matchesVer(row.songVersionId) || matchesVer(row.song_version_id)
+          if (songMatchedRow || verMatchedRow) {
+            if (songMatchedRow) {
+              if ('songId' in row || row.songId !== undefined) row.songId = null
+              if ('song_id' in row || row.song_id !== undefined) row.song_id = null
+            }
+            if ('songVersionId' in row || row.songVersionId !== undefined) row.songVersionId = null
+            if ('song_version_id' in row || row.song_version_id !== undefined) row.song_version_id = null
+            if ('songVersionSourceKind' in row) row.songVersionSourceKind = null
+            if ('songVersionLabel' in row) row.songVersionLabel = ''
+            dirty = true
+          }
+          return row
+        })
+      }
+
+      if (dirty) {
+        await this.storage.put({ ...op, payload: p })
+        changed = true
+      }
+    }
+
+    if (changed) {
+      await this.refreshSnapshot(false)
+    }
+  }
 }
 
 export const appSyncCoordinator = new SyncCoordinator({
@@ -1255,12 +1725,32 @@ export const appSyncCoordinator = new SyncCoordinator({
     },
   },
   onItemSynced: async (op, remoteUpdatedAt) => {
-    // Update cached deck remoteUpdatedAt after offline sync so subsequent edits keep accurate conflict base
-    if (op.entityType === 'presentation' && op.operationType === 'upsert' && remoteUpdatedAt) {
-      const { loadStudioDraft, saveStudioDraft } = await import('./localCache.ts')
-      const cached = await loadStudioDraft<Record<string, unknown>>(op.recordId, op.userId)
-      if (cached) {
-        await saveStudioDraft(op.recordId, { ...cached, remoteUpdatedAt }, op.userId)
+    // Update cached remoteUpdatedAt after offline/background sync so subsequent edits keep accurate conflict base
+    if (op.operationType === 'upsert' && remoteUpdatedAt) {
+      if (op.entityType === 'presentation') {
+        const { loadStudioDraft, saveStudioDraft } = await import('./localCache.ts')
+        const cached = await loadStudioDraft<Record<string, unknown>>(op.recordId, op.userId)
+        if (cached) {
+          await saveStudioDraft(op.recordId, { ...cached, remoteUpdatedAt }, op.userId)
+        }
+      } else if (op.entityType === 'journal_entry') {
+        const { getBibleLocalKV, setBibleLocalKV } = await import('./localCache.ts')
+        const cached = await getBibleLocalKV<Array<{ id?: string; remoteUpdatedAt?: string | null }>>(`journal:${op.userId}`)
+        if (cached && cached.some((item) => item.id === op.recordId)) {
+          await setBibleLocalKV(
+            `journal:${op.userId}`,
+            cached.map((item) => (item.id === op.recordId ? { ...item, remoteUpdatedAt } : item))
+          )
+        }
+      } else if (op.entityType === 'service_plan') {
+        const { getBibleLocalKV, setBibleLocalKV } = await import('./localCache.ts')
+        const cached = await getBibleLocalKV<Array<{ id?: string; remoteUpdatedAt?: string | null }>>(`service_plans:${op.userId}`)
+        if (cached && cached.some((item) => item.id === op.recordId)) {
+          await setBibleLocalKV(
+            `service_plans:${op.userId}`,
+            cached.map((item) => (item.id === op.recordId ? { ...item, remoteUpdatedAt } : item))
+          )
+        }
       }
     }
     if (typeof window !== 'undefined') {

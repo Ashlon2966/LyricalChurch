@@ -9,9 +9,11 @@ import {
   Download,
   FolderKanban,
   Home,
+  Laptop,
   LayoutTemplate,
   LogIn,
   Menu,
+  MessageSquare,
   Moon,
   Music2,
   Presentation,
@@ -35,6 +37,8 @@ import {
   fetchContactPageConfig,
   DEFAULT_CONTACT_PAGE_CONFIG,
 } from '../../lib/platformUiSettings'
+import { WINDOWS_INSTALLER_DOWNLOAD_URL } from '../../lib/desktopUpdater'
+import { isTauriRuntime } from '../../lib/runtime'
 import { supabase } from '../../lib/supabase'
 import { cn } from '../../lib/utils'
 import { loadStudioDraft, saveStudioDraft, type SyncOperationRecord } from '../../services/localCache'
@@ -48,6 +52,7 @@ const PRIMARY_NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, exact: true },
   { to: '/songs', label: 'Song Library', icon: Music2 },
   { to: '/bible', label: 'The Bible', icon: BookOpen },
+  { to: '/prayers', label: 'Prayers', icon: Sparkles },
   { to: '/presentations', label: 'Presentations', icon: FolderKanban },
   { to: '/studio', label: 'Presentation Studio', icon: Presentation },
   { to: '/templates', label: 'Templates', icon: LayoutTemplate },
@@ -58,6 +63,7 @@ const SECONDARY_NAV_ITEMS = [
   { to: '/workspaces', label: 'Workspaces', icon: FolderKanban },
   { to: '/collaboration', label: 'Collaboration', icon: Users },
   { to: '/journal', label: 'My Journal', icon: BookHeart },
+  { to: '/testimonies', label: 'Testimonies', icon: MessageSquare },
   { to: '/quotes', label: 'Christian Quotes', icon: Quote },
   { to: '/account', label: 'My Account', icon: UserCircle2 },
   { to: '/settings', label: 'Settings', icon: Settings },
@@ -219,6 +225,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       setNotifications([])
       return
     }
+    let active = true
     supabase
       .from('notifications')
       .select('*')
@@ -226,9 +233,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       .order('created_at', { ascending: false })
       .limit(12)
       .then(({ data }) => {
-        if (data) setNotifications(data as NotificationItem[])
+        if (active && data) setNotifications(data as NotificationItem[])
       })
-  }, [user])
+    return () => {
+      active = false
+    }
+  }, [user?.id])
 
   const unreadCount = notifications.filter((n) => !n.is_read).length + syncConflicts.length
 
@@ -243,10 +253,62 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (res === 'ios') setIosHelpOpen(true)
   }
 
+  const markNotificationRead = async (notifId: string, nextRead = true) => {
+    if (!supabase || !user) return
+    const { error } = await supabase
+      .from('notifications')
+      .update({ is_read: nextRead })
+      .eq('id', notifId)
+      .eq('user_id', user.id)
+    if (error) {
+      showToast('Could not update notification status.', 'error')
+      return
+    }
+    setNotifications((prev) => prev.map((n) => (n.id === notifId ? { ...n, is_read: nextRead } : n)))
+  }
+
+  const deleteNotification = async (notifId: string) => {
+    if (!supabase || !user) return
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('id', notifId)
+      .eq('user_id', user.id)
+    if (error) {
+      showToast('Could not clear notification.', 'error')
+      return
+    }
+    setNotifications((prev) => prev.filter((n) => n.id !== notifId))
+    showToast('Notification cleared.', 'info')
+  }
+
   const markAllRead = async () => {
     if (!supabase || !user) return
-    await supabase.from('notifications').update({ is_read: true }).eq('user_id', user.id).eq('is_read', false)
+    const { error } = await supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('user_id', user.id)
+      .eq('is_read', false)
+    if (error) {
+      showToast('Could not mark notifications as read.', 'error')
+      return
+    }
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })))
+    showToast('All notifications marked as read.', 'success')
+  }
+
+  const clearAllNotifications = async () => {
+    if (!supabase || !user || notifications.length === 0) return
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('user_id', user.id)
+    if (error) {
+      showToast('Could not clear notifications.', 'error')
+      return
+    }
+    setNotifications([])
+    showToast('All notifications cleared.', 'info')
   }
 
   return (
@@ -333,11 +395,25 @@ export function AppShell({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={handleInstallClick}
+              title="Install web application on this device (PWA)"
               className="w-full flex items-center justify-center gap-2 rounded-xl border border-[#8B5CF6]/40 bg-[#7041A5]/15 px-3 py-2 text-xs font-semibold text-[#C4A5FF] hover:bg-[#7041A5]/25 transition"
             >
               <Download className="h-4 w-4" />
-              Install LyricalChurch App
+              Install Web App (PWA)
             </button>
+          ) : null}
+
+          {!isTauriRuntime() ? (
+            <a
+              href={WINDOWS_INSTALLER_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Download standalone Windows Desktop Installer (.exe via GitHub Releases)"
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs font-semibold hover:border-[#8B5CF6] transition"
+            >
+              <Laptop className="h-4 w-4 text-[#C4A5FF]" />
+              Download Windows App (.exe)
+            </a>
           ) : null}
 
           <GuardedLink
@@ -422,17 +498,28 @@ export function AppShell({ children }: { children: ReactNode }) {
 
               {notifOpen ? (
                 <div className="absolute right-0 mt-2 w-80 max-w-[90vw] lc-card p-3 shadow-2xl z-40">
-                  <div className="flex items-center justify-between pb-2 border-b border-[var(--lc-border)]">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--lc-border)]">
                     <span className="text-xs font-semibold">Notifications</span>
-                    {unreadCount > 0 ? (
-                      <button
-                        type="button"
-                        onClick={markAllRead}
-                        className="text-[11px] text-[#C4A5FF] hover:underline"
-                      >
-                        Mark all read
-                      </button>
-                    ) : null}
+                    <div className="flex items-center gap-2.5 text-[11px]">
+                      {notifications.some((n) => !n.is_read) ? (
+                        <button
+                          type="button"
+                          onClick={() => void markAllRead()}
+                          className="text-[#C4A5FF] hover:underline font-medium"
+                        >
+                          Mark all read
+                        </button>
+                      ) : null}
+                      {notifications.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => void clearAllNotifications()}
+                          className="text-red-300 hover:underline font-medium"
+                        >
+                          Clear all
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                   <div className="max-h-72 overflow-y-auto divide-y divide-[var(--lc-border)]">
                     {syncConflicts.map((conflict) => {
@@ -479,19 +566,55 @@ export function AppShell({ children }: { children: ReactNode }) {
                       </p>
                     ) : (
                       notifications.map((n) => (
-                        <div key={n.id} className="py-2.5 text-xs space-y-0.5">
-                          {n.link_url ? (
-                            <GuardedLink
-                              to={n.link_url}
-                              onClick={() => setNotifOpen(false)}
-                              className="font-medium text-[#C4A5FF] hover:underline block"
-                            >
-                              {n.title}
-                            </GuardedLink>
-                          ) : (
-                            <p className="font-medium">{n.title}</p>
+                        <div
+                          key={n.id}
+                          className={cn(
+                            'py-2.5 text-xs space-y-1 transition rounded-lg px-2 -mx-1',
+                            !n.is_read ? 'bg-[#7041A5]/12 border-l-2 border-[#8B5CF6]' : 'opacity-75'
                           )}
-                          {n.body ? <p className="text-[var(--lc-text-muted)]">{n.body}</p> : null}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                {!n.is_read ? (
+                                  <span className="h-2 w-2 rounded-full bg-[#8B5CF6] shrink-0" title="Unread" />
+                                ) : null}
+                                {n.link_url ? (
+                                  <GuardedLink
+                                    to={n.link_url}
+                                    onClick={() => {
+                                      setNotifOpen(false)
+                                    }}
+                                    className="font-semibold text-[#C4A5FF] hover:underline truncate block"
+                                  >
+                                    {n.title}
+                                  </GuardedLink>
+                                ) : (
+                                  <p className="font-semibold truncate">{n.title}</p>
+                                )}
+                              </div>
+                              {n.body ? <p className="text-[var(--lc-text-muted)] text-[11px] mt-0.5">{n.body}</p> : null}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => void markNotificationRead(n.id, !n.is_read)}
+                                title={n.is_read ? 'Mark unread' : 'Mark as read'}
+                                className="rounded border border-[var(--lc-border)] hover:border-[#8B5CF6] px-1.5 py-0.5 font-medium"
+                              >
+                                {n.is_read ? 'Unread' : 'Read'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void deleteNotification(n.id)}
+                                title="Clear notification"
+                                aria-label="Clear notification"
+                                className="p-0.5 rounded text-[var(--lc-text-muted)] hover:text-red-300"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       ))
                     )}
@@ -550,13 +673,28 @@ export function AppShell({ children }: { children: ReactNode }) {
         {/* Page Body */}
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-[1440px] w-full mx-auto">{children}</main>
 
-        {/* Global Footer & Website Rights Statement */}
-        <footer className="border-t border-[var(--lc-border)] bg-[var(--lc-surface)]/65 px-4 sm:px-6 py-4 text-[11px] text-[var(--lc-text-muted)]">
-          <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <p className="leading-relaxed">{rightsStatement}</p>
-            <div className="flex flex-wrap items-center gap-3 shrink-0 font-semibold">
+        {/* Compact Global Footer & Ownership Attribution */}
+        <footer className="border-t border-[var(--lc-border)] bg-[var(--lc-surface)]/75 px-4 sm:px-6 pt-3 pb-20 lg:pb-3 text-[11px] text-[var(--lc-text-muted)]">
+          <div className="max-w-[1440px] mx-auto flex flex-col md:flex-row md:items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug min-w-0">
+              <span className="truncate">{rightsStatement}</span>
+              <span className="hidden sm:inline text-[var(--lc-border)]">•</span>
+              <GuardedLink
+                to="/creator/ashlon-braganca"
+                className="text-[#C4A5FF] hover:underline font-semibold shrink-0"
+              >
+                Founded by @ashlon-braganca
+              </GuardedLink>
+            </div>
+            <nav aria-label="Footer links" className="flex flex-wrap items-center gap-x-3.5 gap-y-1 shrink-0 font-semibold">
               <GuardedLink to="/contact" className="text-[#C4A5FF] hover:underline">
                 Contact &amp; Leadership Tree
+              </GuardedLink>
+              <GuardedLink to="/prayers" className="hover:text-[var(--lc-text)]">
+                Prayers
+              </GuardedLink>
+              <GuardedLink to="/testimonies" className="hover:text-[var(--lc-text)]">
+                Testimonies
               </GuardedLink>
               <GuardedLink to="/discover" className="hover:text-[var(--lc-text)]">
                 Discover
@@ -564,7 +702,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <GuardedLink to="/songs" className="hover:text-[var(--lc-text)]">
                 Song Library
               </GuardedLink>
-            </div>
+            </nav>
           </div>
         </footer>
       </div>

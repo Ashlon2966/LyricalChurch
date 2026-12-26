@@ -1,5 +1,5 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import {
   Bell,
   BookOpen,
@@ -15,6 +15,7 @@ import {
   Upload,
   UserCircle2,
 } from 'lucide-react'
+import { DesktopUpdaterCard } from '../components/desktop/DesktopUpdaterCard'
 import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../contexts/ThemeContext'
 import { useToast } from '../contexts/ToastContext'
@@ -28,6 +29,18 @@ import {
   getBibleLocalKV,
   setBibleLocalKV,
 } from '../services/localCache'
+import {
+  clearAllGoogleDriveTokens,
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  downloadDriveBackupContent,
+  getDriveConnectionState,
+  isGoogleDriveConfigured,
+  listDriveBackups,
+  uploadBackupToDrive,
+  type DriveConnectionState,
+  type DriveVideoItem,
+} from '../lib/googleDrive'
 import { appSyncCoordinator, type SyncSnapshot } from '../services/syncEngine'
 import type { AspectRatioPreset, NotificationPreferences, ThemeMode } from '../types/database'
 
@@ -54,6 +67,16 @@ export function SettingsPage() {
   const { user, profile, isSuspended, loading, updateProfile } = useAuth()
   const { theme, setTheme } = useTheme()
   const { showToast } = useToast()
+  const location = useLocation()
+
+  useEffect(() => {
+    const hashId = location.hash?.replace(/^#/, '')
+    if (!hashId) return
+    const el = document.getElementById(hashId)
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [location.hash])
 
   const [preferredLanguage, setPreferredLanguage] = useState('English')
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(DEFAULT_NOTIF_PREFS)
@@ -63,6 +86,9 @@ export function SettingsPage() {
   const [savingPrefs, setSavingPrefs] = useState(false)
   const [exportingData, setExportingData] = useState(false)
   const [importingData, setImportingData] = useState(false)
+  const [driveState, setDriveState] = useState<DriveConnectionState>(() => getDriveConnectionState(user?.id))
+  const [driveBackups, setDriveBackups] = useState<DriveVideoItem[]>([])
+  const [driveBusy, setDriveBusy] = useState(false)
   const [storageStats, setStorageStats] = useState<{ usedMB: number; quotaMB: number } | null>(null)
   const [syncState, setSyncState] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
   const runtimeKind = getAppRuntime()
@@ -199,6 +225,88 @@ export function SettingsPage() {
     }
   }
 
+  const handleDriveBackup = async () => {
+    if (!user?.id || driveBusy) return
+    setDriveBusy(true)
+    try {
+      let curState = getDriveConnectionState(user.id)
+      if (curState.status !== 'connected') {
+        curState = await connectGoogleDrive(user.id)
+        setDriveState(curState)
+        if (curState.status !== 'connected') {
+          showToast(curState.errorMessage || 'Google Drive connection not available.', 'info')
+          return
+        }
+      }
+      const payload = await exportFullUserBackupPayload({
+        userId: user.id,
+        profile: (profile as unknown as Record<string, unknown> | null) ?? null,
+        appSettings: uiPrefs as unknown as Record<string, unknown>,
+      })
+      const filename = `lyricalchurch-backup-${new Date().toISOString().slice(0, 10)}.json`
+      const up = await uploadBackupToDrive(user.id, filename, JSON.stringify(payload, null, 2))
+      setDriveState((prev) => ({ ...prev, status: up.status, errorMessage: up.error }))
+      if (up.file) {
+        showToast(`Saved "${up.file.name}" securely to your Google Drive.`, 'success')
+        const listed = await listDriveBackups(user.id)
+        setDriveBackups(listed.files)
+      } else {
+        showToast(up.error || 'Could not upload Google Drive backup.', 'error')
+      }
+    } finally {
+      setDriveBusy(false)
+    }
+  }
+
+  const handleListDriveBackups = async () => {
+    if (!user?.id || driveBusy) return
+    setDriveBusy(true)
+    try {
+      let curState = getDriveConnectionState(user.id)
+      if (curState.status !== 'connected') {
+        curState = await connectGoogleDrive(user.id)
+        setDriveState(curState)
+        if (curState.status !== 'connected') {
+          showToast(curState.errorMessage || 'Google Drive connection required.', 'info')
+          return
+        }
+      }
+      const listed = await listDriveBackups(user.id)
+      setDriveState((prev) => ({ ...prev, status: listed.status, errorMessage: listed.error }))
+      setDriveBackups(listed.files)
+      if (listed.error) showToast(listed.error, 'error')
+      else if (listed.files.length === 0) showToast('No LyricalChurch backups found in Google Drive yet.', 'info')
+    } finally {
+      setDriveBusy(false)
+    }
+  }
+
+  const handleRestoreDriveBackup = async (file: DriveVideoItem) => {
+    if (!user?.id || driveBusy) return
+    setDriveBusy(true)
+    try {
+      const dl = await downloadDriveBackupContent(user.id, file.id)
+      setDriveState((prev) => ({ ...prev, status: dl.status, errorMessage: dl.error }))
+      if (!dl.json) {
+        showToast(dl.error || 'Could not download backup from Google Drive.', 'error')
+        return
+      }
+      const res = await importUserBackupPayload(dl.json, user.id)
+      if (!res.ok || !res.summary) {
+        showToast(res.error || 'Backup file validation failed.', 'error')
+        return
+      }
+      const s = res.summary
+      showToast(
+        `Restored from "${file.name}": ${s.decksImported} decks, ${s.notesImported} notes, ${s.journalsImported} journals, ${s.songsImported} songs.`,
+        'success'
+      )
+      void estimateCacheUsageMB().then(setStorageStats)
+    } finally {
+      setDriveBusy(false)
+    }
+  }
+
   const handleRefreshAppCache = async () => {
     if ('serviceWorker' in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations()
@@ -233,7 +341,7 @@ export function SettingsPage() {
 
       <form onSubmit={handleSaveSettings} className="space-y-6">
         {/* Appearance & Language */}
-        <section className="lc-card p-6 space-y-5">
+        <section id="appearance" className="lc-card p-6 space-y-5 scroll-mt-24">
           <h2 className="font-bold text-base flex items-center gap-2">
             <Sliders className="h-4 w-4 text-[#8B5CF6]" />
             Appearance & Language
@@ -347,7 +455,7 @@ export function SettingsPage() {
         </section>
 
         {/* Notifications */}
-        <section className="lc-card p-6 space-y-4">
+        <section id="notifications" className="lc-card p-6 space-y-4 scroll-mt-24">
           <h2 className="font-bold text-base flex items-center gap-2">
             <Bell className="h-4 w-4 text-[#8B5CF6]" />
             Notification Preferences
@@ -406,7 +514,7 @@ export function SettingsPage() {
       </form>
 
       {/* Offline Storage, Cloud Sync & Backup */}
-      <section className="lc-card p-6 space-y-4">
+      <section id="sync" className="lc-card p-6 space-y-4 scroll-mt-24">
         <h2 className="font-bold text-base flex items-center gap-2">
           <HardDrive className="h-4 w-4 text-[#8B5CF6]" />
           Offline Storage & Cloud Synchronization
@@ -508,7 +616,93 @@ export function SettingsPage() {
             </button>
           ) : null}
         </div>
+
+        {/* Google Drive Personal Cloud Backup & Restore (minimal drive.file scope) */}
+        <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-semibold text-[var(--lc-text)]">Google Drive Backup &amp; Restore</p>
+              <p className="text-[11px] text-[var(--lc-text-muted)]">
+                Stores your sanitized JSON backup privately in your own Google Drive (<code>drive.file</code> scope, tokens excluded).
+              </p>
+            </div>
+            <span className="rounded-full bg-[var(--lc-surface-hover)] border border-[var(--lc-border)] px-2.5 py-0.5 text-[10px] font-semibold uppercase">
+              {driveState.status.replace('_', ' ')}
+            </span>
+          </div>
+
+          {!isGoogleDriveConfigured() ? (
+            <p className="text-[11px] text-amber-300">
+              Google Drive OAuth Client ID (<code>VITE_GOOGLE_CLIENT_ID</code>) is not configured in this build. Use local JSON Export/Import above, or add your Web Client ID per <code>docs/GOOGLE_DRIVE_SETUP.md</code>.
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={driveBusy}
+                onClick={() => void handleDriveBackup()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3.5 py-2 font-semibold disabled:opacity-50"
+              >
+                {driveBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                Backup to Google Drive
+              </button>
+              <button
+                type="button"
+                disabled={driveBusy}
+                onClick={() => void handleListDriveBackups()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] px-3.5 py-2 font-semibold disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                Restore from Google Drive
+              </button>
+              {driveState.status === 'connected' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDriveState(disconnectGoogleDrive(user.id))
+                    clearAllGoogleDriveTokens()
+                    setDriveBackups([])
+                    showToast('Disconnected Google Drive session.', 'info')
+                  }}
+                  className="rounded-xl border border-red-500/35 text-red-300 px-3 py-2 font-semibold"
+                >
+                  Disconnect Drive
+                </button>
+              ) : null}
+            </div>
+          )}
+
+          {driveBackups.length > 0 ? (
+            <div className="space-y-1.5 pt-2 border-t border-[var(--lc-border)] max-h-40 overflow-y-auto">
+              {driveBackups.map((bk) => (
+                <div
+                  key={bk.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold truncate">{bk.name}</p>
+                    {bk.modifiedTime ? (
+                      <p className="text-[10px] text-[var(--lc-text-muted)]">
+                        {new Date(bk.modifiedTime).toLocaleString()}
+                      </p>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={driveBusy}
+                    onClick={() => void handleRestoreDriveBackup(bk)}
+                    className="rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-2.5 py-1 text-[11px] font-semibold shrink-0"
+                  >
+                    Restore
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
       </section>
+
+      <DesktopUpdaterCard />
     </div>
   )
 }

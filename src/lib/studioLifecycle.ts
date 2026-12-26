@@ -336,7 +336,17 @@ export function shouldHandleStudioShortcut(
   return true
 }
 
-export type StudioKeyAction = 'save' | 'undo' | 'redo' | 'delete_layer' | 'escape' | 'none'
+export type StudioKeyAction =
+  | 'save'
+  | 'undo'
+  | 'redo'
+  | 'delete_layer'
+  | 'escape'
+  | 'nudge_up'
+  | 'nudge_down'
+  | 'nudge_left'
+  | 'nudge_right'
+  | 'none'
 
 export function resolveStudioKeyAction(
   event: {
@@ -386,6 +396,13 @@ export function resolveStudioKeyAction(
 
   if (!mod && !event.shiftKey && (event.key === 'Delete' || event.key === 'Backspace')) {
     return context.selectedLayerId ? 'delete_layer' : 'none'
+  }
+
+  if (!mod && context.selectedLayerId) {
+    if (event.key === 'ArrowUp') return 'nudge_up'
+    if (event.key === 'ArrowDown') return 'nudge_down'
+    if (event.key === 'ArrowLeft') return 'nudge_left'
+    if (event.key === 'ArrowRight') return 'nudge_right'
   }
 
   return 'none'

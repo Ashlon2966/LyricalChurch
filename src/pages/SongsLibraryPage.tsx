@@ -1,33 +1,44 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { ImagePlus, Loader2, Music2, Plus, Search, X } from 'lucide-react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { AlertTriangle, ChevronLeft, ChevronRight, GitBranch, ImagePlus, Loader2, Music2, Plus, X } from 'lucide-react'
 import { SongArtworkModal } from '../components/songs/SongArtworkModal'
 import { SongCard } from '../components/songs/SongCard'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
+import { SearchAutocomplete, type SearchSuggestionItem } from '../components/ui/SearchAutocomplete'
+import { SmartCombobox } from '../components/ui/SmartCombobox'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { ALL_MUSICAL_KEYS, MAJOR_KEY_OPTIONS, MINOR_KEY_OPTIONS } from '../lib/chords'
 import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
+import {
+  matchesCanonicalSongFilter,
+  type CanonicalSongEntry,
+} from '../lib/songCanonical'
+import { findDuplicateSongCandidates } from '../lib/songDuplicates'
 import { buildSongFilterParams, parseSortParam } from '../lib/songFilters'
 import { collectYouTubeThumbnailCandidates, getYouTubeThumbnailUrl } from '../lib/youtube'
 import {
+  addMusicalVersionUnified,
   createSongUnified,
-  listSongsUnified,
+  listCanonicalSongsUnified,
   sortSongsList,
   uploadSongCoverImage,
   type SongSortMode,
 } from '../services/songStore'
-import type { PublicCreatorProfile, Song } from '../types/database'
+import type { PublicCreatorProfile } from '../types/database'
+
+const PAGE_SIZE = 24
 
 export function SongsLibraryPage() {
-  const { user } = useAuth()
+  const { user, isPlatformAdmin } = useAuth()
   const { showToast } = useToast()
   const songUserId = user?.id
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  const [songs, setSongs] = useState<Song[]>([])
+  const [canonicalEntries, setCanonicalEntries] = useState<CanonicalSongEntry[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -35,10 +46,17 @@ export function SongsLibraryPage() {
   const [language, setLanguage] = useState(() => searchParams.get('lang') || 'All')
   const [category, setCategory] = useState(() => searchParams.get('cat') || 'All')
   const [keyFilter, setKeyFilter] = useState(() => searchParams.get('key') || 'All')
-  const [libraryScope, setLibraryScope] = useState<'public' | 'mine' | 'all'>('public')
+  const [tempoRange, setTempoRange] = useState<'all' | 'slow' | 'medium' | 'fast'>('all')
+  const [page, setPage] = useState(1)
+  const [libraryScope, setLibraryScope] = useState<'public' | 'mine' | 'all'>(() => {
+    const scopeParam = searchParams.get('scope')
+    return scopeParam === 'mine' || scopeParam === 'all' ? scopeParam : 'public'
+  })
   const [sort, setSort] = useState<SongSortMode>(() => parseSortParam(searchParams.get('sort')))
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [attachCanonicalTarget, setAttachCanonicalTarget] = useState<CanonicalSongEntry | null>(null)
+  const [newVersionLabel, setNewVersionLabel] = useState('')
   const [newTitle, setNewTitle] = useState('')
   const [newArtist, setNewArtist] = useState('')
   const [newBand, setNewBand] = useState('')
@@ -64,9 +82,11 @@ export function SongsLibraryPage() {
     setLoading(true)
     setError(null)
     try {
-      const list = await listSongsUnified(songUserId)
-      setSongs(list)
-      const creatorIds = list.map((s) => s.created_by).filter((id): id is string => Boolean(id))
+      const entries = await listCanonicalSongsUnified(songUserId)
+      setCanonicalEntries(entries)
+      const creatorIds = entries
+        .map((e) => e.canonicalSong.created_by)
+        .filter((id): id is string => Boolean(id))
       if (creatorIds.length > 0) {
         void fetchPublicCreatorsMap(creatorIds).then(setCreatorsMap)
       }
@@ -81,61 +101,148 @@ export function SongsLibraryPage() {
     void fetchSongs()
   }, [fetchSongs])
 
+  const canonicalSongs = useMemo(
+    () => canonicalEntries.map((e) => e.canonicalSong),
+    [canonicalEntries]
+  )
+
   const privateCount = useMemo(
     () =>
-      songs.filter(
-        (s) =>
-          Boolean(songUserId && s.created_by === songUserId) &&
-          (s.is_public === false || s.moderation_status === 'unpublished')
-      ).length,
-    [songs, songUserId]
+      canonicalEntries.filter(({ canonicalSong: s, versions }) => {
+        if (!songUserId) return false
+        const canonPriv =
+          s.created_by === songUserId && (s.is_public === false || s.moderation_status === 'unpublished')
+        const hasPrivVer = versions.some(
+          (v) => v.createdBy === songUserId && (v.isPublic === false || v.moderationStatus === 'unpublished')
+        )
+        return canonPriv || hasPrivVer
+      }).length,
+    [canonicalEntries, songUserId]
   )
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    const matches = songs.filter((s) => {
-      const isPrivateCopy = s.is_public === false || s.moderation_status === 'unpublished'
-      if (libraryScope === 'public' && isPrivateCopy) return false
-      if (libraryScope === 'mine') {
-        if (!songUserId || s.created_by !== songUserId || !isPrivateCopy) return false
-      }
-      if (language !== 'All' && s.language !== language) return false
-      if (category !== 'All' && s.category_name !== category) return false
-      if (keyFilter !== 'All' && s.original_key !== keyFilter) return false
-      if (!q) return true
-      return (
-        s.title.toLowerCase().includes(q) ||
-        s.artist_name.toLowerCase().includes(q) ||
-        s.worship_band.toLowerCase().includes(q) ||
-        s.bible_references.toLowerCase().includes(q) ||
-        s.category_name.toLowerCase().includes(q)
+    const matchedRows: Array<{ entry: CanonicalSongEntry; matchedVersionId: string }> = []
+    for (const entry of canonicalEntries) {
+      const s = entry.canonicalSong
+      const hasPublicVersion =
+        s.is_public !== false && (!s.moderation_status || s.moderation_status === 'published')
+      const hasPrivateForUser = Boolean(
+        songUserId &&
+          ((s.created_by === songUserId && !hasPublicVersion) ||
+            entry.versions.some(
+              (v) => v.createdBy === songUserId && (!v.isPublic || v.moderationStatus === 'unpublished')
+            ))
       )
-    })
-    return sortSongsList(matches, sort)
-  }, [songs, libraryScope, songUserId, query, language, category, keyFilter, sort])
+      if (libraryScope === 'public' && !hasPublicVersion) continue
+      if (libraryScope === 'mine' && !hasPrivateForUser) continue
+
+      const res = matchesCanonicalSongFilter(entry, {
+        query,
+        key: keyFilter,
+        language,
+        category,
+        tempoRange,
+      })
+      if (res.matched) {
+        matchedRows.push({ entry, matchedVersionId: res.matchedVersion.id })
+      }
+    }
+
+    const sortedSongs = sortSongsList(
+      matchedRows.map((m) => m.entry.canonicalSong),
+      sort
+    )
+    const rowById = new Map(matchedRows.map((m) => [m.entry.canonicalSong.id, m]))
+    return sortedSongs
+      .map((s) => rowById.get(s.id))
+      .filter((m): m is { entry: CanonicalSongEntry; matchedVersionId: string } => Boolean(m))
+  }, [canonicalEntries, libraryScope, songUserId, query, language, category, keyFilter, tempoRange, sort])
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const safePage = Math.min(page, totalPages)
+  const paginated = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage]
+  )
 
   const categories = useMemo(
-    () => ['All', ...Array.from(new Set(songs.map((s) => s.category_name).filter(Boolean)))],
-    [songs]
+    () => ['All', ...Array.from(new Set(canonicalSongs.map((s) => s.category_name).filter(Boolean)))],
+    [canonicalSongs]
   )
   const languages = useMemo(
-    () => ['All', ...Array.from(new Set(songs.map((s) => s.language).filter(Boolean)))],
-    [songs]
+    () =>
+      [
+        'All',
+        ...Array.from(
+          new Set(canonicalEntries.flatMap((e) => e.versions.map((v) => v.language)).filter(Boolean))
+        ),
+      ],
+    [canonicalEntries]
+  )
+
+  const duplicateCandidates = useMemo(
+    () =>
+      createOpen
+        ? findDuplicateSongCandidates({ title: newTitle, artist_name: newArtist || newBand }, canonicalSongs)
+        : [],
+    [createOpen, newTitle, newArtist, newBand, canonicalSongs]
   )
 
   const handleCreateSong = async (e: FormEvent) => {
     e.preventDefault()
     if (creating) return
-    const titleCheck = validateRequiredText(newTitle, 'Song title', { minLength: 1, maxLength: 160 })
-    if (!titleCheck.ok) {
-      const msg = titleCheck.error || 'Song title is required.'
+    const bpmCheck = validateNumericRange(newBpm, 'Tempo (BPM)', 20, 300, { optional: true })
+    if (!bpmCheck.ok) {
+      const msg = bpmCheck.error || 'Tempo (BPM) must be between 20 and 300.'
       setCreateError(msg)
       showToast(msg, 'error')
       return
     }
-    const bpmCheck = validateNumericRange(newBpm, 'Tempo (BPM)', 20, 300, { optional: true })
-    if (!bpmCheck.ok) {
-      const msg = bpmCheck.error || 'Tempo (BPM) must be between 20 and 300.'
+
+    if (attachCanonicalTarget) {
+      if (!user?.id) {
+        showToast('Sign in required to add a musical version.', 'error')
+        return
+      }
+      setCreating(true)
+      setCreateError(null)
+      try {
+        const targetCanon = attachCanonicalTarget.canonicalSong
+        const canPublishDirectly = Boolean(isPlatformAdmin || targetCanon.created_by === user.id)
+        const createdVer = await addMusicalVersionUnified({
+          canonicalSong: targetCanon,
+          versionLabel: newVersionLabel.trim() || `Key ${newKey}${bpmCheck.value ? ` · ${bpmCheck.value} BPM` : ''}`,
+          musicalKey: newKey,
+          tempoBpm: bpmCheck.value,
+          timeSignature: newTimeSig,
+          language: newLanguage,
+          lyricsText: newLyricsText,
+          chordProText: newChordProText,
+          existingVersions: attachCanonicalTarget.versions,
+          userId: user.id,
+          isPublic: canPublishDirectly,
+        })
+        await fetchSongs()
+        setCreateOpen(false)
+        setAttachCanonicalTarget(null)
+        setNewVersionLabel('')
+        setNewLyricsText('')
+        setNewChordProText('')
+        showToast(`Added musical version to "${attachCanonicalTarget.canonicalSong.title}".`, 'success')
+        navigate(`/songs/${attachCanonicalTarget.canonicalSong.slug}?version=${encodeURIComponent(createdVer.id)}`)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not add musical version.'
+        setCreateError(msg)
+        showToast(msg, 'error')
+      } finally {
+        setCreating(false)
+      }
+      return
+    }
+
+    const titleCheck = validateRequiredText(newTitle, 'Song title', { minLength: 1, maxLength: 160 })
+    if (!titleCheck.ok) {
+      const msg = titleCheck.error || 'Song title is required.'
       setCreateError(msg)
       showToast(msg, 'error')
       return
@@ -163,10 +270,9 @@ export function SongsLibraryPage() {
         },
         user?.id
       )
-      let finalCreated = created
       if (newCoverFile && user?.id) {
         try {
-          finalCreated = await uploadSongCoverImage(created, newCoverFile, user.id, newCoverAttribution)
+          await uploadSongCoverImage(created, newCoverFile, user.id, newCoverAttribution)
         } catch (coverErr) {
           showToast(
             coverErr instanceof Error
@@ -176,7 +282,7 @@ export function SongsLibraryPage() {
           )
         }
       }
-      setSongs((prev) => [finalCreated, ...prev])
+      await fetchSongs()
       setCreateOpen(false)
       setNewTitle('')
       setNewArtist('')
@@ -190,8 +296,8 @@ export function SongsLibraryPage() {
       setNewCoverFile(null)
       setNewCoverPreviewDataUrl('')
       setYtThumbPromptUrl(null)
-      showToast(`Song "${finalCreated.title}" created.`, 'success')
-      navigate(`/songs/${finalCreated.slug}`)
+      showToast(`Song "${created.title}" created.`, 'success')
+      navigate(`/songs/${created.slug}`)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not create song.'
       setCreateError(msg)
@@ -207,13 +313,17 @@ export function SongsLibraryPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Worship Song Library</h1>
           <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-            Add Christian worship songs, lyrics, chords, musical keys, and YouTube references ({songs.length} songs).
+            Canonical worship songs with selectable musical keys, BPMs, lyrics, and chords ({canonicalEntries.length} canonical songs).
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => setCreateOpen(true)}
+          onClick={() => {
+            setAttachCanonicalTarget(null)
+            setCreateError(null)
+            setCreateOpen(true)
+          }}
           className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2.5 text-xs font-semibold shadow-md self-start"
         >
           <Plus className="h-4 w-4" />
@@ -226,7 +336,10 @@ export function SongsLibraryPage() {
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <button
             type="button"
-            onClick={() => setLibraryScope('public')}
+            onClick={() => {
+              setLibraryScope('public')
+              setPage(1)
+            }}
             className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
               libraryScope === 'public'
                 ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
@@ -237,7 +350,10 @@ export function SongsLibraryPage() {
           </button>
           <button
             type="button"
-            onClick={() => setLibraryScope('mine')}
+            onClick={() => {
+              setLibraryScope('mine')
+              setPage(1)
+            }}
             className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
               libraryScope === 'mine'
                 ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
@@ -248,38 +364,55 @@ export function SongsLibraryPage() {
           </button>
           <button
             type="button"
-            onClick={() => setLibraryScope('all')}
+            onClick={() => {
+              setLibraryScope('all')
+              setPage(1)
+            }}
             className={`rounded-xl px-3.5 py-2 font-semibold border transition ${
               libraryScope === 'all'
                 ? 'bg-[#7041A5] text-white border-[#8B5CF6]'
                 : 'border-[var(--lc-border)] hover:border-[#8B5CF6]/50 text-[var(--lc-text-muted)]'
             }`}
           >
-            All Accessible ({songs.length})
+            All Accessible ({canonicalEntries.length})
           </button>
         </div>
       ) : null}
 
-      <div className="lc-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-        <div className="lg:col-span-2 relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => {
-              const nextQ = e.target.value
-              setQuery(nextQ)
-              setSearchParams(buildSongFilterParams(searchParams, { q: nextQ }), { replace: true })
-            }}
-            placeholder="Filter by title, artist, Bible ref..."
-            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2 text-xs"
-          />
-        </div>
+      <div className="lc-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
+        <SearchAutocomplete
+          className="lg:col-span-2"
+          ariaLabel="Search worship songs"
+          value={query}
+          onChange={(nextQ) => {
+            setQuery(nextQ)
+            setPage(1)
+            setSearchParams(buildSongFilterParams(searchParams, { q: nextQ }), { replace: true })
+          }}
+          suggestions={canonicalEntries.map((entry): SearchSuggestionItem => ({
+            id: entry.canonicalSong.slug || entry.canonicalSong.id,
+            label: entry.canonicalSong.title,
+            sublabel: `${entry.canonicalSong.artist_name} • ${entry.versions.map((v) => v.musicalKey).join(', ')}`,
+            badge: entry.canonicalSong.language,
+            keywords: `${entry.canonicalSong.category_name} ${entry.canonicalSong.bible_references}`,
+          }))}
+          onSelectSuggestion={(item) => navigate(`/songs/${encodeURIComponent(item.id)}`)}
+          emptySuggestionText="No songs found in the library."
+          emptyActionLabel="Add Missing Song"
+          onEmptyAction={(missingTitle) => {
+            setAttachCanonicalTarget(null)
+            setNewTitle(missingTitle)
+            setCreateOpen(true)
+          }}
+          inputClassName="py-2 text-xs"
+          placeholder="Search title, artist, key, BPM, Bible ref..."
+        />
         <select
           aria-label="Filter language"
           value={language}
           onChange={(e) => {
             setLanguage(e.target.value)
+            setPage(1)
             setSearchParams(buildSongFilterParams(searchParams, { lang: e.target.value }), { replace: true })
           }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
@@ -295,6 +428,7 @@ export function SongsLibraryPage() {
           value={category}
           onChange={(e) => {
             setCategory(e.target.value)
+            setPage(1)
             setSearchParams(buildSongFilterParams(searchParams, { cat: e.target.value }), { replace: true })
           }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
@@ -310,6 +444,7 @@ export function SongsLibraryPage() {
           value={keyFilter}
           onChange={(e) => {
             setKeyFilter(e.target.value)
+            setPage(1)
             setSearchParams(buildSongFilterParams(searchParams, { key: e.target.value }), { replace: true })
           }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
@@ -321,11 +456,26 @@ export function SongsLibraryPage() {
           ))}
         </select>
         <select
+          aria-label="Filter BPM tempo"
+          value={tempoRange}
+          onChange={(e) => {
+            setTempoRange(e.target.value as 'all' | 'slow' | 'medium' | 'fast')
+            setPage(1)
+          }}
+          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
+        >
+          <option value="all">All Tempos (BPM)</option>
+          <option value="slow">Slow (&lt; 70 BPM)</option>
+          <option value="medium">Medium (70–95 BPM)</option>
+          <option value="fast">Upbeat (96+ BPM)</option>
+        </select>
+        <select
           aria-label="Sort songs"
           value={sort}
           onChange={(e) => {
             const nextSort = e.target.value as SongSortMode
             setSort(nextSort)
+            setPage(1)
             setSearchParams(buildSongFilterParams(searchParams, { sort: nextSort }), { replace: true })
           }}
           className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
@@ -345,19 +495,69 @@ export function SongsLibraryPage() {
       ) : filtered.length === 0 ? (
         <EmptyState
           icon={<Music2 className="h-6 w-6" />}
-          title="No songs found"
-          description="Try clearing your search filters, or add a new Christian worship song above."
+          title="No songs found in the library."
+          description="Try clearing your search filters, or add this Christian worship song to the library."
+          action={
+            user ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setAttachCanonicalTarget(null)
+                  setNewTitle(query.trim())
+                  setCreateOpen(true)
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Worship Song
+              </button>
+            ) : undefined
+          }
         />
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filtered.map((song, idx) => (
-            <SongCard
-              key={song.id}
-              song={song}
-              index={idx}
-              creator={song.created_by ? creatorsMap[song.created_by] : undefined}
-            />
-          ))}
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+            {paginated.map(({ entry, matchedVersionId }, idx) => (
+              <SongCard
+                key={entry.canonicalSong.id}
+                song={entry.canonicalSong}
+                index={idx}
+                creator={entry.canonicalSong.created_by ? creatorsMap[entry.canonicalSong.created_by] : undefined}
+                versions={entry.versions}
+                initialVersionId={matchedVersionId}
+                canonicalSlug={entry.canonicalSong.slug}
+              />
+            ))}
+          </div>
+
+          {totalPages > 1 ? (
+            <div className="flex items-center justify-between gap-3 pt-2 text-xs">
+              <span className="text-[var(--lc-text-muted)]">
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of{' '}
+                {filtered.length} canonical songs
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-3 py-1.5 font-semibold disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> Prev
+                </button>
+                <span className="font-semibold">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-3 py-1.5 font-semibold disabled:opacity-40"
+                >
+                  Next <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -403,6 +603,91 @@ export function SongsLibraryPage() {
                   />
                 </div>
               </div>
+
+              {attachCanonicalTarget ? (
+                <div className="rounded-xl border border-[#8B5CF6]/55 bg-[#7041A5]/15 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="space-y-0.5">
+                    <p className="font-bold text-[#E2D4FF] flex items-center gap-1.5">
+                      <GitBranch className="h-3.5 w-3.5" />
+                      Adding Musical Version to Canonical Song: {attachCanonicalTarget.canonicalSong.title}
+                    </p>
+                    <p className="text-[11px] text-[var(--lc-text-muted)]">
+                      No duplicate card will be created — this key/BPM/chords setup attaches cleanly to the existing song.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAttachCanonicalTarget(null)}
+                    className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1 text-[11px] font-semibold"
+                  >
+                    Create Separate Song Instead
+                  </button>
+                </div>
+              ) : null}
+
+              {attachCanonicalTarget ? (
+                <div className="space-y-1">
+                  <label className="font-medium">Version Label (optional)</label>
+                  <input
+                    value={newVersionLabel}
+                    onChange={(e) => setNewVersionLabel(e.target.value)}
+                    placeholder={`e.g. Key ${newKey} • ${newBpm || '72'} BPM or Acoustic Live`}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+                  />
+                </div>
+              ) : null}
+
+              {!attachCanonicalTarget && duplicateCandidates.length > 0 ? (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs">
+                  <div className="flex items-start gap-2 text-amber-200 font-semibold">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
+                    <span>
+                      Matching canonical song{duplicateCandidates.length > 1 ? 's' : ''} already exist{duplicateCandidates.length === 1 ? 's' : ''}. Add this as a Musical Version instead of creating a duplicate card:
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {duplicateCandidates.map((m) => {
+                      const entry = canonicalEntries.find((e) => e.canonicalSong.id === m.song.id) ?? null
+                      return (
+                        <div
+                          key={m.song.id}
+                          className="rounded-lg border border-amber-500/25 bg-black/25 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-white truncate">
+                              {m.song.title} • {entry ? `${entry.versions.length} version(s)` : `Key ${m.song.original_key || 'C'}`}
+                            </p>
+                            <p className="text-[11px] text-amber-100/80 truncate">
+                              {m.song.artist_name || 'Catalog'} — {m.reason}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {entry ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAttachCanonicalTarget(entry)
+                                  setNewVersionLabel(`Key ${newKey}${newBpm ? ` · ${newBpm} BPM` : ''}`)
+                                }}
+                                className="rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                + Add as Musical Version
+                              </button>
+                            ) : null}
+                            <Link
+                              to={`/songs/${m.song.slug}`}
+                              onClick={() => setCreateOpen(false)}
+                              className="rounded-lg border border-amber-400/40 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20"
+                            >
+                              Inspect
+                            </Link>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                 <div className="space-y-1">
@@ -455,35 +740,35 @@ export function SongsLibraryPage() {
                 </div>
                 <div className="space-y-1">
                   <label className="font-medium">Language</label>
-                  <select
+                  <SmartCombobox
+                    id="song-create-lang"
+                    ariaLabel="Song language"
                     value={newLanguage}
-                    onChange={(e) => setNewLanguage(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
-                  >
-                    {['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'Other'].map(
-                      (l) => (
-                        <option key={l} value={l}>
-                          {l}
-                        </option>
-                      )
-                    )}
-                  </select>
+                    onChange={setNewLanguage}
+                    options={['English', 'Hindi', 'Konkani', 'Marathi', 'Spanish', 'Portuguese', 'French', 'Tamil', 'Malayalam']}
+                    placeholder="Select or enter language..."
+                    inputClassName="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2 text-xs"
+                  />
                 </div>
                 <div className="space-y-1">
                   <label className="font-medium">Category</label>
-                  <select
+                  <SmartCombobox
+                    id="song-create-cat"
+                    ariaLabel="Song category"
                     value={newCategory}
-                    onChange={(e) => setNewCategory(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-2"
-                  >
-                    <option>Contemporary Worship</option>
-                    <option>Praise & Celebration</option>
-                    <option>Adoration & Reflection</option>
-                    <option>Gospel Anthem</option>
-                    <option>Traditional Hymn</option>
-                    <option>Modern Hymn</option>
-                    <option>Liturgical & Mass</option>
-                  </select>
+                    onChange={setNewCategory}
+                    options={[
+                      'Contemporary Worship',
+                      'Praise & Celebration',
+                      'Adoration & Reflection',
+                      'Gospel Anthem',
+                      'Traditional Hymn',
+                      'Modern Hymn',
+                      'Liturgical & Mass',
+                    ]}
+                    placeholder="Select or enter category..."
+                    inputClassName="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2 text-xs"
+                  />
                 </div>
               </div>
 
@@ -594,8 +879,8 @@ export function SongsLibraryPage() {
                       ))}
                     </div>
                   </div>
-                  <textarea
-                    rows={5}
+                  <AutoResizeTextarea
+                    minRows={5}
                     value={newLyricsText}
                     onChange={(e) => setNewLyricsText(e.target.value)}
                     placeholder={`[Intro]\n(Instrumental cues)\n\n[Verse 1]\nEnter worship lyrics...\n\n[Chorus]\n...`}
@@ -604,8 +889,8 @@ export function SongsLibraryPage() {
                 </div>
                 <div className="space-y-1">
                   <label className="font-medium">Chords (ChordPro format: [G]Word [C]Word)</label>
-                  <textarea
-                    rows={5}
+                  <AutoResizeTextarea
+                    minRows={5}
                     value={newChordProText}
                     onChange={(e) => setNewChordProText(e.target.value)}
                     placeholder={`[G]Amazing [C]grace how [D]sweet`}
@@ -659,7 +944,7 @@ export function SongsLibraryPage() {
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-5 py-2 font-semibold"
                 >
                   {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                  Create Song & Open Page
+                  {attachCanonicalTarget ? 'Save Musical Version to Song' : 'Create Song & Open Page'}
                 </button>
               </div>
             </form>

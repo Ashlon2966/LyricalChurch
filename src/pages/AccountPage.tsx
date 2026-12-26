@@ -2,6 +2,8 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Camera,
   CheckCircle2,
   ExternalLink,
@@ -11,16 +13,20 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Music2,
   Plus,
+  Presentation,
   Save,
   Settings,
   Shield,
   ShieldAlert,
+  Sparkles,
   Trash2,
   UserCircle2,
 } from 'lucide-react'
 import { BibleProgressSection } from '../components/bible/BibleProgressSection'
 import { ImageCropperModal } from '../components/media/ImageCropperModal'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import {
@@ -30,19 +36,27 @@ import {
   type BibleProfileSummary,
 } from '../lib/bibleProgress'
 import { validateEmailChangeInputs, validatePasswordPair } from '../lib/formValidation'
+import { DEFAULT_PLATFORM_MINISTRIES, type PlatformMinistryConfig } from '../lib/plannerConfig'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
-import { DEFAULT_MINISTRIES } from '../lib/utils'
+import { suggestUsernameCandidates, validateUsernameFormat } from '../lib/username'
+import { fetchConfiguredMinistries } from '../services/platformConfigService'
+import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache'
 import {
+  checkUsernameAvailability,
+  fetchCreatorPublicContent,
   fetchOwnCreatorContacts,
   INTERNATIONAL_PHONE_CODES,
   saveOwnCreatorContacts,
+  type CreatorPublicContent,
+  type CreatorShowcaseIds,
 } from '../services/communityStore'
 import type { CreatorContacts } from '../types/database'
 
-type AccountSection = 'profile' | 'contacts' | 'security'
+type AccountSection = 'profile' | 'showcase' | 'contacts' | 'security'
 
 const ACCOUNT_SECTIONS: Array<{ id: AccountSection; label: string }> = [
   { id: 'profile', label: 'Profile & Visibility' },
+  { id: 'showcase', label: 'Top 9 Showcase' },
   { id: 'contacts', label: 'Creator Contacts' },
   { id: 'security', label: 'Account Security' },
 ]
@@ -64,7 +78,9 @@ export function AccountPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawSection = searchParams.get('section')
   const activeSection: AccountSection =
-    rawSection === 'security' || rawSection === 'contacts' ? rawSection : 'profile'
+    rawSection === 'security' || rawSection === 'contacts' || rawSection === 'showcase'
+      ? rawSection
+      : 'profile'
 
   const [fullName, setFullName] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -74,9 +90,19 @@ export function AccountPage() {
   const [roleTitle, setRoleTitle] = useState('')
   const [bio, setBio] = useState('')
   const [ministryInterests, setMinistryInterests] = useState<string[]>([])
+  const [configuredMinistries, setConfiguredMinistries] = useState<PlatformMinistryConfig[]>(DEFAULT_PLATFORM_MINISTRIES)
   const [isPublic, setIsPublic] = useState(true)
   const [shareBibleProgress, setShareBibleProgress] = useState(false)
   const [bibleSummary, setBibleSummary] = useState<BibleProfileSummary | null>(null)
+  const [ownPublicContent, setOwnPublicContent] = useState<CreatorPublicContent>({
+    songs: [],
+    templates: [],
+    quotes: [],
+    presentations: [],
+  })
+  const [showcaseSongIds, setShowcaseSongIds] = useState<string[]>([])
+  const [showcasePresIds, setShowcasePresIds] = useState<string[]>([])
+  const [savingShowcase, setSavingShowcase] = useState(false)
 
   const [contacts, setContacts] = useState<CreatorContacts>({
     phone_country_code: '+1',
@@ -104,10 +130,17 @@ export function AccountPage() {
 
   const [newEmail, setNewEmail] = useState('')
   const [confirmNewEmail, setConfirmNewEmail] = useState('')
+  const [emailCurrentPassword, setEmailCurrentPassword] = useState('')
   const [emailSaving, setEmailSaving] = useState(false)
   const [pendingEmailChangeTo, setPendingEmailChangeTo] = useState<string | null>(null)
 
   const [saving, setSaving] = useState(false)
+  const [usernameStatus, setUsernameStatus] = useState<{
+    checking: boolean
+    available?: boolean
+    message?: string
+    suggestions?: string[]
+  }>({ checking: false })
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
   const [avatarCropFile, setAvatarCropFile] = useState<File | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
@@ -141,22 +174,44 @@ export function AccountPage() {
     if (!user?.id) return
     let active = true
     void (async () => {
-      const [loaded, sum, pref] = await Promise.all([
+      const [loaded, sum, pref, mins, pubContent, localSc] = await Promise.all([
         fetchOwnCreatorContacts(user.id),
         loadOwnBibleProfileSummary(user.id),
         loadBibleSharePreference(user.id),
+        fetchConfiguredMinistries(),
+        fetchCreatorPublicContent(user.id),
+        getBibleLocalKV<CreatorShowcaseIds>(`showcase:${user.id}`),
       ])
       if (active) {
         setContacts(loaded)
         setContactsLoaded(true)
         setBibleSummary(sum)
+        setConfiguredMinistries(mins)
+        setOwnPublicContent(pubContent)
+        setShowcaseSongIds(
+          Array.isArray(profile?.showcase_song_ids) && profile.showcase_song_ids.length > 0
+            ? profile.showcase_song_ids.slice(0, 9)
+            : (localSc?.showcase_song_ids ?? []).slice(0, 9)
+        )
+        setShowcasePresIds(
+          Array.isArray(profile?.showcase_presentation_ids) && profile.showcase_presentation_ids.length > 0
+            ? profile.showcase_presentation_ids.slice(0, 9)
+            : (localSc?.showcase_presentation_ids ?? []).slice(0, 9)
+        )
         if (profile?.share_bible_progress === undefined) {
           setShareBibleProgress(pref)
         }
       }
     })()
+    const onMinistriesUpdated = () => {
+      void fetchConfiguredMinistries().then((mins) => {
+        if (active) setConfiguredMinistries(mins)
+      })
+    }
+    window.addEventListener('lc-ministries-updated', onMinistriesUpdated)
     return () => {
       active = false
+      window.removeEventListener('lc-ministries-updated', onMinistriesUpdated)
     }
   }, [user?.id])
 
@@ -209,15 +264,28 @@ export function AccountPage() {
       showToast(msg, 'error')
       return
     }
-    const cleanUsername = username
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]/g, '')
-    if (cleanUsername && (cleanUsername.length < 3 || cleanUsername.length > 36)) {
-      const msg = 'Username must be 3–36 characters using letters, numbers, hyphens, or underscores.'
+    const userCheck = validateUsernameFormat(username)
+    if (!userCheck.ok) {
+      const msg = userCheck.error || 'Please choose a valid username.'
       setFeedback({ type: 'err', text: msg })
       showToast(msg, 'error')
       return
+    }
+    const cleanUsername = userCheck.normalized
+    if (cleanUsername) {
+      const avail = await checkUsernameAvailability(cleanUsername, user.id)
+      if (!avail.available) {
+        setUsernameStatus({
+          checking: false,
+          available: false,
+          message: avail.reason,
+          suggestions: avail.suggestions,
+        })
+        const msg = avail.reason || 'That username is already taken.'
+        setFeedback({ type: 'err', text: msg })
+        showToast(msg, 'error')
+        return
+      }
     }
 
     setSaving(true)
@@ -342,7 +410,7 @@ export function AccountPage() {
     }
     setEmailSaving(true)
     setFeedback(null)
-    const res = await requestEmailChange(check.value)
+    const res = await requestEmailChange(check.value, emailCurrentPassword)
     setEmailSaving(false)
     if (res.error) {
       setFeedback({ type: 'err', text: res.error })
@@ -352,6 +420,7 @@ export function AccountPage() {
     setPendingEmailChangeTo(check.value)
     setNewEmail('')
     setConfirmNewEmail('')
+    setEmailCurrentPassword('')
     const msg = `Confirmation email sent to ${check.value}. Your login email updates once confirmed.`
     setFeedback({ type: 'ok', text: msg })
     showToast(msg, 'info')
@@ -584,16 +653,89 @@ export function AccountPage() {
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium">Public Creator Username</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium" htmlFor="account-username">
+                    Public Creator Username
+                  </label>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const seed = displayName || fullName || user.email?.split('@')[0] || 'worshipper'
+                        const candidates = suggestUsernameCandidates(seed, 'worshipper', user.id.slice(0, 4))
+                        for (const cand of candidates) {
+                          const check = await checkUsernameAvailability(cand, user.id)
+                          if (check.available) {
+                            setUsername(check.normalized)
+                            setUsernameStatus({ checking: false, available: true, message: `@${check.normalized} is available.` })
+                            return
+                          }
+                        }
+                        if (candidates[0]) setUsername(candidates[0])
+                      }}
+                      className="font-semibold text-[#C4A5FF] hover:underline"
+                    >
+                      Auto-suggest
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setUsernameStatus({ checking: true })
+                        const check = await checkUsernameAvailability(username, user.id)
+                        setUsernameStatus({
+                          checking: false,
+                          available: check.available,
+                          message: check.available
+                            ? `@${check.normalized} is available!`
+                            : check.reason,
+                          suggestions: check.suggestions,
+                        })
+                      }}
+                      className="font-semibold text-[var(--lc-text-muted)] hover:text-[#C4A5FF]"
+                    >
+                      Check
+                    </button>
+                  </div>
+                </div>
                 <input
+                  id="account-username"
                   type="text"
                   value={username}
-                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))}
-                  placeholder="e.g. john-worship"
+                  onChange={(e) => {
+                    setUsernameStatus({ checking: false })
+                    setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))
+                  }}
+                  placeholder="e.g. john-worship (leave blank to auto-generate)"
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
                 />
                 {username ? (
                   <p className="text-[11px] text-[var(--lc-text-muted)]">/creator/{username}</p>
+                ) : null}
+                {usernameStatus.checking ? (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">Checking availability...</p>
+                ) : usernameStatus.message ? (
+                  <div className="text-[11px] space-y-1">
+                    <p className={usernameStatus.available ? 'text-emerald-300' : 'text-amber-300'}>
+                      {usernameStatus.message}
+                    </p>
+                    {!usernameStatus.available && usernameStatus.suggestions?.length ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {usernameStatus.suggestions.map((sug) => (
+                          <button
+                            key={sug}
+                            type="button"
+                            onClick={() => {
+                              setUsername(sug)
+                              setUsernameStatus({ checking: false })
+                            }}
+                            className="rounded-md border border-[#8B5CF6]/40 px-2 py-0.5 text-[10px] text-[#C4A5FF] hover:bg-[#7041A5]/20"
+                          >
+                            @{sug}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
               <div className="space-y-1">
@@ -611,30 +753,33 @@ export function AccountPage() {
             <div className="space-y-2">
               <label className="text-xs font-medium">Ministry Fields of Interest (select one or more)</label>
               <div className="flex flex-wrap gap-2">
-                {DEFAULT_MINISTRIES.map((m) => {
-                  const selected = ministryInterests.includes(m.name)
-                  return (
-                    <button
-                      key={m.type}
-                      type="button"
-                      onClick={() => toggleMinistryInterest(m.name)}
-                      className={`rounded-full px-3 py-1.5 text-xs font-medium border transition ${
-                        selected
-                          ? 'border-[#8B5CF6] bg-[#7041A5]/30 text-white'
-                          : 'border-[var(--lc-border)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6]/60'
-                      }`}
-                    >
-                      {m.name}
-                    </button>
-                  )
-                })}
+                {configuredMinistries
+                  .filter((m) => m.isActive || ministryInterests.includes(m.name))
+                  .map((m) => {
+                    const selected = ministryInterests.includes(m.name)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => toggleMinistryInterest(m.name)}
+                        className={`rounded-full px-3 py-1.5 text-xs font-medium border transition ${
+                          selected
+                            ? 'border-[#8B5CF6] bg-[#7041A5]/30 text-white'
+                            : 'border-[var(--lc-border)] text-[var(--lc-text-muted)] hover:border-[#8B5CF6]/60'
+                        }`}
+                      >
+                        {m.name}
+                        {!m.isActive ? ' (Archived)' : ''}
+                      </button>
+                    )
+                  })}
               </div>
             </div>
 
             <div className="space-y-1">
               <label className="text-xs font-medium">Bio</label>
-              <textarea
-                rows={3}
+              <AutoResizeTextarea
+                minRows={3}
                 value={bio}
                 onChange={(e) => setBio(e.target.value)}
                 className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
@@ -673,6 +818,287 @@ export function AccountPage() {
           </form>
 
           {bibleSummary ? <BibleProgressSection summary={bibleSummary} isOwnProfile /> : null}
+
+          {/* Curated Top 9 Creator Showcase Manager */}
+          <div id="showcase" className="lc-card p-6 space-y-5 scroll-mt-24">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <h2 className="font-bold text-base flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[#C4A5FF]" />
+                  Public Creator Showcase (Top 9 Songs &amp; Presentations)
+                </h2>
+                <p className="text-xs text-[var(--lc-text-muted)]">
+                  Pick up to 9 public songs and 9 public presentations to highlight at the top of your public creator profile. Visitors can click “View All” for your complete sorted catalog.
+                </p>
+              </div>
+              {profile?.username ? (
+                <Link
+                  to={`/creator/${profile.username}`}
+                  className="text-xs font-semibold text-[#C4A5FF] hover:underline shrink-0"
+                >
+                  Preview Profile →
+                </Link>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              {/* Top 9 Songs Picker */}
+              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <Music2 className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                    Showcase Songs ({showcaseSongIds.length}/9)
+                  </p>
+                </div>
+
+                {showcaseSongIds.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {showcaseSongIds.map((sid, idx) => {
+                      const song = ownPublicContent.songs.find((s) => s.id === sid)
+                      if (!song) return null
+                      return (
+                        <div
+                          key={sid}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[#8B5CF6]/35 bg-[#7041A5]/10 px-2.5 py-1.5"
+                        >
+                          <span className="truncate font-semibold">
+                            #{idx + 1} {song.title}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label="Move showcase song up"
+                              disabled={idx === 0}
+                              onClick={() => {
+                                setShowcaseSongIds((prev) => {
+                                  const next = [...prev]
+                                  const tmp = next[idx]
+                                  next[idx] = next[idx - 1]
+                                  next[idx - 1] = tmp
+                                  return next
+                                })
+                              }}
+                              className="p-1 rounded border border-[var(--lc-border)] disabled:opacity-35"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Move showcase song down"
+                              disabled={idx === showcaseSongIds.length - 1}
+                              onClick={() => {
+                                setShowcaseSongIds((prev) => {
+                                  const next = [...prev]
+                                  const tmp = next[idx]
+                                  next[idx] = next[idx + 1]
+                                  next[idx + 1] = tmp
+                                  return next
+                                })
+                              }}
+                              className="p-1 rounded border border-[var(--lc-border)] disabled:opacity-35"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Remove showcase song"
+                              onClick={() => setShowcaseSongIds((prev) => prev.filter((id) => id !== sid))}
+                              className="p-1 rounded text-red-300 hover:bg-red-500/15"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">
+                    No custom selection saved yet (defaults cleanly to your top 9 featured/recent public songs).
+                  </p>
+                )}
+
+                {ownPublicContent.songs.length > 0 ? (
+                  <select
+                    aria-label="Add public song to Top 9 showcase"
+                    value=""
+                    disabled={showcaseSongIds.length >= 9}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (!val) return
+                      setShowcaseSongIds((prev) =>
+                        prev.includes(val) || prev.length >= 9 ? prev : [...prev, val]
+                      )
+                    }}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-3 py-2 text-xs disabled:opacity-50"
+                  >
+                    <option value="">
+                      {showcaseSongIds.length >= 9
+                        ? 'Maximum 9 showcase songs reached'
+                        : '+ Add public song to Top 9...'}
+                    </option>
+                    {ownPublicContent.songs
+                      .filter((s) => !showcaseSongIds.includes(s.id))
+                      .map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title} ({s.language})
+                        </option>
+                      ))}
+                  </select>
+                ) : (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">Publish songs to feature them here.</p>
+                )}
+              </div>
+
+              {/* Top 9 Presentations Picker */}
+              <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <Presentation className="h-3.5 w-3.5 text-[#C4A5FF]" />
+                    Showcase Presentations ({showcasePresIds.length}/9)
+                  </p>
+                </div>
+
+                {showcasePresIds.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {showcasePresIds.map((pid, idx) => {
+                      const pres = ownPublicContent.presentations.find((p) => p.id === pid)
+                      if (!pres) return null
+                      return (
+                        <div
+                          key={pid}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[#8B5CF6]/35 bg-[#7041A5]/10 px-2.5 py-1.5"
+                        >
+                          <span className="truncate font-semibold">
+                            #{idx + 1} {pres.title}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label="Move showcase presentation up"
+                              disabled={idx === 0}
+                              onClick={() => {
+                                setShowcasePresIds((prev) => {
+                                  const next = [...prev]
+                                  const tmp = next[idx]
+                                  next[idx] = next[idx - 1]
+                                  next[idx - 1] = tmp
+                                  return next
+                                })
+                              }}
+                              className="p-1 rounded border border-[var(--lc-border)] disabled:opacity-35"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Move showcase presentation down"
+                              disabled={idx === showcasePresIds.length - 1}
+                              onClick={() => {
+                                setShowcasePresIds((prev) => {
+                                  const next = [...prev]
+                                  const tmp = next[idx]
+                                  next[idx] = next[idx + 1]
+                                  next[idx + 1] = tmp
+                                  return next
+                                })
+                              }}
+                              className="p-1 rounded border border-[var(--lc-border)] disabled:opacity-35"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Remove showcase presentation"
+                              onClick={() => setShowcasePresIds((prev) => prev.filter((id) => id !== pid))}
+                              className="p-1 rounded text-red-300 hover:bg-red-500/15"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">
+                    No custom selection saved yet (defaults cleanly to your top 9 recent public decks).
+                  </p>
+                )}
+
+                {ownPublicContent.presentations.length > 0 ? (
+                  <select
+                    aria-label="Add public presentation to Top 9 showcase"
+                    value=""
+                    disabled={showcasePresIds.length >= 9}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (!val) return
+                      setShowcasePresIds((prev) =>
+                        prev.includes(val) || prev.length >= 9 ? prev : [...prev, val]
+                      )
+                    }}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-3 py-2 text-xs disabled:opacity-50"
+                  >
+                    <option value="">
+                      {showcasePresIds.length >= 9
+                        ? 'Maximum 9 showcase presentations reached'
+                        : '+ Add public deck to Top 9...'}
+                    </option>
+                    {ownPublicContent.presentations
+                      .filter((p) => !showcasePresIds.includes(p.id))
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.title} ({p.aspect_ratio})
+                        </option>
+                      ))}
+                  </select>
+                ) : (
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">
+                    Publish presentations in Presentation Library to feature them here.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={savingShowcase || isSuspended}
+              onClick={async () => {
+                if (!user || isSuspended || savingShowcase) return
+                setSavingShowcase(true)
+                try {
+                  const validSongSet = new Set(ownPublicContent.songs.map((s) => s.id))
+                  const validPresSet = new Set(ownPublicContent.presentations.map((p) => p.id))
+                  const cleanSongs = Array.from(new Set(showcaseSongIds))
+                    .filter((id) => validSongSet.has(id))
+                    .slice(0, 9)
+                  const cleanPres = Array.from(new Set(showcasePresIds))
+                    .filter((id) => validPresSet.has(id))
+                    .slice(0, 9)
+                  setShowcaseSongIds(cleanSongs)
+                  setShowcasePresIds(cleanPres)
+                  await setBibleLocalKV(`showcase:${user.id}`, {
+                    showcase_song_ids: cleanSongs,
+                    showcase_presentation_ids: cleanPres,
+                  })
+                  const res = await updateProfile({
+                    showcase_song_ids: cleanSongs,
+                    showcase_presentation_ids: cleanPres,
+                  })
+                  if (res.error) showToast(res.error, 'error')
+                  else if (res.warning) showToast(res.warning, 'info')
+                  else showToast('Top 9 Creator Showcase saved cleanly.', 'success')
+                } finally {
+                  setSavingShowcase(false)
+                }
+              }}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-5 py-2.5 text-xs font-semibold transition disabled:opacity-50"
+            >
+              {savingShowcase ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Save Top 9 Showcase
+            </button>
+          </div>
 
           {/* Opt-In Creator Contact Details (separate from auth email) */}
           <form id="contacts" onSubmit={handleSaveContacts} className="lc-card p-6 space-y-4 scroll-mt-24">
@@ -987,6 +1413,22 @@ export function AccountPage() {
                     className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
                   />
                 </div>
+                {(!user.app_metadata?.provider || user.app_metadata.provider === 'email') ? (
+                  <div className="space-y-1 sm:col-span-2">
+                    <label htmlFor="account-email-current-password" className="text-xs font-medium">
+                      Confirm Current Password (Reauthentication Required)
+                    </label>
+                    <input
+                      id="account-email-current-password"
+                      type="password"
+                      required
+                      value={emailCurrentPassword}
+                      onChange={(e) => setEmailCurrentPassword(e.target.value)}
+                      placeholder="Enter your current account password"
+                      className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-sm"
+                    />
+                  </div>
+                ) : null}
               </div>
               <button
                 type="submit"

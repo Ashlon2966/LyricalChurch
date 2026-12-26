@@ -1,12 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { MessageSquare, Plus, Presentation, Quote, Search } from 'lucide-react'
+import { MessageSquare, Plus, Presentation, Quote, Trash2 } from 'lucide-react'
 import { CommentsSection } from '../components/community/CommentsSection'
-import { LoadingState } from '../components/ui/StateViews'
+import { SearchAutocomplete, type SearchSuggestionItem } from '../components/ui/SearchAutocomplete'
+import { EmptyState, LoadingState } from '../components/ui/StateViews'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { validateRequiredText } from '../lib/formValidation'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
+import { submitDeletionRequest } from '../services/deletionRequestsStore'
 import { persistDeck } from '../services/studioStore'
 import { createDefaultSlide, createDefaultTextStyle, type PresentationDeck } from '../types/studio'
 
@@ -18,6 +21,7 @@ interface QuoteItem {
   category: string
   language: string
   tags: string[]
+  created_by?: string | null
 }
 
 const FALLBACK_PD_QUOTES: QuoteItem[] = [
@@ -60,7 +64,7 @@ const FALLBACK_PD_QUOTES: QuoteItem[] = [
 ]
 
 export function QuotesLibraryPage() {
-  const { user } = useAuth()
+  const { user, isPlatformAdmin, isSuspended } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
   const [quotes, setQuotes] = useState<QuoteItem[]>(FALLBACK_PD_QUOTES)
@@ -211,13 +215,19 @@ export function QuotesLibraryPage() {
       </div>
 
       <div className="lc-card p-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-        <div className="sm:col-span-1 relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
-          <input
+        <div className="sm:col-span-1">
+          <SearchAutocomplete
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={setSearch}
             placeholder="Search quotes, authors..."
-            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2"
+            ariaLabel="Search quotations or authors"
+            suggestions={quotes.slice(0, 60).map((q): SearchSuggestionItem => ({
+              id: q.id,
+              label: q.author,
+              sublabel: q.quote_text.slice(0, 56),
+              badge: q.category,
+            }))}
+            onSelectSuggestion={(item) => setSearch(item.label)}
           />
         </div>
         <select
@@ -247,8 +257,8 @@ export function QuotesLibraryPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form onSubmit={handleAdd} className="lg:col-span-4 lc-card p-5 space-y-3 text-xs h-fit">
           <h2 className="font-bold text-sm">Add Verified Quotation</h2>
-          <textarea
-            rows={4}
+          <AutoResizeTextarea
+            minRows={4}
             required
             value={quoteText}
             onChange={(e) => setQuoteText(e.target.value)}
@@ -291,6 +301,11 @@ export function QuotesLibraryPage() {
         <div className="lg:col-span-8 space-y-3">
           {loading ? (
             <LoadingState label="Loading quotations..." />
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              title="No quotations matched"
+              description="Clear the search filter or add a verified Christian quotation to build your collection."
+            />
           ) : (
             filtered.map((q) => (
               <div key={q.id} className="lc-card lc-hover-card p-5 space-y-3">
@@ -306,6 +321,34 @@ export function QuotesLibraryPage() {
                     {q.source ? ` • ${q.source}` : ''}
                   </span>
                   <div className="flex items-center gap-2">
+                    {/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(q.id) &&
+                    user &&
+                    !isSuspended &&
+                    (q.created_by === user.id || isPlatformAdmin) ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const reason = window.prompt(
+                            `Enter reason to request permanent deletion of quote by "${q.author}" (min 5 characters):`
+                          )
+                          if (!reason) return
+                          const res = await submitDeletionRequest({
+                            resourceType: 'quote',
+                            resourceId: q.id,
+                            reason,
+                          })
+                          showToast(
+                            res.error || 'Permanent deletion request submitted for Owner/Superadmin review.',
+                            res.error ? 'error' : 'success'
+                          )
+                        }}
+                        title="Submit a governed permanent deletion request"
+                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] hover:border-amber-400 px-3 py-1.5 font-semibold"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-amber-300" />
+                        Request Delete
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => setOpenCommentsId((cur) => (cur === q.id ? null : q.id))}

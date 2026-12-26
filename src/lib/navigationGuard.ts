@@ -68,14 +68,31 @@ export async function executeGuardedTransition(
   }
 }
 
-export function buildProfileMenuTargets(profile: { username?: string | null; is_public?: boolean } | null) {
+export function buildProfileMenuTargets(
+  profile: { username?: string | null; is_public?: boolean; account_status?: string | null } | null,
+  options?: { isModeratorOrAdmin?: boolean }
+) {
   const cleanUsername = profile?.username?.trim()
   const hasPublicCreator = Boolean(profile?.is_public && cleanUsername)
+  const isSuspended = profile?.account_status === 'suspended'
+  const showAdminConsole = Boolean(options?.isModeratorOrAdmin && !isSuspended)
+
   return {
     viewProfileTo: hasPublicCreator ? `/creator/${cleanUsername}` : '/account?section=profile#profile',
     editProfileTo: '/account?section=profile#profile',
+    accountSettingsTo: '/account',
+    securitySettingsTo: '/account?section=security#security',
+    appearanceSettingsTo: '/settings#appearance',
+    notificationPrefsTo: '/settings#notifications',
+    sessionDeviceTo: '/settings#sync',
+    myJournalTo: '/journal',
+    myContributionsTo: '/songs?scope=mine',
+    helpSupportTo: '/contact',
+    adminConsoleTo: showAdminConsole ? '/admin' : null,
+    // Backward-compatible aliases
     settingsTo: '/settings',
     myAccountTo: '/account',
     hasPublicCreator,
+    showAdminConsole,
   }
 }

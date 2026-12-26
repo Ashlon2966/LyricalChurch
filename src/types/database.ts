@@ -30,6 +30,8 @@ export interface Profile {
   notification_prefs?: NotificationPreferences
   is_public: boolean
   share_bible_progress?: boolean
+  showcase_song_ids?: string[]
+  showcase_presentation_ids?: string[]
   preferred_theme: ThemeMode
   preferred_language: string
   created_at: string
@@ -48,6 +50,8 @@ export interface PublicCreatorProfile {
   ministry_interests: string[]
   is_public: boolean
   share_bible_progress?: boolean
+  showcase_song_ids?: string[]
+  showcase_presentation_ids?: string[]
   created_at: string
 }
 
@@ -131,6 +135,29 @@ export interface Song {
   arrangement_order?: string[]
   workspace_id: string | null
   created_by: string | null
+  merged_into_song_id?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SongVersionRecord {
+  id: string
+  canonical_song_id: string
+  version_label: string
+  musical_key: string
+  tempo_bpm: number | null
+  time_signature: string
+  language: string
+  arrangement_name: string
+  lyrics_text: string
+  chord_pro_text: string
+  arrangement_order?: string[]
+  notes: string
+  is_default: boolean
+  is_public: boolean
+  moderation_status?: ModerationStatus
+  source_legacy_song_id?: string | null
+  created_by: string | null
   created_at: string
   updated_at: string
 }
@@ -200,6 +227,7 @@ export interface Ministry {
 
 export type AspectRatioPreset =
   | '16:9'
+  | '16:10'
   | '4:3'
   | '1:1'
   | '9:16'
@@ -254,6 +282,7 @@ export interface Template {
   moderation_note?: string
   moderated_by?: string | null
   moderated_at?: string | null
+  merged_into_template_id?: string | null
   use_count: number
   created_at: string
   updated_at: string
@@ -310,7 +339,7 @@ export interface SongEditSuggestion {
   created_at: string
 }
 
-export type ReportContentType = 'song' | 'template' | 'user' | 'quote' | 'comment'
+export type ReportContentType = 'song' | 'template' | 'user' | 'quote' | 'comment' | 'prayer' | 'testimony'
 export type ReportStatus = 'pending' | 'investigating' | 'resolved' | 'rejected'
 
 export interface ContentReport {

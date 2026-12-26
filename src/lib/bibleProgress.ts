@@ -1,11 +1,21 @@
-import { BIBLE_BOOKS } from './bible.ts'
+import {
+  ALL_KNOWN_BIBLE_BOOKS,
+  BIBLE_BOOKS,
+  getBibleBookMeta,
+  getBibleBooksForCanon,
+  type BibleCanonId,
+} from './bible.ts'
 import { getBibleLocalKV, setBibleLocalKV } from '../services/localCache.ts'
+
+export type BibleViewMode = 'normal' | 'extend' | 'focus'
 
 export interface BibleReadingProgress {
   translation: 'KJV' | 'BBE'
   bookId: number
   chapter: number
   readingMode: 'digital' | 'book'
+  viewMode?: BibleViewMode
+  canon?: BibleCanonId
   updatedAt?: string
 }
 
@@ -32,10 +42,16 @@ export function sanitizeBibleProgress(raw: unknown): BibleReadingProgress {
   const obj = raw as Partial<BibleReadingProgress>
   const translation: 'KJV' | 'BBE' = obj.translation === 'BBE' ? 'BBE' : 'KJV'
   const readingMode: 'digital' | 'book' = obj.readingMode === 'book' ? 'book' : 'digital'
+  const hasViewMode = obj.viewMode !== undefined
+  const viewMode: BibleViewMode =
+    obj.viewMode === 'extend' || obj.viewMode === 'focus' ? obj.viewMode : 'normal'
+  const hasCanon = obj.canon !== undefined
+  const canon: BibleCanonId =
+    obj.canon === 'catholic' || obj.canon === 'orthodox' ? obj.canon : 'protestant'
 
   const parsedBookId = Number(obj.bookId)
   const matchedBook = Number.isInteger(parsedBookId)
-    ? BIBLE_BOOKS.find((b) => b.id === parsedBookId)
+    ? getBibleBookMeta(parsedBookId, canon) ?? ALL_KNOWN_BIBLE_BOOKS.find((b) => b.id === parsedBookId)
     : undefined
 
   if (!matchedBook) {
@@ -44,6 +60,8 @@ export function sanitizeBibleProgress(raw: unknown): BibleReadingProgress {
       bookId: DEFAULT_BIBLE_PROGRESS.bookId,
       chapter: DEFAULT_BIBLE_PROGRESS.chapter,
       readingMode,
+      ...(hasViewMode ? { viewMode } : {}),
+      ...(hasCanon ? { canon } : {}),
       updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
     }
   }
@@ -58,6 +76,8 @@ export function sanitizeBibleProgress(raw: unknown): BibleReadingProgress {
     bookId: matchedBook.id,
     chapter: safeChapter,
     readingMode,
+    ...(hasViewMode ? { viewMode } : {}),
+    ...(hasCanon ? { canon } : {}),
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
   }
 }
@@ -95,6 +115,36 @@ export function paginateBibleVerses<T>(verses: T[], perPage = 9): T[][] {
   return chunks
 }
 
+/**
+ * Character-budgeted verse pagination so open-book pages stay fixed-aspect
+ * without overflowing or requiring inner scrollbars on desktop, tablet, or mobile.
+ */
+export function paginateBibleVersesByBudget<T extends { text: string }>(
+  verses: T[],
+  maxVersesPerPage = 5,
+  maxCharsPerPage = 540
+): T[][] {
+  const safeMaxVerses = Math.max(1, Math.trunc(maxVersesPerPage))
+  const safeMaxChars = Math.max(180, Math.trunc(maxCharsPerPage))
+  const chunks: T[][] = []
+  let current: T[] = []
+  let charCount = 0
+
+  for (const v of verses) {
+    const vLen = (v.text || '').length + 24
+    if (current.length > 0 && (current.length >= safeMaxVerses || charCount + vLen > safeMaxChars)) {
+      chunks.push(current)
+      current = []
+      charCount = 0
+    }
+    current.push(v)
+    charCount += vLen
+  }
+  if (current.length > 0) chunks.push(current)
+  if (chunks.length === 0) chunks.push([])
+  return chunks
+}
+
 export function computeFlipLeafIndices(
   spreadIndex: number,
   flipState: 'idle' | 'next' | 'prev'
@@ -109,6 +159,59 @@ export function computeFlipLeafIndices(
     frontPageIdx: spreadIndex * 2 + 1,
     backPageIdx: (spreadIndex + 1) * 2,
   }
+}
+
+export interface BookLayoutMeasurement {
+  pageWidthPx: number
+  pageHeightPx: number
+  fontSizePx?: number
+  lineHeightRatio?: number
+}
+
+/**
+ * Dynamically packs Bible verses into book half-pages based on actual rendered
+ * container geometry and font metrics so Extend, Normal, desktop, tablet, and
+ * mobile layouts fill pages continuously without bottom gaps or clipped lines.
+ */
+export function paginateBibleVersesByLayout<T extends { text: string }>(
+  verses: T[],
+  layout: BookLayoutMeasurement
+): T[][] {
+  const safeW = Math.max(140, Math.min(900, Math.round(layout.pageWidthPx || 360)))
+  const safeH = Math.max(220, Math.min(1100, Math.round(layout.pageHeightPx || 480)))
+  const fontSize = Math.max(10.5, Math.min(16, layout.fontSizePx ?? (safeW < 260 ? 11 : safeW < 420 ? 12.5 : 13.8)))
+  const lineRatio = layout.lineHeightRatio ?? (safeW < 260 ? 1.4 : 1.52)
+
+  const padX = safeW < 240 ? 22 : safeW < 400 ? 34 : 50
+  const chromeY = safeW < 240 ? 84 : 104
+  const usableW = Math.max(100, safeW - padX)
+  const usableH = Math.max(110, safeH - chromeY)
+
+  const linePx = fontSize * lineRatio
+  const gapLines = (safeW < 240 ? 6 : 8) / linePx
+  const charsPerLine = Math.max(18, Math.floor(usableW / (fontSize * 0.49)))
+  const maxLinesPerPage = Math.max(6, (usableH * 0.9) / linePx)
+
+  const chunks: T[][] = []
+  let current: T[] = []
+  let usedLines = 0
+
+  for (const v of verses) {
+    const cleanText = (v.text || '').trim()
+    const textLines = Math.max(1, Math.ceil((cleanText.length + 4) / charsPerLine))
+    const neededLines = textLines + gapLines
+    if (current.length > 0 && usedLines + neededLines > maxLinesPerPage) {
+      chunks.push(current)
+      current = []
+      usedLines = 0
+    }
+    current.push(v)
+    usedLines += neededLines
+  }
+
+  if (current.length > 0) chunks.push(current)
+  if (chunks.length === 0) chunks.push([])
+  return chunks
 }
 
 export interface BibleBookProgressSummary {
@@ -149,7 +252,10 @@ export interface BibleProfileSummary {
 
 export const TOTAL_BIBLE_CHAPTERS = BIBLE_BOOKS.reduce((sum, b) => sum + b.chaptersCount, 0)
 
-export function computeBibleBookProgressList(completedChapterKeys: string[]): BibleBookProgressSummary[] {
+export function computeBibleBookProgressList(
+  completedChapterKeys: string[],
+  canon: BibleCanonId = 'protestant'
+): BibleBookProgressSummary[] {
   const readByBook = new Map<number, Set<number>>()
   for (const rawKey of completedChapterKeys) {
     if (typeof rawKey !== 'string') continue
@@ -157,26 +263,27 @@ export function computeBibleBookProgressList(completedChapterKeys: string[]): Bi
     const bId = Number(bRaw)
     const ch = Number(cRaw)
     if (!Number.isInteger(bId) || !Number.isInteger(ch)) continue
-    const bookMeta = BIBLE_BOOKS.find((b) => b.id === bId)
+    const bookMeta = getBibleBookMeta(bId, canon) ?? ALL_KNOWN_BIBLE_BOOKS.find((b) => b.id === bId)
     if (!bookMeta || ch < 1 || ch > bookMeta.chaptersCount) continue
     if (!readByBook.has(bId)) readByBook.set(bId, new Set())
     readByBook.get(bId)!.add(ch)
   }
 
   const summaries: BibleBookProgressSummary[] = []
-  for (const book of BIBLE_BOOKS) {
+  for (const book of ALL_KNOWN_BIBLE_BOOKS) {
+    const resolvedMeta = getBibleBookMeta(book.id, canon) ?? book
     const readSet = readByBook.get(book.id)
     if (!readSet || readSet.size === 0) continue
     const chaptersRead = readSet.size
-    const percent = Math.min(100, Math.round((chaptersRead / book.chaptersCount) * 100))
+    const percent = Math.min(100, Math.round((chaptersRead / resolvedMeta.chaptersCount) * 100))
     const status: BibleBookProgressSummary['status'] =
-      chaptersRead >= book.chaptersCount ? 'completed' : 'in_progress'
+      chaptersRead >= resolvedMeta.chaptersCount ? 'completed' : 'in_progress'
     summaries.push({
-      bookId: book.id,
-      bookName: book.name,
-      testament: book.testament,
+      bookId: resolvedMeta.id,
+      bookName: resolvedMeta.name,
+      testament: resolvedMeta.testament,
       chaptersRead,
-      totalChapters: book.chaptersCount,
+      totalChapters: resolvedMeta.chaptersCount,
       percent,
       status,
     })
@@ -196,10 +303,12 @@ export function buildBibleProfileSummary(params: {
   shareOnProfile: boolean
 }): BibleProfileSummary {
   const safe = sanitizeBibleProgress(params.progress)
-  const currentBook = BIBLE_BOOKS.find((b) => b.id === safe.bookId) ?? BIBLE_BOOKS[0]
-  const books = computeBibleBookProgressList(params.completedChapterKeys)
+  const canon: BibleCanonId = safe.canon ?? 'protestant'
+  const currentBook = getBibleBookMeta(safe.bookId, canon) ?? BIBLE_BOOKS[0]
+  const books = computeBibleBookProgressList(params.completedChapterKeys, canon)
+  const canonTotalChapters = getBibleBooksForCanon(canon).reduce((sum, b) => sum + b.chaptersCount, 0)
   const totalChaptersRead = books.reduce((sum, b) => sum + b.chaptersRead, 0)
-  const overallPercent = Math.min(100, Math.round((totalChaptersRead / Math.max(1, TOTAL_BIBLE_CHAPTERS)) * 100))
+  const overallPercent = Math.min(100, Math.round((totalChaptersRead / Math.max(1, canonTotalChapters)) * 100))
 
   return {
     shareOnProfile: params.shareOnProfile,
@@ -211,7 +320,7 @@ export function buildBibleProfileSummary(params: {
       updatedAt: safe.updatedAt,
     },
     totalChaptersRead,
-    totalBibleChapters: TOTAL_BIBLE_CHAPTERS,
+    totalBibleChapters: canonTotalChapters,
     overallPercent,
     completedBooksCount: books.filter((b) => b.status === 'completed').length,
     startedBooksCount: books.filter((b) => b.status === 'in_progress').length,

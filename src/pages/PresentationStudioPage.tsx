@@ -19,6 +19,7 @@ import {
   Globe,
   GripVertical,
   History,
+  Image as ImageIcon,
   ImagePlus,
   Italic,
   Layers,
@@ -52,6 +53,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { SlideStageCanvas, type RemoteCursor } from '../components/studio/SlideStageCanvas'
+import { ShareResourceModal } from '../components/community/ShareResourceModal'
 import { ImageCropperModal } from '../components/media/ImageCropperModal'
 import {
   BackgroundGeneratorModal,
@@ -63,6 +65,7 @@ import {
 } from '../components/studio/StudioModals'
 import { StudioTemplateGalleryModal } from '../components/studio/TemplatePreviewModal'
 import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
 import { useAuth } from '../contexts/AuthContext'
 import { GuardedLink, useRegisterNavigationGuard } from '../contexts/NavigationGuardContext'
 import { getShareOrigin } from '../lib/appOrigin'
@@ -77,9 +80,21 @@ import {
   type DeckSortMode,
   type PresentationProjectSummary,
 } from '../lib/deckManager'
+import { ensureGoogleFontLoaded, hydrateSavedCustomFonts } from '../lib/fonts'
 import { optimizeImageForUpload } from '../lib/imageOptimizer'
 import { blocksToStudioSlides, parseLyricsToBlocks } from '../lib/lyricSplitter'
 import { expandSongSectionsByArrangement } from '../lib/songArrangement'
+import {
+  DEFAULT_STUDIO_BACKDROP,
+  resolveEffectiveStudioBackdrop,
+  type StudioBackdropConfig,
+} from '../lib/studioBackdrop'
+import {
+  fetchStudioGlobalBackdrop,
+  loadPersonalStudioBackdrop,
+  savePersonalStudioBackdrop,
+  saveStudioGlobalBackdrop,
+} from '../services/platformConfigService'
 import { applyTemplateToDeck, deckHasMeaningfulContent } from '../lib/templateLibrary'
 import {
   applyStudioEdit,
@@ -110,12 +125,13 @@ import {
   upsertCollaborationPresence,
 } from '../services/collaborationService'
 import {
+  deleteUserTemplateUnified,
   getSeedOverrideTargetId,
   getSongDetailUnified,
-  isStarterTemplateId,
   listTemplatesUnified,
   saveUserTemplateUnified,
 } from '../services/songStore'
+import { getTemplatePermissions } from '../lib/templateDuplicates'
 import {
   deleteDeckExplicit,
   duplicateDeckExplicit,
@@ -286,7 +302,7 @@ const MASTER_LAYOUTS: Array<{ name: string; category: ContentCategory; build: ()
 const COLLAB_COLORS = ['#8B5CF6', '#EC4899', '#10B981', '#F59E0B', '#38BDF8']
 
 export function PresentationStudioPage() {
-  const { user, profile, isSuperAdmin, isPlatformOwner, isSuspended } = useAuth()
+  const { user, profile, isSuperAdmin, isPlatformAdmin, isPlatformOwner, isSuspended } = useAuth()
   const canGlobalEditTemplates = isSuperAdmin || isPlatformOwner
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -409,8 +425,16 @@ export function PresentationStudioPage() {
   const [collabBusy, setCollabBusy] = useState(false)
   const [shareToast, setShareToast] = useState<string | null>(null)
   const [cropPendingImage, setCropPendingImage] = useState<{ file: File; asLogo: boolean } | null>(null)
+  const [shareModalOpen, setShareModalOpen] = useState(false)
   const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
   const onlineUsersCountRef = useRef(0)
+  const suppressNextCollabBroadcastRef = useRef(false)
+  const hasSubscribedCollabOnceRef = useRef(false)
+  const collabBroadcastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [globalBackdrop, setGlobalBackdrop] = useState<StudioBackdropConfig>(DEFAULT_STUDIO_BACKDROP)
+  const [personalBackdrop, setPersonalBackdrop] = useState<StudioBackdropConfig | null>(null)
+  const [backdropBusy, setBackdropBusy] = useState(false)
+  const effectiveBackdrop = resolveEffectiveStudioBackdrop(personalBackdrop, globalBackdrop)
   const myCollabIdentityRef = useRef<{ name: string; color: string }>({
     name: 'Collaborator',
     color: COLLAB_COLORS[0],
@@ -432,6 +456,7 @@ export function PresentationStudioPage() {
   useEffect(() => {
     const deckIdParam = routeDeckId || searchParams.get('deck')
     const songIdParam = searchParams.get('song')
+    const songVersionParam = searchParams.get('version')
     const templateIdParam = searchParams.get('template')
     const blankParam = searchParams.get('blank')
 
@@ -479,15 +504,18 @@ export function PresentationStudioPage() {
       }
 
       if (songIdParam) {
-        const detail = await getSongDetailUnified(songIdParam, userId)
+        const detail = await getSongDetailUnified(songIdParam, userId, { versionId: songVersionParam })
         if (hydrationEpochRef.current !== targetEpoch) return
         if (detail.song) {
           const song = detail.song
-          const titleSlide = createDefaultSlide(
-            'Title',
-            song.title,
-            `${song.artist_name}${song.bible_references ? ` • ${song.bible_references}` : ''}`
-          )
+          const verKey = detail.selectedVersion?.musicalKey || song.original_key || 'C'
+          const verBpm = detail.selectedVersion?.tempoBpm ?? song.tempo_bpm
+          const subtitleParts = [
+            song.artist_name,
+            `Key ${verKey}${verBpm ? ` • ${verBpm} BPM` : ''}`,
+            song.bible_references,
+          ].filter(Boolean)
+          const titleSlide = createDefaultSlide('Title', song.title, subtitleParts.join(' • '))
           let lyricSlides: StudioSlide[] = []
           if (detail.sections.length > 0) {
             const arranged = expandSongSectionsByArrangement(detail.sections, detail.arrangement)
@@ -502,7 +530,9 @@ export function PresentationStudioPage() {
             width: 1920,
             height: 1080,
             unit: 'px',
-            songId: song.id,
+            songId: detail.canonicalEntry?.canonicalSong.id || song.id,
+            songVersionId: detail.selectedVersion?.id ?? null,
+            songVersionSourceKind: detail.selectedVersion?.sourceKind ?? null,
             headerFooter: {},
             slides: [titleSlide, ...lyricSlides],
             updatedAt: new Date().toISOString(),
@@ -594,7 +624,7 @@ export function PresentationStudioPage() {
     }
 
     void init()
-  }, [searchParams, setSearchParams, userId])
+  }, [routeDeckId, searchParams, setSearchParams, userId])
 
   // Track background conflict state silently unless conflict requires user decision
   useEffect(() => {
@@ -604,6 +634,28 @@ export function PresentationStudioPage() {
       else setSaveStatus((cur) => (cur === 'Version Conflict' ? 'Saved' : cur))
     })
   }, [deck.id])
+
+  // Load Studio workspace backdrops & user's saved custom fonts cleanly
+  useEffect(() => {
+    let active = true
+    void Promise.all([
+      fetchStudioGlobalBackdrop(),
+      loadPersonalStudioBackdrop(userId),
+      hydrateSavedCustomFonts(userId),
+    ]).then(([gBg, pBg]) => {
+      if (!active) return
+      setGlobalBackdrop(gBg)
+      setPersonalBackdrop(pBg)
+      deck.slides.forEach((sl) =>
+        sl.layers.forEach((ly) => {
+          if (ly.textStyle?.fontFamily) ensureGoogleFontLoaded(ly.textStyle.fontFamily)
+        })
+      )
+    })
+    return () => {
+      active = false
+    }
+  }, [userId])
 
   useEffect(() => {
     onlineUsersCountRef.current = onlineUsers.length
@@ -649,11 +701,22 @@ export function PresentationStudioPage() {
       .on('broadcast', { event: 'deck_update' }, ({ payload }) => {
         if (!payload || payload.senderId === userId) return
         if (payload.deck) {
+          suppressNextCollabBroadcastRef.current = true
           setSession((prev) => applyStudioEdit(prev, () => payload.deck as PresentationDeck, { pushUndo: false }))
         }
       })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
+          if (hasSubscribedCollabOnceRef.current && !sessionRef.current.isDirty) {
+            // Best-effort refresh on reconnect when local session has no unsaved edits
+            void fetchDeckById(deck.id, userId).then((latest) => {
+              if (latest && latest.updatedAt > deck.updatedAt) {
+                suppressNextCollabBroadcastRef.current = true
+                setSession((prev) => applyStudioEdit(prev, () => latest, { pushUndo: false }))
+              }
+            })
+          }
+          hasSubscribedCollabOnceRef.current = true
           await channel.track({ name: myName, color: myColor })
           await upsertCollaborationPresence({
             resourceType: 'presentation',
@@ -675,6 +738,11 @@ export function PresentationStudioPage() {
 
     realtimeChannelRef.current = channel
     return () => {
+      hasSubscribedCollabOnceRef.current = false
+      if (collabBroadcastTimerRef.current) {
+        clearTimeout(collabBroadcastTimerRef.current)
+        collabBroadcastTimerRef.current = null
+      }
       void leaveCollaborationPresence({
         resourceType: 'presentation',
         resourceId: deck.id,
@@ -685,6 +753,30 @@ export function PresentationStudioPage() {
       realtimeChannelRef.current = null
     }
   }, [deck.id, userId, setActiveSlideIdx])
+
+  // Broadcast live deck edits (throttled/debounced) when teammates are connected
+  useEffect(() => {
+    if (suppressNextCollabBroadcastRef.current) {
+      suppressNextCollabBroadcastRef.current = false
+      return
+    }
+    if (hydrating || !realtimeChannelRef.current || !userId || onlineUsersCountRef.current <= 1) return
+    if (collabBroadcastTimerRef.current) clearTimeout(collabBroadcastTimerRef.current)
+    collabBroadcastTimerRef.current = setTimeout(() => {
+      if (!realtimeChannelRef.current || onlineUsersCountRef.current <= 1) return
+      void realtimeChannelRef.current.send({
+        type: 'broadcast',
+        event: 'deck_update',
+        payload: { senderId: userId, deck, updatedAt: Date.now() },
+      })
+    }, 250)
+    return () => {
+      if (collabBroadcastTimerRef.current) {
+        clearTimeout(collabBroadcastTimerRef.current)
+        collabBroadcastTimerRef.current = null
+      }
+    }
+  }, [deck, hydrating, userId])
 
   const publicationStatus = getPresentationPublicationStatus(deck)
   const contentLock = isPresentationContentLocked({ deck, userId })
@@ -745,7 +837,11 @@ export function PresentationStudioPage() {
         const savedDeck = res.savedDeck
         setSession((prev) => markStudioSaved(prev, savedDeck, saveDigest))
         skipUrlHydrateDeckIdRef.current = savedDeck.id
-        setSearchParams({ deck: savedDeck.id }, { replace: true })
+        if (routeDeckId) {
+          navigate(`/studio?deck=${encodeURIComponent(savedDeck.id)}`, { replace: true })
+        } else {
+          setSearchParams({ deck: savedDeck.id }, { replace: true })
+        }
 
         if (res.conflict) {
           setSaveStatus('Version Conflict')
@@ -800,7 +896,11 @@ export function PresentationStudioPage() {
       if (!isNewBlank && userId) {
         setActiveDeckId(normalized.id, userId)
         skipUrlHydrateDeckIdRef.current = normalized.id
-        setSearchParams({ deck: normalized.id }, { replace: true })
+        if (routeDeckId) {
+          navigate(`/studio?deck=${encodeURIComponent(normalized.id)}`, { replace: true })
+        } else {
+          setSearchParams({ deck: normalized.id }, { replace: true })
+        }
         void loadLocalDeckSnapshotsResult(normalized.id, userId).then((snapRes) => {
           if (hydrationEpochRef.current === epoch) {
             setVersions(snapRes.snapshots)
@@ -810,10 +910,14 @@ export function PresentationStudioPage() {
       } else {
         setVersions([])
         setSnapshotError(null)
-        setSearchParams({ blank: '1' }, { replace: true })
+        if (routeDeckId) {
+          navigate('/studio?blank=1', { replace: true })
+        } else {
+          setSearchParams({ blank: '1' }, { replace: true })
+        }
       }
     },
-    [setSearchParams, userId]
+    [navigate, routeDeckId, setSearchParams, userId]
   )
 
   const requestDeckSwitch = useCallback(
@@ -828,12 +932,14 @@ export function PresentationStudioPage() {
   )
 
   const handleUndo = useCallback(() => {
+    if (contentLock.locked) return
     setSession((prev) => undoStudioEdit(prev))
-  }, [])
+  }, [contentLock.locked])
 
   const handleRedo = useCallback(() => {
+    if (contentLock.locked) return
     setSession((prev) => redoStudioEdit(prev))
-  }, [])
+  }, [contentLock.locked])
 
   const updateCurrentSlide = useCallback(
     (updater: (slide: StudioSlide) => StudioSlide, pushUndo = true) => {
@@ -924,6 +1030,7 @@ export function PresentationStudioPage() {
     onRedo: () => {},
     onDeleteSelected: () => {},
     onEscape: () => {},
+    onNudge: (_dir: 'nudge_up' | 'nudge_down' | 'nudge_left' | 'nudge_right', _step: number) => {},
   })
 
   shortcutContextRef.current = {
@@ -938,6 +1045,11 @@ export function PresentationStudioPage() {
         versionsOpen ||
         templatesModalOpen ||
         visibilityModalOpen ||
+        shareModalOpen ||
+        remoteModalOpen ||
+        collabModalOpen ||
+        Boolean(cropPendingImage) ||
+        Boolean(editStudioTemplate) ||
         Boolean(renameTarget) ||
         Boolean(deleteDeckTarget) ||
         discardConfirmOpen ||
@@ -960,6 +1072,11 @@ export function PresentationStudioPage() {
       if (pendingSwitchConfirm) setPendingSwitchConfirm(null)
       else if (deleteDeckTarget) setDeleteDeckTarget(null)
       else if (renameTarget) setRenameTarget(null)
+      else if (cropPendingImage) setCropPendingImage(null)
+      else if (editStudioTemplate) setEditStudioTemplate(null)
+      else if (shareModalOpen) setShareModalOpen(false)
+      else if (remoteModalOpen) setRemoteModalOpen(false)
+      else if (collabModalOpen) setCollabModalOpen(false)
       else if (visibilityModalOpen) setVisibilityModalOpen(false)
       else if (templatesModalOpen) setTemplatesModalOpen(false)
       else if (discardConfirmOpen) setDiscardConfirmOpen(false)
@@ -972,6 +1089,14 @@ export function PresentationStudioPage() {
       else if (decksDrawerOpen) setDecksDrawerOpen(false)
       else if (versionsOpen) setVersionsOpen(false)
       else if (selectedLayerId) setSelectedLayerId(null)
+    },
+    onNudge: (dir, step) => {
+      if (!selectedLayerId || contentLock.locked) return
+      const target = currentSlide?.layers.find((l) => l.id === selectedLayerId)
+      if (!target || target.locked) return
+      const dx = dir === 'nudge_left' ? -step : dir === 'nudge_right' ? step : 0
+      const dy = dir === 'nudge_up' ? -step : dir === 'nudge_down' ? step : 0
+      updateLayer(target.id, { x: target.x + dx, y: target.y + dy })
     },
   }
 
@@ -1001,6 +1126,14 @@ export function PresentationStudioPage() {
       else if (action === 'redo') ctx.onRedo()
       else if (action === 'delete_layer') ctx.onDeleteSelected()
       else if (action === 'escape') ctx.onEscape()
+      else if (
+        action === 'nudge_up' ||
+        action === 'nudge_down' ||
+        action === 'nudge_left' ||
+        action === 'nudge_right'
+      ) {
+        ctx.onNudge(action, e.shiftKey ? 40 : 10)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -1247,7 +1380,12 @@ export function PresentationStudioPage() {
 
   const handleStopRemote = async () => {
     if (!user) return
-    await endLiveRemoteSession({ presentationId: deck.id, hostUserId: user.id, code: remoteCode })
+    const res = await endLiveRemoteSession({ presentationId: deck.id, hostUserId: user.id, code: remoteCode })
+    if (!res.ok) {
+      setShareToast(res.error || 'Could not end active mobile remote pairing session.')
+      setTimeout(() => setShareToast(null), 4000)
+      return
+    }
     setRemoteCode(null)
     setRemoteModalOpen(false)
     setShareToast('Mobile remote pairing ended.')
@@ -1284,31 +1422,11 @@ export function PresentationStudioPage() {
   }
 
   const handleShareDeck = async () => {
-    if (isDirty) {
+    if (isDirty || (!deck.remoteUpdatedAt && saveStatus === 'Ready (Unsaved Blank)')) {
       const savedOk = await handleSaveChanges()
       if (!savedOk) return
     }
-    if (supabase && user) {
-      const { data } = await supabase
-        .from('shared_links')
-        .insert({
-          resource_type: 'presentation',
-          resource_id: deck.id,
-          permission: 'view',
-          created_by: user.id,
-        })
-        .select('token')
-        .single()
-      if (data?.token) {
-        await navigator.clipboard?.writeText(`${getShareOrigin()}/share/${data.token}`)
-        setShareToast('Permanent revocable share link copied!')
-        setTimeout(() => setShareToast(null), 3500)
-        return
-      }
-    }
-    await navigator.clipboard?.writeText(`${getShareOrigin()}/studio?deck=${deck.id}`)
-    setShareToast('Presentation link copied.')
-    setTimeout(() => setShareToast(null), 3500)
+    setShareModalOpen(true)
   }
 
   const saveVersionSnapshot = async () => {
@@ -1909,14 +2027,32 @@ export function PresentationStudioPage() {
             onTouchEnd={() => {
               pinchDistRef.current = null
             }}
-            className="rounded-2xl border border-[var(--lc-border)] bg-black/35 p-2 sm:p-4 overflow-auto h-[52vh] min-h-[320px] sm:h-[58vh] lg:h-[calc(100vh-250px)] w-full max-w-full"
+            className="relative rounded-2xl border border-[var(--lc-border)] bg-black/35 p-2 sm:p-4 overflow-auto h-[52vh] min-h-[320px] sm:h-[58vh] lg:h-[calc(100vh-250px)] w-full max-w-full"
           >
-            <div className="min-w-full min-h-full flex items-center justify-center">
+            {effectiveBackdrop?.imageUrl ? (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl z-0"
+              >
+                <div
+                  className="absolute inset-0 scale-105 bg-cover bg-center transition-all duration-300"
+                  style={{
+                    backgroundImage: `url("${effectiveBackdrop.imageUrl}")`,
+                    filter: `blur(${effectiveBackdrop.blurPx}px)`,
+                  }}
+                />
+                <div
+                  className="absolute inset-0 bg-[#0d0a16]"
+                  style={{ opacity: effectiveBackdrop.overlayOpacity }}
+                />
+              </div>
+            ) : null}
+            <div className="relative z-10 min-w-full min-h-full flex items-center justify-center">
               {currentSlide ? (
                 <SlideStageCanvas
                   deck={deck}
                   slide={currentSlide}
-                  editable
+                  editable={!contentLock.locked}
                   selectedLayerId={selectedLayerId}
                   onSelectLayer={(id) => {
                     setSelectedLayerId(id)
@@ -2039,8 +2175,8 @@ export function PresentationStudioPage() {
 
                 {(selectedLayer.type === 'text' || selectedLayer.type === 'metadata_tag') && selectedLayer.textStyle ? (
                   <div className="space-y-3 pt-2 border-t border-[var(--lc-border)]">
-                    <textarea
-                      rows={4}
+                    <AutoResizeTextarea
+                      minRows={4}
                       value={selectedLayer.content}
                       onChange={(e) => updateLayer(selectedLayer.id, { content: e.target.value })}
                       className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 text-sm"
@@ -2070,6 +2206,7 @@ export function PresentationStudioPage() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       {[
                         {
+                          label: 'Bold text',
                           active: selectedLayer.textStyle.bold,
                           icon: Bold,
                           onClick: () =>
@@ -2078,6 +2215,7 @@ export function PresentationStudioPage() {
                             }),
                         },
                         {
+                          label: 'Italic text',
                           active: selectedLayer.textStyle.italic,
                           icon: Italic,
                           onClick: () =>
@@ -2086,6 +2224,7 @@ export function PresentationStudioPage() {
                             }),
                         },
                         {
+                          label: 'Underline text',
                           active: selectedLayer.textStyle.underline,
                           icon: Underline,
                           onClick: () =>
@@ -2094,6 +2233,7 @@ export function PresentationStudioPage() {
                             }),
                         },
                         {
+                          label: 'Align text left',
                           active: selectedLayer.textStyle.textAlign === 'left',
                           icon: AlignLeft,
                           onClick: () =>
@@ -2102,6 +2242,7 @@ export function PresentationStudioPage() {
                             }),
                         },
                         {
+                          label: 'Align text center',
                           active: selectedLayer.textStyle.textAlign === 'center',
                           icon: AlignCenter,
                           onClick: () =>
@@ -2110,6 +2251,7 @@ export function PresentationStudioPage() {
                             }),
                         },
                         {
+                          label: 'Align text right',
                           active: selectedLayer.textStyle.textAlign === 'right',
                           icon: AlignRight,
                           onClick: () =>
@@ -2124,6 +2266,9 @@ export function PresentationStudioPage() {
                             key={i}
                             type="button"
                             onClick={btn.onClick}
+                            title={btn.label}
+                            aria-label={btn.label}
+                            aria-pressed={Boolean(btn.active)}
                             className={`p-2 rounded-lg border ${
                               btn.active ? 'bg-[#7041A5] border-[#7041A5] text-white' : 'border-[var(--lc-border)]'
                             }`}
@@ -2603,6 +2748,141 @@ export function PresentationStudioPage() {
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5"
                 />
               </div>
+
+              <div className="space-y-2.5 pt-3 border-t border-[var(--lc-border)]">
+                <p className="font-bold text-[#C4A5FF]">Studio Workspace Backdrop (UI Only)</p>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  Appears blurred behind the slide canvas while editing. Never alters exported slides.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 px-3 py-1.5 font-semibold text-[#C4A5FF] cursor-pointer">
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    <span>{backdropBusy ? 'Optimizing…' : 'Set My Backdrop'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={!userId || backdropBusy}
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0]
+                        e.target.value = ''
+                        if (!file || !userId) return
+                        setBackdropBusy(true)
+                        try {
+                          const opt = await optimizeImageForUpload(file, 1280, 0.78)
+                          const saved = await savePersonalStudioBackdrop(userId, {
+                            ...(personalBackdrop || DEFAULT_STUDIO_BACKDROP),
+                            imageUrl: opt.dataUrl,
+                            source: 'personal',
+                          })
+                          setPersonalBackdrop(saved)
+                          setShareToast('Personal Studio workspace backdrop updated.')
+                        } catch {
+                          setShareToast('Could not read backdrop image file.')
+                        } finally {
+                          setBackdropBusy(false)
+                        }
+                      }}
+                    />
+                  </label>
+                  {personalBackdrop?.imageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!userId) return
+                        void savePersonalStudioBackdrop(userId, null).then(() => {
+                          setPersonalBackdrop(null)
+                          setShareToast('Cleared personal backdrop override.')
+                        })
+                      }}
+                      className="rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 hover:border-red-400 text-[11px]"
+                    >
+                      Use Default
+                    </button>
+                  ) : null}
+                </div>
+
+                {effectiveBackdrop?.imageUrl ? (
+                  <div className="space-y-2 pt-1">
+                    <label className="block space-y-1">
+                      <span>Backdrop Blur ({effectiveBackdrop.blurPx}px)</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={28}
+                        value={effectiveBackdrop.blurPx}
+                        onChange={(e) => {
+                          const blurPx = Number(e.target.value)
+                          const next = { ...effectiveBackdrop, blurPx }
+                          if (personalBackdrop?.imageUrl && userId) {
+                            setPersonalBackdrop({ ...next, source: 'personal' })
+                            void savePersonalStudioBackdrop(userId, { ...next, source: 'personal' })
+                          } else {
+                            setGlobalBackdrop({ ...next, source: 'global' })
+                          }
+                        }}
+                        className="w-full accent-[#7041A5]"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span>Dimming Overlay ({Math.round(effectiveBackdrop.overlayOpacity * 100)}%)</span>
+                      <input
+                        type="range"
+                        min={15}
+                        max={90}
+                        value={Math.round(effectiveBackdrop.overlayOpacity * 100)}
+                        onChange={(e) => {
+                          const overlayOpacity = Number(e.target.value) / 100
+                          const next = { ...effectiveBackdrop, overlayOpacity }
+                          if (personalBackdrop?.imageUrl && userId) {
+                            setPersonalBackdrop({ ...next, source: 'personal' })
+                            void savePersonalStudioBackdrop(userId, { ...next, source: 'personal' })
+                          } else {
+                            setGlobalBackdrop({ ...next, source: 'global' })
+                          }
+                        }}
+                        className="w-full accent-[#7041A5]"
+                      />
+                    </label>
+                  </div>
+                ) : null}
+
+                {canGlobalEditTemplates && userId ? (
+                  <div className="pt-1 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={backdropBusy || (!effectiveBackdrop?.imageUrl && !globalBackdrop.imageUrl)}
+                      onClick={async () => {
+                        setBackdropBusy(true)
+                        const base = effectiveBackdrop || globalBackdrop
+                        const res = await saveStudioGlobalBackdrop({ ...base, source: 'global' }, userId)
+                        setGlobalBackdrop(res.config)
+                        setBackdropBusy(false)
+                        setShareToast(res.error || 'Published global Studio workspace backdrop for all users.')
+                      }}
+                      className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 px-3 py-1.5 text-[11px] font-semibold text-[#C4A5FF] disabled:opacity-50"
+                    >
+                      Save as Global Default Backdrop
+                    </button>
+                    {globalBackdrop.imageUrl ? (
+                      <button
+                        type="button"
+                        disabled={backdropBusy}
+                        onClick={async () => {
+                          setBackdropBusy(true)
+                          const res = await saveStudioGlobalBackdrop({ ...DEFAULT_STUDIO_BACKDROP, imageUrl: '', source: 'default' }, userId)
+                          setGlobalBackdrop(res.config)
+                          setBackdropBusy(false)
+                          setShareToast(res.error || 'Removed global Studio workspace backdrop.')
+                        }}
+                        className="rounded-xl border border-red-500/35 px-2.5 py-1.5 text-[11px] text-red-300"
+                      >
+                        Clear Global
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -2760,8 +3040,14 @@ export function PresentationStudioPage() {
             requestDeckSwitch(
               'Start new presentation?',
               `You have unsaved changes in "${deck.title}". Save before creating "${newDeck.title}"?`,
-              () => {
-                loadDeckIntoSession(newDeck, newDeck.slides.every((s) => s.layers.length === 0))
+              async () => {
+                const isBlankDeck = newDeck.slides.every((s) => s.layers.length === 0)
+                if (!isBlankDeck && userId) {
+                  const res = await saveDeckExplicit(newDeck, userId)
+                  loadDeckIntoSession(res.savedDeck ?? newDeck, false)
+                  return
+                }
+                loadDeckIntoSession(newDeck, isBlankDeck)
               }
             )
           }}
@@ -3339,13 +3625,40 @@ export function PresentationStudioPage() {
           targetDeckTitle={deck.title}
           willReplaceContent={deckHasMeaningfulContent(deck)}
           canEditTemplate={(tpl) =>
-            Boolean(
-              userId &&
-                !isSuspended &&
-                (canGlobalEditTemplates || (!isStarterTemplateId(tpl.id) && tpl.creator_id === userId && !tpl.is_featured && !tpl.is_platform_approved))
-            )
+            getTemplatePermissions(tpl, {
+              userId,
+              isPlatformOwner,
+              isSuperAdmin,
+              isPlatformAdmin,
+              isSuspended,
+            }).canEditDirect
+          }
+          canDeleteTemplate={(tpl) =>
+            getTemplatePermissions(tpl, {
+              userId,
+              isPlatformOwner,
+              isSuperAdmin,
+              isPlatformAdmin,
+              isSuspended,
+            }).canDelete
           }
           onEditTemplate={(tpl) => setEditStudioTemplate(tpl)}
+          onDeleteTemplate={async (tpl) => {
+            if (!userId || !window.confirm(`Delete template "${tpl.title}"?`)) return
+            try {
+              await deleteUserTemplateUnified(tpl.id, userId, {
+                isAdmin: isPlatformAdmin,
+                isSuperAdmin,
+                isPlatformOwner,
+              })
+              setStudioTemplates((prev) => prev.filter((item) => item.id !== tpl.id))
+              setShareToast(`Deleted template "${tpl.title}".`)
+              setTimeout(() => setShareToast(null), 3500)
+            } catch (err) {
+              setShareToast(err instanceof Error ? err.message : 'Could not delete template.')
+              setTimeout(() => setShareToast(null), 4000)
+            }
+          }}
           onApplyTemplate={(tpl) => {
             commitDeck(
               (prev) => applyTemplateToDeck(prev, tpl),
@@ -3362,13 +3675,15 @@ export function PresentationStudioPage() {
       {editStudioTemplate && userId ? (
         <TemplateEditorModal
           initialTemplate={editStudioTemplate}
-          canEditOriginal={Boolean(
-            canGlobalEditTemplates ||
-              (!isStarterTemplateId(editStudioTemplate.id) &&
-                editStudioTemplate.creator_id === userId &&
-                !editStudioTemplate.is_featured &&
-                !editStudioTemplate.is_platform_approved)
-          )}
+          canEditOriginal={
+            getTemplatePermissions(editStudioTemplate, {
+              userId,
+              isPlatformOwner,
+              isSuperAdmin,
+              isPlatformAdmin,
+              isSuspended,
+            }).canEditDirect
+          }
           isAdminMode={canGlobalEditTemplates}
           onClose={() => setEditStudioTemplate(null)}
           onSave={async (input, asNewCopy) => {
@@ -3792,6 +4107,21 @@ export function PresentationStudioPage() {
             </div>
           </div>
         </div>
+      ) : null}
+
+      {shareModalOpen ? (
+        <ShareResourceModal
+          resourceType="presentation"
+          resourceId={deck.id}
+          resourceTitle={deck.title}
+          fallbackPath={`/studio?deck=${deck.id}`}
+          userId={userId}
+          onClose={() => setShareModalOpen(false)}
+          onNotify={(msg) => {
+            setShareToast(msg)
+            setTimeout(() => setShareToast(null), 3500)
+          }}
+        />
       ) : null}
     </div>
   )

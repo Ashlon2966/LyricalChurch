@@ -8,6 +8,7 @@ import {
   LayoutTemplate,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react'
 import { templateToPreviewDeck } from '../../lib/templateLibrary'
@@ -251,7 +252,9 @@ export function StudioTemplateGalleryModal({
   targetDeckTitle,
   willReplaceContent,
   canEditTemplate,
+  canDeleteTemplate,
   onEditTemplate,
+  onDeleteTemplate,
   onApplyTemplate,
   onClose,
 }: {
@@ -259,7 +262,9 @@ export function StudioTemplateGalleryModal({
   targetDeckTitle: string
   willReplaceContent: boolean
   canEditTemplate?: (tpl: Template) => boolean
+  canDeleteTemplate?: (tpl: Template) => boolean
   onEditTemplate?: (tpl: Template) => void
+  onDeleteTemplate?: (tpl: Template) => void
   onApplyTemplate: (tpl: Template) => void
   onClose: () => void
 }) {
@@ -370,11 +375,23 @@ export function StudioTemplateGalleryModal({
                     <button
                       type="button"
                       onClick={() => onEditTemplate(tpl)}
-                      title="Edit template globally or save custom slides"
+                      title="Edit template slides"
+                      aria-label={`Edit ${tpl.title}`}
                       className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 text-[#C4A5FF] px-3 py-2 text-xs font-semibold transition"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                       <span>Edit</span>
+                    </button>
+                  ) : null}
+                  {canDeleteTemplate && onDeleteTemplate && canDeleteTemplate(tpl) ? (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteTemplate(tpl)}
+                      title="Delete template"
+                      aria-label={`Delete ${tpl.title}`}
+                      className="inline-flex items-center justify-center rounded-xl border border-red-500/35 text-red-300 hover:bg-red-500/15 p-2 text-xs transition"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   ) : null}
                 </div>

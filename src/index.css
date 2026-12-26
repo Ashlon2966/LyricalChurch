@@ -47,6 +47,15 @@
     color: var(--lc-text);
     transition: background-color 0.2s ease, color 0.2s ease;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(139, 92, 246, 0.85);
+    outline-offset: 2px;
+  }
 }
 
 /* Custom sleek scrollbars */
@@ -85,6 +94,53 @@
   box-shadow:
     0 0 28px rgba(139, 92, 246, 0.26),
     0 14px 28px -12px rgba(16, 16, 20, 0.52);
+}
+
+/* Studio Layer Animations & Slide Transitions (shared identically between preview & live presentation) */
+@keyframes lcAnimFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes lcAnimFadeOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes lcAnimSlideUp {
+  from { opacity: 0; translate: 0 28px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes lcAnimSlideLeft {
+  from { opacity: 0; translate: 36px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes lcAnimZoomIn {
+  from { opacity: 0; scale: 0.9; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes lcAnimRotateIn {
+  from { opacity: 0; scale: 0.92; rotate: -4deg; }
+  to { opacity: 1; scale: 1; rotate: 0deg; }
+}
+@keyframes lcAnimBlurReveal {
+  from { opacity: 0; filter: blur(10px); }
+  to { opacity: 1; filter: blur(0); }
+}
+
+@keyframes lcSlideTransFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes lcSlideTransSlide {
+  from { opacity: 0; transform: translateX(32px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes lcSlideTransZoom {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes lcSlideTransFlip {
+  from { opacity: 0; transform: perspective(900px) rotateY(8deg); }
+  to { opacity: 1; transform: perspective(900px) rotateY(0deg); }
 }
 
 .lc-gradient-text {

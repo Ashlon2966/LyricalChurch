@@ -244,24 +244,127 @@ export async function lookupLiveRemoteSession(params: {
   }
 }
 
+export async function broadcastLiveSessionEvent(params: {
+  presentationId: string
+  event: 'session_ended'
+  payload: Record<string, unknown>
+}): Promise<void> {
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const bc = new BroadcastChannel(`lc-live:${params.presentationId}`)
+      bc.postMessage({ type: params.event, ...params.payload })
+      bc.close()
+    } catch {
+      // Ignore BroadcastChannel errors in restricted contexts
+    }
+  }
+  if (!supabase || (typeof navigator !== 'undefined' && !navigator.onLine)) return
+
+  const topicName = `live:${params.presentationId}`
+  const existingChannel = supabase
+    .getChannels?.()
+    .find((ch) => ch.topic === topicName || ch.topic === `realtime:${topicName}`)
+
+  // Reuse an already-subscribed live channel in the current tab without tearing it down
+  if (existingChannel && existingChannel.state === 'joined') {
+    try {
+      await existingChannel.send({ type: 'broadcast', event: params.event, payload: params.payload })
+      return
+    } catch {
+      // Fall through to ephemeral broadcast if existing send fails
+    }
+  }
+
+  const channel = supabase.channel(topicName)
+  try {
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        resolve()
+      }
+      const timeout = setTimeout(finish, 1800)
+      channel.subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          clearTimeout(timeout)
+          void channel
+            .send({ type: 'broadcast', event: params.event, payload: params.payload })
+            .finally(finish)
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          clearTimeout(timeout)
+          finish()
+        }
+      })
+    })
+  } finally {
+    if (!existingChannel || existingChannel !== channel) {
+      void supabase.removeChannel(channel)
+    }
+  }
+}
+
 export async function endLiveRemoteSession(params: {
   presentationId: string
   hostUserId: string
   code?: string | null
-}): Promise<void> {
-  if (!supabase) return
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanCode = params.code ? normalizeRemoteCode(params.code) : null
+  if (!supabase) {
+    await broadcastLiveSessionEvent({
+      presentationId: params.presentationId,
+      event: 'session_ended',
+      payload: { presentationId: params.presentationId, code: cleanCode, endedAt: new Date().toISOString() },
+    })
+    return { ok: true }
+  }
   try {
     let q = supabase
       .from('live_presentation_sessions')
       .update({ is_active: false })
       .eq('presentation_id', params.presentationId)
-      .eq('host_user_id', params.hostUserId)
-    if (params.code) {
-      q = q.eq('remote_code', normalizeRemoteCode(params.code))
+      .eq('is_active', true)
+    if (cleanCode) {
+      q = q.eq('remote_code', cleanCode)
+    } else {
+      q = q.eq('host_user_id', params.hostUserId)
     }
-    await q
-  } catch {
-    // non-fatal cleanup
+    const { data: updatedRows, error } = await q.select('id, remote_code')
+    if (error) {
+      return { ok: false, error: getSupabaseErrorMessage(error, 'Could not end live remote session.') }
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      if (cleanCode) {
+        const { data: existing } = await supabase
+          .from('live_presentation_sessions')
+          .select('id, host_user_id, is_active')
+          .eq('presentation_id', params.presentationId)
+          .eq('remote_code', cleanCode)
+          .limit(1)
+          .maybeSingle()
+        if (existing && existing.is_active && existing.host_user_id !== params.hostUserId) {
+          return {
+            ok: false,
+            error:
+              'Only the host who created this pairing code can terminate its active database session.',
+          }
+        }
+      }
+    }
+
+    await broadcastLiveSessionEvent({
+      presentationId: params.presentationId,
+      event: 'session_ended',
+      payload: {
+        presentationId: params.presentationId,
+        code: cleanCode,
+        endedAt: new Date().toISOString(),
+      },
+    })
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: getSupabaseErrorMessage(err, 'Could not end live remote session.') }
   }
 }
 
@@ -404,10 +507,45 @@ export async function acceptCollaborationInvitation(params: {
   }
 
   try {
+    // Prefer secure SECURITY DEFINER RPC (supports shareable empty-email invites and adds workspace_members safely)
+    const cleanToken = params.token.trim()
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc('accept_collaboration_invitation_by_token', {
+      p_token: cleanToken,
+    })
+    const row = (Array.isArray(rpcRes) ? rpcRes[0] : rpcRes) as {
+      invitation_id?: string
+      presentation_id?: string | null
+      workspace_id?: string | null
+      role?: string
+    } | null
+    if (!rpcErr && row?.invitation_id) {
+      return {
+        ok: true,
+        presentationId: row.presentation_id ?? null,
+        workspaceId: row.workspace_id ?? null,
+      }
+    }
+    if (rpcErr) {
+      const rpcErrCode = (rpcErr as { code?: string }).code ?? ''
+      const rpcErrMsg = (rpcErr as { message?: string }).message ?? ''
+      const missingRpc =
+        rpcErrCode === '42883' ||
+        rpcErrCode === 'PGRST202' ||
+        /could not find the function/i.test(rpcErrMsg)
+      if (!missingRpc) {
+        return {
+          ok: false,
+          presentationId: null,
+          workspaceId: null,
+          error: getSupabaseErrorMessage(rpcErr, 'Could not accept collaboration invitation.'),
+        }
+      }
+    }
+
     const { data: inv, error: findErr } = await supabase
       .from('invitations')
       .select('id, workspace_id, presentation_id, role, status, invited_email')
-      .eq('token', params.token.trim())
+      .eq('token', cleanToken)
       .maybeSingle()
 
     if (findErr || !inv) {

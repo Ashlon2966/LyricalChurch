@@ -13,6 +13,11 @@ export type SyncEntityType =
   | 'bible_bookmark'
   | 'journal_entry'
   | 'service_plan'
+  | 'song'
+  | 'song_version'
+  | 'template'
+  | 'song_arrangement'
+  | 'testimony'
 
 export type SyncOperationStatus = 'pending' | 'syncing' | 'failed' | 'conflict' | 'synced'
 
@@ -242,8 +247,26 @@ export function buildUserScopedKey(
 export async function lockSessionLocalPointers(userId?: string | null): Promise<void> {
   try {
     window.localStorage.removeItem('lyricalchurch-active-deck-id')
+    window.localStorage.removeItem('lc-fav-fonts')
     if (userId) {
       window.localStorage.removeItem(`lyricalchurch-active-deck-id:${userId}`)
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const toDelete: string[] = []
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const k = window.sessionStorage.key(i)
+        if (k && k.startsWith('lc_gdrive_token:')) {
+          toDelete.push(k)
+        }
+      }
+      for (const k of toDelete) {
+        window.sessionStorage.removeItem(k)
+      }
     }
   } catch {
     // ignore

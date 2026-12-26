@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lyricalchurch-shell-v3'
+const CACHE_NAME = 'lyricalchurch-shell-v4'
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon.svg']
 
 self.addEventListener('install', (event) => {
@@ -36,11 +36,13 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return
 
   const url = new URL(request.url)
-  // Never intercept Supabase API, auth callbacks, storage, functions, or external origins
+  // Never intercept Supabase API, auth callbacks, storage, functions, large Bible PDFs, range requests, or external origins
   if (
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api') ||
-    url.pathname.startsWith('/auth')
+    url.pathname.startsWith('/auth') ||
+    url.pathname.startsWith('/bible/pdfs/') ||
+    request.headers.has('range')
   ) {
     return
   }

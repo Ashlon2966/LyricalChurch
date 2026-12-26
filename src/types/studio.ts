@@ -155,6 +155,7 @@ export interface DimensionPreset {
 
 export const DIMENSION_PRESETS: DimensionPreset[] = [
   { id: '16:9', label: '16:9 Widescreen (HD)', width: 1920, height: 1080, unit: 'px' },
+  { id: '16:10', label: '16:10 Stage Projection', width: 1920, height: 1200, unit: 'px' },
   { id: '4:3', label: '4:3 Standard Projector', width: 1440, height: 1080, unit: 'px' },
   { id: '1:1', label: '1:1 Square Social', width: 1080, height: 1080, unit: 'px' },
   { id: '9:16', label: '9:16 Vertical Mobile', width: 1080, height: 1920, unit: 'px' },
@@ -174,6 +175,8 @@ export interface PresentationDeck {
   unit: 'px' | 'mm' | 'in'
   workspaceId?: string | null
   songId?: string | null
+  songVersionId?: string | null
+  songVersionSourceKind?: string | null
   isPublic?: boolean
   publicationStatus?: PresentationPublicationStatus
   reviewNote?: string

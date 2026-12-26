@@ -32,9 +32,9 @@ test('Phase 4 (1): parseAndSanitizeBackupPayload strips dangerous keys and caps 
   assert.equal(parseAndSanitizeBackupPayload('[]').ok, false)
 })
 
-test('Phase 4 (2): PWA Service Worker v3 refreshes HTML navigations & mutable files cleanly and skips auth', () => {
+test('Phase 4 (2): PWA Service Worker v4 refreshes HTML navigations & mutable files cleanly and skips auth & pdf bytes', () => {
   const swSrc = readFileSync(path.join(root, 'public/sw.js'), 'utf8')
-  assert.match(swSrc, /lyricalchurch-shell-v3/)
+  assert.match(swSrc, /lyricalchurch-shell-v4/)
   assert.match(swSrc, /url\.pathname\.startsWith\('\/auth'\)/)
   assert.match(swSrc, /url\.pathname\.startsWith\('\/assets\/'\)/)
   assert.match(swSrc, /SKIP_WAITING/)

@@ -1,21 +1,29 @@
 import type { Song } from '../types/database'
 
 export type SongDuplicateKind = 'original' | 'variant' | 'remix'
-export type SongReviewState = 'published' | 'private' | 'pending_review'
+export type SongReviewState = 'published' | 'private' | 'pending_review' | 'changes_requested'
 
 export interface SongVariantMeta {
   kind: SongDuplicateKind
   parentSongId: string | null
+  prevVersionId: string | null
   remixOfId: string | null
   versionLabel: string
+  versionNumber: number
   changedAspects: string[]
   reviewStatus: SongReviewState
+  reviewNote: string
+  reviewerId: string | null
+  reviewedAt: string | null
+  submittedAt: string | null
   visibleOccasionTags: string[]
 }
 
 export interface OrganizedSongVersion {
   song: Song
   isOriginal: boolean
+  isLatest: boolean
+  isOlderReviewed: boolean
   meta: SongVariantMeta
   changeGroup: string
   changeBadges: string[]
@@ -27,10 +35,16 @@ export function parseSongVariantMeta(song: Pick<Song, 'occasion_tags' | 'is_publ
   const tags = Array.isArray(song.occasion_tags) ? song.occasion_tags : []
   let kind: SongDuplicateKind = 'original'
   let parentSongId: string | null = null
+  let prevVersionId: string | null = null
   let remixOfId: string | null = null
   let versionLabel = ''
+  let versionNumber = 1
   let changedAspects: string[] = []
   let reviewTag = ''
+  let reviewNote = ''
+  let reviewerId: string | null = null
+  let reviewedAt: string | null = null
+  let submittedAt: string | null = null
   const visibleOccasionTags: string[] = []
 
   for (const raw of tags) {
@@ -48,10 +62,14 @@ export function parseSongVariantMeta(song: Pick<Song, 'occasion_tags' | 'is_publ
       kind = v
     } else if (k === 'parent' && v) {
       parentSongId = v
+    } else if (k === 'prev' && v) {
+      prevVersionId = v
     } else if (k === 'remix_of' && v) {
       remixOfId = v
     } else if (k === 'ver' && v) {
       versionLabel = v
+    } else if (k === 'vnum' && /^\d+$/.test(v)) {
+      versionNumber = Math.max(1, Number(v))
     } else if (k === 'changes' && v) {
       changedAspects = v
         .split(',')
@@ -59,21 +77,41 @@ export function parseSongVariantMeta(song: Pick<Song, 'occasion_tags' | 'is_publ
         .filter(Boolean)
     } else if (k === 'review' && v) {
       reviewTag = v
+    } else if (k === 'rnote' && v) {
+      try {
+        reviewNote = decodeURIComponent(v)
+      } catch {
+        reviewNote = v
+      }
+    } else if (k === 'reviewer' && v) {
+      reviewerId = v
+    } else if (k === 'reviewed_at' && v) {
+      reviewedAt = v
+    } else if (k === 'submitted_at' && v) {
+      submittedAt = v
     }
   }
 
   let reviewStatus: SongReviewState = 'published'
   if (song.is_public === false || song.moderation_status === 'unpublished') {
-    reviewStatus = reviewTag === 'pending' ? 'pending_review' : 'private'
+    if (reviewTag === 'pending') reviewStatus = 'pending_review'
+    else if (reviewTag === 'changes_requested') reviewStatus = 'changes_requested'
+    else reviewStatus = 'private'
   }
 
   return {
     kind,
     parentSongId,
+    prevVersionId,
     remixOfId,
     versionLabel,
+    versionNumber,
     changedAspects,
     reviewStatus,
+    reviewNote,
+    reviewerId,
+    reviewedAt,
+    submittedAt,
     visibleOccasionTags,
   }
 }
@@ -83,10 +121,17 @@ export function encodeSongVariantTags(
   meta: {
     kind?: SongDuplicateKind
     parentSongId?: string | null
+    prevVersionId?: string | null
     remixOfId?: string | null
     versionLabel?: string
+    versionNumber?: number
     changedAspects?: string[]
     reviewPending?: boolean
+    reviewStatus?: SongReviewState
+    reviewNote?: string | null
+    reviewerId?: string | null
+    reviewedAt?: string | null
+    submittedAt?: string | null
   }
 ): string[] {
   const cleanVisible = (baseTags ?? []).filter(
@@ -99,11 +144,17 @@ export function encodeSongVariantTags(
   if (meta.parentSongId?.trim()) {
     out.push(`lc:parent=${meta.parentSongId.trim()}`)
   }
+  if (meta.prevVersionId?.trim()) {
+    out.push(`lc:prev=${meta.prevVersionId.trim()}`)
+  }
   if (meta.remixOfId?.trim()) {
     out.push(`lc:remix_of=${meta.remixOfId.trim()}`)
   }
   if (meta.versionLabel?.trim()) {
     out.push(`lc:ver=${meta.versionLabel.trim().slice(0, 60)}`)
+  }
+  if (meta.versionNumber && meta.versionNumber > 1) {
+    out.push(`lc:vnum=${Math.round(meta.versionNumber)}`)
   }
   if (meta.changedAspects && meta.changedAspects.length > 0) {
     const cleanAspects = meta.changedAspects
@@ -114,8 +165,22 @@ export function encodeSongVariantTags(
       out.push(`lc:changes=${cleanAspects.join(',')}`)
     }
   }
-  if (meta.reviewPending) {
+  if (meta.reviewPending || meta.reviewStatus === 'pending_review') {
     out.push('lc:review=pending')
+  } else if (meta.reviewStatus === 'changes_requested') {
+    out.push('lc:review=changes_requested')
+  }
+  if (meta.reviewNote?.trim()) {
+    out.push(`lc:rnote=${encodeURIComponent(meta.reviewNote.trim().slice(0, 220))}`)
+  }
+  if (meta.reviewerId?.trim()) {
+    out.push(`lc:reviewer=${meta.reviewerId.trim()}`)
+  }
+  if (meta.reviewedAt?.trim()) {
+    out.push(`lc:reviewed_at=${meta.reviewedAt.trim()}`)
+  }
+  if (meta.submittedAt?.trim()) {
+    out.push(`lc:submitted_at=${meta.submittedAt.trim()}`)
   }
   return out
 }
@@ -210,6 +275,8 @@ export function organizeSongFamilyVersions(params: {
     return {
       song: v,
       isOriginal: false,
+      isLatest: false,
+      isOlderReviewed: false,
       meta: vMeta,
       changeGroup: diff.changeGroup,
       changeBadges: diff.changeBadges,
@@ -220,13 +287,18 @@ export function organizeSongFamilyVersions(params: {
     const pa = GROUP_PRIORITY[a.changeGroup] ?? 9
     const pb = GROUP_PRIORITY[b.changeGroup] ?? 9
     if (pa !== pb) return pa - pb
+    if (a.meta.versionNumber !== b.meta.versionNumber) {
+      return b.meta.versionNumber - a.meta.versionNumber
+    }
     return (a.meta.versionLabel || a.song.title).localeCompare(b.meta.versionLabel || b.song.title)
   })
 
-  return [
+  const rawList: OrganizedSongVersion[] = [
     {
       song: originalSong,
       isOriginal: true,
+      isLatest: false,
+      isOlderReviewed: false,
       meta: originalMeta,
       changeGroup: 'Original',
       changeBadges: [
@@ -236,4 +308,32 @@ export function organizeSongFamilyVersions(params: {
     },
     ...variantEntries,
   ]
+
+  // Distinguish latest reviewed/published version vs older reviewed versions cleanly
+  const publishedOrReviewed = rawList.filter((entry) => entry.meta.reviewStatus === 'published')
+  const latestPublished =
+    publishedOrReviewed.length > 0
+      ? publishedOrReviewed.reduce((best, item) => {
+          if (item.meta.versionNumber !== best.meta.versionNumber) {
+            return item.meta.versionNumber > best.meta.versionNumber ? item : best
+          }
+          const tBest = Date.parse(best.song.updated_at || best.song.created_at || '1970-01-01')
+          const tItem = Date.parse(item.song.updated_at || item.song.created_at || '1970-01-01')
+          return tItem > tBest ? item : best
+        })
+      : rawList[0]
+
+  return rawList.map((entry) => {
+    const isLatest = Boolean(latestPublished && entry.song.id === latestPublished.song.id)
+    const isOlderReviewed =
+      !isLatest &&
+      (entry.meta.reviewStatus === 'published' ||
+        entry.meta.reviewStatus === 'changes_requested' ||
+        Boolean(entry.meta.reviewedAt))
+    return {
+      ...entry,
+      isLatest,
+      isOlderReviewed,
+    }
+  })
 }

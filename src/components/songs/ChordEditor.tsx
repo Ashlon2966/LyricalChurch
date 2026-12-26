@@ -27,6 +27,7 @@ import {
 } from '../../lib/songArrangement'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
 import { saveLocalSongChords } from '../../services/songStore'
+import { AutoResizeTextarea } from '../ui/AutoResizeTextarea'
 import type { LyricSection } from '../../types/database'
 
 const QUICK_CHORD_SECTIONS = [
@@ -403,9 +404,9 @@ export function ChordEditor({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-semibold text-[var(--lc-text-muted)]">ChordPro Input ([Chord]Word)</p>
-          <textarea
+          <AutoResizeTextarea
             ref={textareaRef}
-            rows={12}
+            minRows={12}
             value={chordProText}
             onChange={(e) => setChordProText(e.target.value)}
             className="w-full rounded-2xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-4 font-mono text-xs sm:text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50"

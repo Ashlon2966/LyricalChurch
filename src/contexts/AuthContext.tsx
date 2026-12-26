@@ -13,7 +13,10 @@ import {
   type ProfileRecoveryClient,
 } from '../lib/profileRecovery'
 import { isTauriRuntime } from '../lib/runtime'
+import { normalizeUsername } from '../lib/username'
+import { syncOwnerIdentityToContactConfig } from '../lib/platformUiSettings'
 import { getSupabaseErrorMessage, isSupabaseConfigured, supabase } from '../lib/supabase'
+import { clearAllGoogleDriveTokens } from '../lib/googleDrive'
 import { lockSessionLocalPointers } from '../services/localCache'
 import { appSyncCoordinator } from '../services/syncEngine'
 import type { PlatformRole, Profile } from '../types/database'
@@ -49,12 +52,12 @@ interface AuthContextValue {
   isPasswordRecovery: boolean
   providersEnabled: AuthProviderFlags
   signIn: (email: string, password: string) => Promise<AuthResult>
-  signUp: (email: string, password: string, fullName: string, churchName?: string) => Promise<AuthResult>
+  signUp: (email: string, password: string, fullName: string, churchName?: string, username?: string) => Promise<AuthResult>
   signInWithGoogle: () => Promise<AuthResult>
   signInWithProvider: (provider: 'google' | 'azure' | 'apple') => Promise<AuthResult>
   sendPasswordReset: (email: string) => Promise<AuthResult>
   updatePassword: (newPassword: string) => Promise<AuthResult>
-  requestEmailChange: (newEmail: string) => Promise<AuthResult & { confirmationPending?: boolean }>
+  requestEmailChange: (newEmail: string, currentPassword?: string) => Promise<AuthResult & { confirmationPending?: boolean }>
   clearPasswordRecovery: () => void
   signOut: () => Promise<void>
   refreshProfile: () => Promise<void>
@@ -207,13 +210,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!active) return
       let validSession = data.session
 
-      // When online, verify session JWT against Supabase Auth server (never trust stale local token blindly)
+      // When online, verify session JWT against Supabase Auth server (only revoke on genuine auth rejection, not transient network hiccups)
       if (validSession && navigator.onLine && supabase) {
-        const { error: userErr } = await supabase.auth.getUser()
-        if (userErr) {
-          await lockSessionLocalPointers(validSession.user.id)
-          await supabase.auth.signOut()
-          validSession = null
+        try {
+          const { error: userErr } = await supabase.auth.getUser()
+          if (userErr) {
+            const status = (userErr as { status?: number }).status
+            const msg = String(userErr.message || '')
+            const isExplicitInvalidAuth =
+              status === 401 ||
+              status === 403 ||
+              /invalid.*jwt|jwt.*expired|user.*not.*found|session.*not.*found|refresh.*token/i.test(msg)
+            if (isExplicitInvalidAuth) {
+              await lockSessionLocalPointers(validSession.user.id)
+              await supabase.auth.signOut()
+              validSession = null
+            }
+          }
+        } catch {
+          // Keep session on transient network error
         }
       }
 
@@ -279,12 +294,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (coord.shouldSyncActiveUser(nextUid)) {
           void appSyncCoordinator.setActiveUser(nextUid)
         }
+        window.dispatchEvent(new CustomEvent('lc-theme-sync', { detail: { userId: nextUid } }))
       } else {
         activeProfileOwnerRef.current = null
         coord.resetForSignOut()
         if (coord.shouldSyncActiveUser(null)) {
           void appSyncCoordinator.setActiveUser(null)
         }
+        window.dispatchEvent(new CustomEvent('lc-theme-sync', { detail: { userId: null } }))
         setProfile(null)
         setRoles([])
         setIsPlatformOwner(false)
@@ -315,12 +332,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     email: string,
     password: string,
     fullName: string,
-    churchName = ''
+    churchName = '',
+    username = ''
   ): Promise<AuthResult> => {
     if (!supabase) return { error: notConfiguredError }
     if (!navigator.onLine) {
       return { error: 'Cannot create a new account while offline. Please connect to the internet.' }
     }
+    const cleanUsername = normalizeUsername(username)
     const { data, error } = await supabase.auth.signUp({
       email,
       password,
@@ -330,6 +349,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           full_name: fullName,
           display_name: fullName || email.split('@')[0],
           church_name: churchName,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
         },
       },
     })
@@ -381,7 +401,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const requestEmailChange = async (
-    newEmail: string
+    newEmail: string,
+    currentPassword?: string
   ): Promise<AuthResult & { confirmationPending?: boolean }> => {
     if (!supabase || !user) return { error: notConfiguredError }
     if (!navigator.onLine) {
@@ -393,6 +414,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     if (user.email && user.email.trim().toLowerCase() === clean) {
       return { error: 'New email address matches your current email.' }
+    }
+    const provider = user.app_metadata?.provider
+    if ((!provider || provider === 'email') && user.email) {
+      if (!currentPassword) {
+        return { error: 'Please confirm your current password before changing your login email.' }
+      }
+      const { error: reauthErr } = await supabase.auth.signInWithPassword({
+        email: user.email,
+        password: currentPassword,
+      })
+      if (reauthErr) {
+        return { error: 'Current password verification failed. Email address was not changed.' }
+      }
     }
     const { error } = await supabase.auth.updateUser(
       { email: clean },
@@ -410,8 +444,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const prevUserId = user?.id
     authCoordRef.current.resetForSignOut()
     authCoordRef.current.shouldSyncActiveUser(null)
+    clearAllGoogleDriveTokens()
     await appSyncCoordinator.setActiveUser(null)
     await lockSessionLocalPointers(prevUserId)
+    window.dispatchEvent(new CustomEvent('lc-theme-sync', { detail: { userId: null } }))
     activeProfileOwnerRef.current = null
     setProfile(null)
     setRoles([])
@@ -437,11 +473,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user.id,
       patch as Record<string, unknown>
     )
-    if (res.error) return { error: res.error }
+    if (res.error) {
+      if (/duplicate key|unique constraint|username/i.test(res.error)) {
+        return { error: 'That username is already taken. Try one of the suggested alternatives.' }
+      }
+      return { error: res.error }
+    }
     if (res.data) {
       activeProfileOwnerRef.current =
         typeof res.data.id === 'string' && res.data.id ? res.data.id : user.id
-      setProfile(res.data as unknown as Profile)
+      const savedProf = res.data as unknown as Profile
+      setProfile(savedProf)
+      if (isPlatformOwner) {
+        void syncOwnerIdentityToContactConfig(savedProf)
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('lc-profile-updated', {
+            detail: {
+              userId: user.id,
+              username: savedProf.username ?? null,
+            },
+          })
+        )
+      }
     }
     return { error: null, warning: res.warning ?? null }
   }

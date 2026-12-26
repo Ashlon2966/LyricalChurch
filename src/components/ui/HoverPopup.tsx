@@ -1,10 +1,11 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { cn } from '../../lib/utils'
 
 export function HoverPopup({
   title,
   subtitle,
   details,
+  interactiveContent,
   align = 'center',
   className,
   children,
@@ -12,11 +13,36 @@ export function HoverPopup({
   title: string
   subtitle?: string
   details?: string[]
+  interactiveContent?: ReactNode
   align?: 'left' | 'center' | 'right'
   className?: string
   children: ReactNode
 }) {
-  const [open, setOpen] = useState(false)
+  const [hoverOpen, setHoverOpen] = useState(false)
+  const [pinnedOpen, setPinnedOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const open = hoverOpen || pinnedOpen
+
+  useEffect(() => {
+    if (!pinnedOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPinnedOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPinnedOpen(false)
+        setHoverOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [pinnedOpen])
 
   const alignCls =
     align === 'left'
@@ -27,18 +53,34 @@ export function HoverPopup({
 
   return (
     <div
+      ref={wrapRef}
       className={cn('relative inline-flex', className)}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={() => setOpen(false)}
+      onMouseEnter={() => setHoverOpen(true)}
+      onMouseLeave={() => setHoverOpen(false)}
+      onFocus={() => setHoverOpen(true)}
+      onBlur={(e) => {
+        if (!wrapRef.current?.contains(e.relatedTarget as Node | null)) {
+          setHoverOpen(false)
+        }
+      }}
     >
-      {children}
+      <div
+        onClick={(e) => {
+          if (interactiveContent) {
+            e.preventDefault()
+            e.stopPropagation()
+            setPinnedOpen((v) => !v)
+          }
+        }}
+      >
+        {children}
+      </div>
       {open ? (
         <div
           role="tooltip"
           className={cn(
-            'pointer-events-none hidden sm:block absolute bottom-full mb-2 z-50 w-56 rounded-xl border border-[#8B5CF6]/45 bg-[#16141F]/95 backdrop-blur-md p-2.5 shadow-xl text-left text-white',
+            'absolute bottom-full mb-2 z-50 w-64 rounded-xl border border-[#8B5CF6]/45 bg-[#16141F]/95 backdrop-blur-md p-3 shadow-xl text-left text-white',
+            interactiveContent ? 'pointer-events-auto block' : 'pointer-events-none hidden sm:block',
             alignCls
           )}
         >
@@ -56,6 +98,7 @@ export function HoverPopup({
               ))}
             </div>
           ) : null}
+          {interactiveContent ? <div className="mt-2 pt-2 border-t border-white/10">{interactiveContent}</div> : null}
         </div>
       ) : null}
     </div>

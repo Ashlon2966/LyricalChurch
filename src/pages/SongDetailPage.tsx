@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
   BookOpen,
@@ -14,6 +14,7 @@ import {
   ExternalLink,
   Flag,
   FolderPlus,
+  GitBranch,
   Guitar,
   Heart,
   ImagePlus,
@@ -39,12 +40,14 @@ import {
 import { CommentsSection } from '../components/community/CommentsSection'
 import { EngagementBar } from '../components/community/EngagementBar'
 import { ReportContentModal } from '../components/community/ReportContentModal'
+import { ShareResourceModal } from '../components/community/ShareResourceModal'
 import { ChordEditor, ChordSheetDisplay } from '../components/songs/ChordEditor'
 import { LyricsEditor } from '../components/songs/LyricsEditor'
 import { SongArtworkModal } from '../components/songs/SongArtworkModal'
 import { ImageCropperModal } from '../components/media/ImageCropperModal'
 import { YouTubeIntegration } from '../components/songs/YouTubeIntegration'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
 import { useAuth } from '../contexts/AuthContext'
 import {
   ALL_MUSICAL_KEYS,
@@ -55,7 +58,6 @@ import {
   normalizeKeySignature,
   transposeChordPro,
 } from '../lib/chords'
-import { getShareOrigin } from '../lib/appOrigin'
 import { collectYouTubeThumbnailCandidates } from '../lib/youtube'
 import { validateNumericRange, validateRequiredText } from '../lib/formValidation'
 import { parseLyricsToBlocks } from '../lib/lyricSplitter'
@@ -66,6 +68,7 @@ import {
   parseSongVariantMeta,
   type OrganizedSongVersion,
 } from '../lib/songVariants'
+import type { CanonicalSongEntry, SongMusicalVersion } from '../lib/songCanonical'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import {
   fetchPublicCreatorsMap,
@@ -73,16 +76,23 @@ import {
   reviewSongSuggestion,
   submitSongSuggestion,
 } from '../services/communityStore'
+import { submitDeletionRequest } from '../services/deletionRequestsStore'
 import {
+  addMusicalVersionUnified,
   createLocalOrCloudCollection,
   createSongUnified,
   getFavouriteSongIds,
   getSongDetailUnified,
   listCollectionsUnified,
   listSongsUnified,
+  promoteCanonicalDefaultVersionUnified,
+  removeMusicalVersionUnified,
   removeSongCoverImage,
+  setUserDefaultSongVersion,
+  submitNewLinkedSongVersion,
   submitPrivateSongForReview,
   toggleFavouriteSongUnified,
+  updateMusicalVersionContentUnified,
   updateSongDetailsUnified,
   uploadSongCoverImage,
 } from '../services/songStore'
@@ -101,10 +111,14 @@ type SongTab = 'lyrics' | 'chords' | 'edit_lyrics' | 'edit_chords'
 
 export function SongDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const { user, isPlatformAdmin, isSuspended } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeVersionParam = searchParams.get('version')
+  const { user, isPlatformAdmin, isSuperAdmin, isPlatformOwner, isSuspended } = useAuth()
   const navigate = useNavigate()
 
   const [song, setSong] = useState<Song | null>(null)
+  const [canonicalEntry, setCanonicalEntry] = useState<CanonicalSongEntry | null>(null)
+  const [selectedVersion, setSelectedVersion] = useState<SongMusicalVersion | null>(null)
   const [sections, setSections] = useState<LyricSection[]>([])
   const [arrangement, setArrangement] = useState<string[]>([])
   const [followArrangement, setFollowArrangement] = useState(true)
@@ -115,6 +129,7 @@ export function SongDetailPage() {
   const [chordBaseKey, setChordBaseKey] = useState<string>('C')
   const [displayKey, setDisplayKey] = useState<string>('C')
   const [activeTab, setActiveTab] = useState<SongTab>('lyrics')
+  const [lyricsExpanded, setLyricsExpanded] = useState(false)
   const [isFavourite, setIsFavourite] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -126,6 +141,7 @@ export function SongDetailPage() {
   const [collectionModal, setCollectionModal] = useState(false)
   const [suggestModal, setSuggestModal] = useState(false)
   const [reportModalOpen, setReportModalOpen] = useState(false)
+  const [shareModalOpen, setShareModalOpen] = useState(false)
   const [artworkModalOpen, setArtworkModalOpen] = useState(false)
   const [selectedInstrument, setSelectedInstrument] = useState<string>('Guitar')
   const [coverImgError, setCoverImgError] = useState(false)
@@ -134,6 +150,10 @@ export function SongDetailPage() {
   const [coverAttribution, setCoverAttribution] = useState('')
   const [familyVersions, setFamilyVersions] = useState<OrganizedSongVersion[]>([])
   const [touchStartX, setTouchStartX] = useState<number | null>(null)
+
+  useEffect(() => {
+    setLyricsExpanded(false)
+  }, [id, activeVersionParam])
   const [submittingReview, setSubmittingReview] = useState(false)
   const [duplicateModalOpen, setDuplicateModalOpen] = useState(false)
   const [dupMode, setDupMode] = useState<'variant' | 'remix'>('variant')
@@ -143,6 +163,23 @@ export function SongDetailPage() {
   const [dupBpm, setDupBpm] = useState('')
   const [dupTimeSig, setDupTimeSig] = useState('4/4')
   const [dupChangedAspects, setDupChangedAspects] = useState<string[]>(['Key', 'Chords'])
+  const [newVersionModalOpen, setNewVersionModalOpen] = useState(false)
+  const [newVerLabel, setNewVerLabel] = useState('')
+  const [newVerNotes, setNewVerNotes] = useState('')
+  const [newVerKey, setNewVerKey] = useState('C')
+  const [newVerBpm, setNewVerBpm] = useState('')
+  const [newVerAspects, setNewVerAspects] = useState<string[]>(['Lyrics', 'Chords'])
+  const [addMusicalVerOpen, setAddMusicalVerOpen] = useState(false)
+  const [mvLabel, setMvLabel] = useState('')
+  const [mvKey, setMvKey] = useState('C')
+  const [mvBpm, setMvBpm] = useState('72')
+  const [mvTimeSig, setMvTimeSig] = useState('4/4')
+  const [deletionModalOpen, setDeletionModalOpen] = useState(false)
+  const [deletionReason, setDeletionReason] = useState('')
+  const [mvLanguage, setMvLanguage] = useState('English')
+  const [mvLyrics, setMvLyrics] = useState('')
+  const [mvChords, setMvChords] = useState('')
+  const [mvNotes, setMvNotes] = useState('')
 
   const [metaDraft, setMetaDraft] = useState({
     title: '',
@@ -199,19 +236,23 @@ export function SongDetailPage() {
     }
     setError(null)
     try {
-      const detail = await getSongDetailUnified(id, userId)
+      const detail = await getSongDetailUnified(id, userId, { versionId: activeVersionParam })
       if (!detail.song) {
         setSong(null)
+        setCanonicalEntry(null)
+        setSelectedVersion(null)
         setLoading(false)
         return
       }
       const s = detail.song
       setSong(s)
+      setCanonicalEntry(detail.canonicalEntry)
+      setSelectedVersion(detail.selectedVersion)
       setSections(detail.sections)
       setArrangement(detail.arrangement)
       setChordPro(detail.chordPro)
       setChordBaseKey(detail.chordKey)
-      setDisplayKey(detail.chordKey || s.original_key || 'C')
+      setDisplayKey(detail.selectedVersion?.musicalKey || detail.chordKey || s.original_key || 'C')
       setMetaDraft({
         title: s.title,
         artist_name: s.artist_name,
@@ -231,13 +272,12 @@ export function SongDetailPage() {
       setIsFavourite(favs.has(s.id))
 
       const allAccessible = await listSongsUnified(user?.id)
-      setFamilyVersions(
-        organizeSongFamilyVersions({
-          currentSong: s,
-          allSongs: allAccessible,
-          userId: user?.id,
-        })
-      )
+      const organizedFamily = organizeSongFamilyVersions({
+        currentSong: s,
+        allSongs: allAccessible,
+        userId: user?.id,
+      })
+      setFamilyVersions(organizedFamily)
 
       const isUuidSong = /^[0-9a-f-]{36}$/i.test(s.id)
       setCoverImgError(false)
@@ -249,32 +289,69 @@ export function SongDetailPage() {
         setCreatorProfile(null)
       }
 
+      const reviewerIds = organizedFamily
+        .map((v) => v.meta.reviewerId)
+        .filter((rid): rid is string => Boolean(rid))
+
       if (user && isUuidSong) {
         const sugList = await fetchSongSuggestions(s.id)
         setSuggestions(sugList)
-        const submitterIds = sugList
-          .map((item) => item.suggested_by)
-          .filter((cid): cid is string => Boolean(cid))
-        if (submitterIds.length > 0) {
-          setSuggestionAuthors(await fetchPublicCreatorsMap(submitterIds))
+        const peopleIds = Array.from(
+          new Set([
+            ...sugList.map((item) => item.suggested_by).filter((cid): cid is string => Boolean(cid)),
+            ...sugList.map((item) => item.reviewer_id).filter((cid): cid is string => Boolean(cid)),
+            ...reviewerIds,
+          ])
+        )
+        if (peopleIds.length > 0) {
+          setSuggestionAuthors(await fetchPublicCreatorsMap(peopleIds))
         }
       } else {
         setSuggestions([])
+        if (reviewerIds.length > 0) {
+          setSuggestionAuthors(await fetchPublicCreatorsMap(Array.from(new Set(reviewerIds))))
+        }
       }
     } catch (err) {
       setError(getSupabaseErrorMessage(err, 'Unable to load song details.'))
     } finally {
       setLoading(false)
     }
-  }, [id, userId])
+  }, [id, userId, activeVersionParam])
 
   useEffect(() => {
     void loadSong()
+    const onProfileUpdated = () => {
+      void loadSong(true)
+    }
+    window.addEventListener('lc-profile-updated', onProfileUpdated)
+    return () => {
+      window.removeEventListener('lc-profile-updated', onProfileUpdated)
+    }
   }, [loadSong])
 
   const isDbSong = Boolean(song && /^[0-9a-f-]{36}$/i.test(song.id))
+  const isOwnerStewardedSong = Boolean(
+    song && (!song.created_by || creatorProfile?.username === 'ashlon-braganca')
+  )
+  // Matches DB trigger protect_song_governance(): non-Owners cannot directly overwrite Owner/unattributed platform songs
   const canEditSong = Boolean(
-    song && user && !isSuspended && (song.created_by === user.id || isPlatformAdmin)
+    song &&
+      user &&
+      !isSuspended &&
+      (isPlatformOwner ||
+        (!isOwnerStewardedSong && (song.created_by === user.id || isPlatformAdmin)))
+  )
+  const canRequestSongDeletion = Boolean(
+    song &&
+      user &&
+      !isSuspended &&
+      isDbSong &&
+      (isPlatformOwner || (!isOwnerStewardedSong && (song.created_by === user.id || isPlatformAdmin)))
+  )
+  const canEditActiveVersion = Boolean(
+    canEditSong ||
+      (selectedVersion && user && !isSuspended && selectedVersion.createdBy === user.id)
   )
 
   const toggleFavourite = async () => {
@@ -324,19 +401,34 @@ export function SongDetailPage() {
     }
   }
 
-  const handleSelectArtworkUrl = async (url: string, attribution: string) => {
+  const handleSelectArtworkUrl = async (
+    url: string,
+    attribution: string,
+    preservedFields?: Partial<Pick<Song, 'youtube_url' | 'youtube_videos'>>
+  ) => {
     if (!song || !user || !canEditSong) return
     setUploadingCover(true)
     try {
+      const baseSong: Song = preservedFields ? { ...song, ...preservedFields } : song
       const updated = await updateSongDetailsUnified(
-        song,
+        baseSong,
         {
           cover_url: url,
           cover_attribution: attribution.trim(),
         },
         user.id
       )
-      setSong(updated)
+      setSong((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(preservedFields ?? {}),
+              cover_url: updated.cover_url,
+              cover_attribution: updated.cover_attribution,
+              updated_at: updated.updated_at,
+            }
+          : updated
+      )
       setCoverAttribution(updated.cover_attribution || '')
       setCoverImgError(false)
       setArtworkModalOpen(false)
@@ -369,10 +461,23 @@ export function SongDetailPage() {
 
   const handleTransposeStep = (delta: -1 | 1) => {
     const cleanRoot = normalizeKeySignature(displayKey)
-    const isMinor = cleanRoot.endsWith('m')
+    const enharmonicMap: Record<string, string> = {
+      'C#': 'Db',
+      'D#': 'Eb',
+      'F#': 'Gb',
+      'G#': 'Ab',
+      'A#': 'Bb',
+      Dbm: 'C#m',
+      Ebm: 'Ebm',
+      'D#m': 'Ebm',
+      Gbm: 'F#m',
+      Abm: 'G#m',
+      'A#m': 'Bbm',
+    }
+    const normalizedForPool = enharmonicMap[cleanRoot] ?? cleanRoot
+    const isMinor = normalizedForPool.endsWith('m')
     const pool = isMinor ? MINOR_KEY_OPTIONS.map((k) => k.value) : ALL_MUSICAL_KEYS
-    const baseRoot = cleanRoot.endsWith('m') ? cleanRoot : cleanRoot.replace(/m$/, '')
-    const idx = pool.indexOf(baseRoot)
+    const idx = pool.indexOf(normalizedForPool)
     const cur = idx === -1 ? 0 : idx
     const next = pool[(cur + delta + pool.length) % pool.length]
     setDisplayKey(next)
@@ -519,17 +624,183 @@ export function SongDetailPage() {
     }
   }
 
-  const handleSubmitForReview = async () => {
+  const handleSubmitForReview = async (noteOverride?: string) => {
     if (!song || !user || submittingReview) return
     setSubmittingReview(true)
     try {
-      const updated = await submitPrivateSongForReview(song, user.id)
+      const updated = await submitPrivateSongForReview(song, user.id, noteOverride)
       setSong(updated)
-      showToast('Sent for admin review. Once approved, it will appear in the public library.')
+      const curMeta = parseSongVariantMeta(song)
+      showToast(
+        curMeta.reviewStatus === 'pending_review'
+          ? 'Updated pending submission in-place for reviewers.'
+          : 'Sent for admin review. Once approved, it will appear in the public library.'
+      )
     } catch (err) {
       showToast(getSupabaseErrorMessage(err, 'Could not submit song for review.'))
     } finally {
       setSubmittingReview(false)
+    }
+  }
+
+  const openAddMusicalVersionDialog = () => {
+    if (!song || !user) {
+      showToast('Please sign in to add a musical version.')
+      navigate('/auth')
+      return
+    }
+    setMvKey(displayKey || selectedVersion?.musicalKey || song.original_key || 'C')
+    setMvBpm(String(selectedVersion?.tempoBpm ?? song.tempo_bpm ?? 72))
+    setMvTimeSig(selectedVersion?.timeSignature || song.time_signature || '4/4')
+    setMvLanguage(selectedVersion?.language || song.language || 'English')
+    setMvLabel('')
+    setMvLyrics(sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n'))
+    setMvChords(chordPro)
+    setMvNotes('')
+    setAddMusicalVerOpen(true)
+  }
+
+  const handleSaveMusicalVersion = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!song || !user || actionBusy) return
+    const bpmCheck = validateNumericRange(mvBpm, 'Tempo (BPM)', 20, 300, { optional: true })
+    if (!bpmCheck.ok) {
+      showToast(bpmCheck.error || 'Tempo (BPM) must be between 20 and 300.')
+      return
+    }
+    setActionBusy(true)
+    try {
+      const targetCanon = canonicalEntry?.canonicalSong ?? song
+      const canPublishDirectly = Boolean(isPlatformAdmin || targetCanon.created_by === user.id)
+      const created = await addMusicalVersionUnified({
+        canonicalSong: targetCanon,
+        versionLabel:
+          mvLabel.trim() || `Key ${mvKey}${bpmCheck.value ? ` · ${bpmCheck.value} BPM` : ''}`,
+        musicalKey: mvKey,
+        tempoBpm: bpmCheck.value,
+        timeSignature: mvTimeSig,
+        language: mvLanguage,
+        lyricsText: mvLyrics,
+        chordProText: mvChords,
+        notes: mvNotes,
+        existingVersions: canonicalEntry?.versions ?? [],
+        userId: user.id,
+        isPublic: canPublishDirectly,
+      })
+      setAddMusicalVerOpen(false)
+      setSearchParams({ version: created.id })
+      await loadSong(true)
+      showToast(`Added musical version (${mvKey}${bpmCheck.value ? ` · ${bpmCheck.value} BPM` : ''}) to "${targetCanon.title}".`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not add musical version.'))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleRemoveMusicalVersion = async (ver: SongMusicalVersion) => {
+    if (!user || actionBusy) return
+    setActionBusy(true)
+    try {
+      await removeMusicalVersionUnified({
+        version: ver,
+        userId: user.id,
+        isAdmin: isPlatformAdmin,
+      })
+      if (selectedVersion?.id === ver.id) {
+        setSearchParams({})
+      }
+      await loadSong(true)
+      showToast(`Removed musical version "${ver.versionLabel}".`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not remove musical version.'))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleSetUserDefaultVersion = async (ver: SongMusicalVersion) => {
+    if (!user || !song || actionBusy) return
+    setActionBusy(true)
+    try {
+      const targetCanon = canonicalEntry?.canonicalSong ?? song
+      await setUserDefaultSongVersion(targetCanon.id, ver.id, user.id)
+      setSearchParams({ version: ver.id }, { replace: true })
+      await loadSong(true)
+      showToast(`Set Key ${ver.musicalKey}${ver.tempoBpm ? ` · ${ver.tempoBpm} BPM` : ''} as your default version.`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not save default version preference.'))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handlePromoteCanonicalDefault = async (ver: SongMusicalVersion) => {
+    if (!user || !song || actionBusy) return
+    setActionBusy(true)
+    try {
+      const targetCanon = canonicalEntry?.canonicalSong ?? song
+      await promoteCanonicalDefaultVersionUnified({
+        canonicalSong: targetCanon,
+        version: ver,
+        userId: user.id,
+      })
+      setSearchParams({ version: ver.id }, { replace: true })
+      await loadSong(true)
+      showToast(`Promoted Key ${ver.musicalKey}${ver.tempoBpm ? ` · ${ver.tempoBpm} BPM` : ''} as the canonical default.`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not update canonical default version.'))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const openNewVersionDialog = () => {
+    if (!song || !user) return
+    const curMeta = parseSongVariantMeta(song)
+    const nextNum = Math.max(2, curMeta.versionNumber + 1)
+    setNewVerLabel(`v${nextNum} Worship Revision`)
+    setNewVerNotes('')
+    setNewVerKey(displayKey || song.original_key || 'C')
+    setNewVerBpm(song.tempo_bpm ? String(song.tempo_bpm) : '')
+    setNewVerAspects(['Lyrics', 'Chords'])
+    setNewVersionModalOpen(true)
+  }
+
+  const handleSubmitNewVersion = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!song || !user || actionBusy) return
+    const labelCheck = validateRequiredText(newVerLabel, 'Version label', { minLength: 2, maxLength: 60 })
+    if (!labelCheck.ok) {
+      showToast(labelCheck.error || 'Version label is required.')
+      return
+    }
+    setActionBusy(true)
+    try {
+      const parsedBpm = newVerBpm.trim() ? Number(newVerBpm.trim()) : song.tempo_bpm
+      const safeBpm =
+        parsedBpm && Number.isFinite(parsedBpm) && parsedBpm > 20 && parsedBpm < 300
+          ? Math.round(parsedBpm)
+          : song.tempo_bpm
+      const lyricsText = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+      const created = await submitNewLinkedSongVersion({
+        baseSong: song,
+        lyricsText,
+        chordProText: chordPro,
+        versionLabel: labelCheck.value,
+        changedAspects: newVerAspects,
+        summaryNote: newVerNotes,
+        key: newVerKey || song.original_key,
+        tempoBpm: safeBpm,
+        userId: user.id,
+      })
+      setNewVersionModalOpen(false)
+      showToast(`Submitted linked version "${labelCheck.value}" for review without withdrawing original.`)
+      navigate(`/songs/${created.slug}`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, 'Could not submit linked new version.'))
+    } finally {
+      setActionBusy(false)
     }
   }
 
@@ -538,6 +809,53 @@ export function SongDetailPage() {
     if (!supabase || !user) return
     const { data } = await supabase.from('workspaces').select('*').eq('is_archived', false).order('name')
     if (data) setWorkspaces(data as Workspace[])
+  }
+
+  const handleAddSongToWorkspace = async (ws: Workspace) => {
+    if (!song) return
+    if (!user) {
+      showToast('Please sign in to add songs to a workspace.')
+      navigate('/auth')
+      return
+    }
+    setActionBusy(true)
+    try {
+      const lyricsText = sections.map((s) => `[${s.section_label}]\n${s.content}`).join('\n\n')
+      const created = await createSongUnified(
+        {
+          title: song.title,
+          artist_name: song.artist_name,
+          worship_band: song.worship_band,
+          original_key: displayKey || song.original_key,
+          tempo_bpm: song.tempo_bpm,
+          time_signature: song.time_signature,
+          language: song.language,
+          category_name: song.category_name,
+          bible_references: song.bible_references,
+          description: song.description,
+          cover_url: song.cover_url,
+          cover_attribution: song.cover_attribution,
+          youtube_url: song.youtube_url,
+          lyricsText,
+          chordProText: chordPro,
+          credits: song.credits,
+          copyright_info: song.copyright_info,
+          is_public: false,
+          moderation_status: 'unpublished',
+          workspace_id: ws.id,
+          occasion_tags: song.occasion_tags,
+          mood_tags: song.mood_tags,
+        },
+        user.id
+      )
+      setWorkspaceModal(false)
+      showToast(`Added "${song.title}" to workspace "${ws.name}".`)
+      navigate(`/songs/${created.slug}`)
+    } catch (err) {
+      showToast(getSupabaseErrorMessage(err, `Could not add song to "${ws.name}".`))
+    } finally {
+      setActionBusy(false)
+    }
   }
 
   const openCollectionPicker = async () => {
@@ -764,31 +1082,9 @@ export function SongDetailPage() {
     showToast(`Downloaded ${song.slug}.${format}`)
   }
 
-  const handleShare = async () => {
+  const handleShare = () => {
     if (!song) return
-    if (supabase && user) {
-      try {
-        const { data } = await supabase
-          .from('shared_links')
-          .insert({
-            resource_type: 'song',
-            resource_id: song.id,
-            permission: 'view',
-            created_by: user.id,
-          })
-          .select('token')
-          .single()
-        if (data?.token) {
-          await navigator.clipboard?.writeText(`${getShareOrigin()}/share/${data.token}`)
-          showToast('Permanent share link copied to clipboard!')
-          return
-        }
-      } catch {
-        // fallback to URL
-      }
-    }
-    await navigator.clipboard?.writeText(window.location.href)
-    showToast('Song link copied to clipboard.')
+    setShareModalOpen(true)
   }
 
   if (loading) return <LoadingState label="Loading song details..." />
@@ -945,12 +1241,25 @@ export function SongDetailPage() {
                   ) : (
                     <User className="h-3.5 w-3.5" />
                   )}
-                  <span>Shared by {creatorProfile.display_name || creatorProfile.username}</span>
+                  <span>
+                    {creatorProfile.username.toLowerCase() === 'ashlon-braganca'
+                      ? `Owner: ${creatorProfile.display_name || 'Ashlon Bragança'} (@${creatorProfile.username})`
+                      : `Shared by ${creatorProfile.display_name || creatorProfile.username}`}
+                  </span>
                 </Link>
               ) : song.created_by === null ? (
+                <Link
+                  to="/creator/ashlon-braganca"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-amber-200 hover:border-amber-400 transition"
+                >
+                  <User className="h-3.5 w-3.5" />
+                  <span>Owner: Ashlon Bragança (@ashlon-braganca)</span>
+                </Link>
+              ) : null}
+              {song.is_public !== false && song.moderation_status !== 'hidden' && song.moderation_status !== 'removed' ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1 text-[var(--lc-text-muted)]">
                   <ShieldCheck className="h-3.5 w-3.5 text-[#C4A5FF]" />
-                  Platform Catalog (Admin Managed)
+                  Platform Catalog
                 </span>
               ) : null}
               {user && song.created_by === user.id ? (
@@ -971,12 +1280,23 @@ export function SongDetailPage() {
         <div className="relative z-10 pt-4 border-t border-[var(--lc-border)]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <Link
-              to={`/studio?song=${encodeURIComponent(song.slug || song.id)}`}
+              to={`/studio?song=${encodeURIComponent(song.slug || song.id)}${selectedVersion ? `&version=${encodeURIComponent(selectedVersion.id)}` : ''}`}
               className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold shadow"
             >
               <Presentation className="h-4 w-4" />
               Open in Presentation Studio
             </Link>
+
+            {user && !isSuspended ? (
+              <button
+                type="button"
+                onClick={openAddMusicalVersionDialog}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 px-3 py-2 text-xs font-semibold text-[#C4A5FF]"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                + Musical Version
+              </button>
+            ) : null}
 
             {canEditSong ? (
               <button
@@ -1054,6 +1374,33 @@ export function SongDetailPage() {
               </button>
             ) : null}
 
+            {canRequestSongDeletion ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeletionReason('')
+                  setDeletionModalOpen(true)
+                }}
+                title="Submit a governed permanent deletion request for Owner/Superadmin review"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] hover:border-amber-400/60 hover:text-amber-300 px-3 py-2 text-xs font-semibold"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Request Delete
+              </button>
+            ) : null}
+
+            {user && !isSuspended ? (
+              <button
+                type="button"
+                onClick={openNewVersionDialog}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 px-3 py-2 text-xs font-semibold text-[#C4A5FF]"
+                title="Submit a linked updated version without withdrawing the current song"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                New Version
+              </button>
+            ) : null}
+
             <button
               type="button"
               onClick={handleShare}
@@ -1078,36 +1425,199 @@ export function SongDetailPage() {
         {(() => {
           const songMeta = parseSongVariantMeta(song)
           const isPrivateSong = song.is_public === false || song.moderation_status === 'unpublished'
-          if (!isPrivateSong) return null
+          const reviewerProf = songMeta.reviewerId ? suggestionAuthors[songMeta.reviewerId] : undefined
+          if (!isPrivateSong && !songMeta.reviewedAt && !songMeta.reviewNote) return null
           return (
             <div className="relative z-10 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <div className="space-y-0.5">
-                <p className="font-bold text-amber-200 flex items-center gap-1.5">
+              <div className="space-y-1">
+                <p className="font-bold text-amber-200 flex flex-wrap items-center gap-1.5">
                   <Lock className="h-3.5 w-3.5" />
-                  {songMeta.reviewStatus === 'pending_review'
-                    ? 'Private Library Copy — Pending Admin Review'
-                    : 'Stored in Your Private Library (Not Public Yet)'}
+                  <span>
+                    {songMeta.reviewStatus === 'pending_review'
+                      ? `Version ${songMeta.versionNumber} — Pending Admin Review`
+                      : songMeta.reviewStatus === 'changes_requested'
+                        ? `Version ${songMeta.versionNumber} — Reviewer Feedback Returned`
+                        : isPrivateSong
+                          ? 'Stored in Your Private Library (Not Public Yet)'
+                          : `Reviewed Version v${songMeta.versionNumber} (Published)`}
+                  </span>
+                  {songMeta.submittedAt ? (
+                    <span className="text-[10px] font-normal text-[var(--lc-text-muted)]">
+                      • Submitted {new Date(songMeta.submittedAt).toLocaleDateString()}
+                    </span>
+                  ) : null}
                 </p>
-                <p className="text-[var(--lc-text-muted)]">
-                  {songMeta.reviewStatus === 'pending_review'
-                    ? 'Submitted for Superadmin / Admin approval before appearing in the shared worship library.'
-                    : 'Customize lyrics, chords, key, or BPM privately. Send to review whenever ready for the public library.'}
-                </p>
+                {songMeta.reviewNote ? (
+                  <p className="text-[var(--lc-text-muted)]">
+                    Note: <span className="text-[var(--lc-text)]">{songMeta.reviewNote}</span>
+                    {reviewerProf?.username ? ` — @${reviewerProf.username}` : ''}
+                    {songMeta.reviewedAt ? ` (${new Date(songMeta.reviewedAt).toLocaleDateString()})` : ''}
+                  </p>
+                ) : (
+                  <p className="text-[var(--lc-text-muted)]">
+                    {songMeta.reviewStatus === 'pending_review'
+                      ? 'Submitted for Superadmin / Admin approval. You can still update lyrics, chords, or metadata below before approval.'
+                      : 'Customize lyrics, chords, key, or BPM privately. Send to review whenever ready for the public library.'}
+                  </p>
+                )}
               </div>
-              {user && song.created_by === user.id && songMeta.reviewStatus !== 'pending_review' ? (
-                <button
-                  type="button"
-                  disabled={submittingReview || isSuspended}
-                  onClick={handleSubmitForReview}
-                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold shadow disabled:opacity-50"
-                >
-                  {submittingReview ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                  Send to Review
-                </button>
-              ) : null}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {user && song.created_by === user.id && isPrivateSong ? (
+                  <button
+                    type="button"
+                    disabled={submittingReview || isSuspended}
+                    onClick={() => void handleSubmitForReview()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-3.5 py-2 font-semibold shadow disabled:opacity-50"
+                  >
+                    {submittingReview ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    {songMeta.reviewStatus === 'pending_review'
+                      ? 'Update Pending Submission'
+                      : songMeta.reviewStatus === 'changes_requested'
+                        ? 'Resubmit Updated Version'
+                        : 'Send to Review'}
+                  </button>
+                ) : null}
+                {user && !isSuspended && (songMeta.reviewStatus === 'published' || songMeta.reviewStatus === 'changes_requested') ? (
+                  <button
+                    type="button"
+                    onClick={openNewVersionDialog}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/55 bg-[#7041A5]/20 text-[#C4A5FF] px-3.5 py-2 font-semibold hover:bg-[#7041A5]/35"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Submit New Linked Version
+                  </button>
+                ) : null}
+              </div>
             </div>
           )
         })()}
+
+        {/* Canonical Song Musical Versions Selector (Key / BPM / Chords / Lyrics per version) */}
+        {canonicalEntry && canonicalEntry.versions.length > 0 ? (
+          <div
+            className="relative z-10 rounded-xl border border-[#8B5CF6]/35 bg-[var(--lc-bg)]/90 p-3.5 space-y-2.5"
+            aria-label="Musical Versions Selector"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <GitBranch className="h-4 w-4 text-[#C4A5FF]" />
+                <span className="font-bold">
+                  Musical Versions ({canonicalEntry.versions.length})
+                </span>
+                {selectedVersion ? (
+                  <span className="rounded-full bg-[#7041A5]/25 border border-[#8B5CF6]/45 px-2 py-0.5 text-[10px] font-semibold text-[#DEC9FF]">
+                    Selected: Key {selectedVersion.musicalKey}
+                    {selectedVersion.tempoBpm ? ` · ${selectedVersion.tempoBpm} BPM` : ''}
+                  </span>
+                ) : null}
+              </div>
+              {user && !isSuspended ? (
+                <button
+                  type="button"
+                  onClick={openAddMusicalVersionDialog}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 px-2.5 py-1 text-[11px] font-semibold text-[#C4A5FF]"
+                >
+                  <Plus className="h-3 w-3" /> Add Version
+                </button>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {canonicalEntry.versions.map((ver) => {
+                const isSel = selectedVersion?.id === ver.id
+                const canRemoveVer = Boolean(
+                  user &&
+                    !isSuspended &&
+                    !ver.isDefault &&
+                    ver.sourceKind !== 'seed_variant' &&
+                    (isPlatformOwner || isSuperAdmin || ver.createdBy === user.id)
+                )
+                const canPromoteCanonical = Boolean(
+                  user &&
+                    !isSuspended &&
+                    ver.sourceKind === 'db_version' &&
+                    !ver.isDefault &&
+                    (isPlatformOwner || isSuperAdmin || canonicalEntry.canonicalSong.created_by === user.id)
+                )
+                return (
+                  <div
+                    key={ver.id}
+                    className={`inline-flex items-center rounded-xl border transition ${
+                      isSel
+                        ? 'border-[#8B5CF6] bg-[#7041A5]/25 shadow-sm'
+                        : 'border-[var(--lc-border)] bg-[var(--lc-surface)]/80 hover:border-[#8B5CF6]/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={isSel}
+                      onClick={() => setSearchParams({ version: ver.id }, { replace: true })}
+                      className="px-3 py-1.5 text-left text-xs space-y-0.5"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-white">
+                          Key {ver.musicalKey}
+                          {ver.tempoBpm ? ` · ${ver.tempoBpm} BPM` : ''}
+                        </span>
+                        {ver.isDefault ? (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300">
+                            Default
+                          </span>
+                        ) : null}
+                        {ver.isUserPreferred ? (
+                          <span className="rounded bg-[#8B5CF6]/30 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#E2D2FF]">
+                            Your Default
+                          </span>
+                        ) : null}
+                        {!ver.isPublic ? (
+                          <span className="rounded bg-slate-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-slate-300">
+                            Private
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="text-[10px] text-[var(--lc-text-muted)]">
+                        {ver.versionLabel} • {ver.timeSignature} • {ver.language}
+                      </p>
+                    </button>
+                    {user && !isSuspended && !ver.isUserPreferred ? (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleSetUserDefaultVersion(ver)}
+                        title="Use this version as your default whenever you open this song"
+                        className="mr-1 rounded-lg border border-[#8B5CF6]/40 px-2 py-0.5 text-[10px] font-semibold text-[#C4A5FF] hover:bg-[#7041A5]/25"
+                      >
+                        Set My Default
+                      </button>
+                    ) : null}
+                    {canPromoteCanonical ? (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handlePromoteCanonicalDefault(ver)}
+                        title="Promote as canonical default version for all users"
+                        className="mr-1 rounded-lg border border-emerald-500/35 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/15"
+                      >
+                        Make Global Default
+                      </button>
+                    ) : null}
+                    {canRemoveVer ? (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleRemoveMusicalVersion(ver)}
+                        title={`Remove version ${ver.versionLabel}`}
+                        aria-label={`Remove version ${ver.versionLabel}`}
+                        className="mr-1.5 p-1 rounded-lg text-[var(--lc-text-muted)] hover:text-red-300 hover:bg-red-500/15"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
 
         {/* Swipeable Alternate Versions Strip (Original pinned at front, rest grouped by changes) */}
         {familyVersions.length > 1 ? (
@@ -1171,12 +1681,18 @@ export function SongDetailPage() {
                       >
                         <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold uppercase tracking-wide">
                           <span className={ver.isOriginal ? 'text-emerald-300' : 'text-[#C4A5FF]'}>
-                            {ver.isOriginal ? 'Original' : ver.changeGroup}
+                            {ver.isOriginal ? 'Original' : ver.changeGroup} • v{ver.meta.versionNumber}
                           </span>
-                          {ver.meta.reviewStatus === 'private' ? (
+                          {ver.isLatest ? (
+                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] text-emerald-300">Latest</span>
+                          ) : ver.isOlderReviewed ? (
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-[var(--lc-text-muted)]">Older Reviewed</span>
+                          ) : ver.meta.reviewStatus === 'private' ? (
                             <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[9px] text-slate-300">Private</span>
                           ) : ver.meta.reviewStatus === 'pending_review' ? (
                             <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-300">In Review</span>
+                          ) : ver.meta.reviewStatus === 'changes_requested' ? (
+                            <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] text-rose-300">Feedback</span>
                           ) : null}
                         </div>
                         <p className="text-xs font-semibold truncate mt-0.5">
@@ -1251,7 +1767,7 @@ export function SongDetailPage() {
                 <Guitar className="h-3.5 w-3.5" />
                 Lyrics & Chords
               </button>
-              {canEditSong ? (
+              {canEditActiveVersion ? (
                 <>
                   <button
                     type="button"
@@ -1405,9 +1921,9 @@ export function SongDetailPage() {
                   </button>
                 ) : null}
               </div>
-            ) : (
-              <div className="space-y-4">
-                {(followArrangement && arrangement.length > 0
+            ) : (() => {
+              const allOrderedSections =
+                followArrangement && arrangement.length > 0
                   ? expandSongSectionsByArrangement(sections, arrangement)
                   : sections.map((sec, idx) => ({
                       key: `${sec.id}-${idx}`,
@@ -1416,38 +1932,71 @@ export function SongDetailPage() {
                       totalOccurrences: 1,
                       isRepeat: false,
                     }))
-                ).map(({ key: rowKey, section: sec, occurrenceNumber, isRepeat }) => (
-                  <div
-                    key={rowKey}
-                    className="rounded-2xl bg-[var(--lc-bg)] p-5 border border-[var(--lc-border)] space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF]">
-                          {sec.section_label}
-                        </span>
-                        {isRepeat ? (
-                          <span className="rounded-full bg-[#7041A5]/25 px-2 py-0.5 text-[10px] font-semibold text-[#C4A5FF]">
-                            Repeat #{occurrenceNumber}
-                          </span>
-                        ) : null}
+              const totalLyricLines = allOrderedSections.reduce(
+                (acc, item) => acc + Math.max(1, (item.section.content || '').split('\n').length),
+                0
+              )
+              const needsTruncationPreview = allOrderedSections.length > 2 || totalLyricLines > 12
+              const visibleSections =
+                needsTruncationPreview && !lyricsExpanded
+                  ? allOrderedSections.slice(0, 2)
+                  : allOrderedSections
+
+              return (
+                <div className="space-y-4">
+                  <div className="relative space-y-4">
+                    {visibleSections.map(({ key: rowKey, section: sec, occurrenceNumber, isRepeat }) => (
+                      <div
+                        key={rowKey}
+                        className="rounded-2xl bg-[var(--lc-bg)] p-5 border border-[var(--lc-border)] space-y-2"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold uppercase tracking-wider text-[#C4A5FF]">
+                              {sec.section_label}
+                            </span>
+                            {isRepeat ? (
+                              <span className="rounded-full bg-[#7041A5]/25 px-2 py-0.5 text-[10px] font-semibold text-[#C4A5FF]">
+                                Repeat #{occurrenceNumber}
+                              </span>
+                            ) : null}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(sec.content)
+                              showToast(`Copied ${sec.section_label}`)
+                            }}
+                            className="text-[11px] text-[var(--lc-text-muted)] hover:text-white inline-flex items-center gap-1"
+                          >
+                            <Copy className="h-3 w-3" /> Copy
+                          </button>
+                        </div>
+                        <p className="whitespace-pre-line text-sm sm:text-base leading-relaxed">{sec.content}</p>
                       </div>
+                    ))}
+                  </div>
+
+                  {needsTruncationPreview ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-xs text-[var(--lc-text-muted)]">
+                        {lyricsExpanded
+                          ? `Showing all ${allOrderedSections.length} sections`
+                          : `Showing preview (${visibleSections.length} of ${allOrderedSections.length} sections)`}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(sec.content)
-                          showToast(`Copied ${sec.section_label}`)
-                        }}
-                        className="text-[11px] text-[var(--lc-text-muted)] hover:text-white inline-flex items-center gap-1"
+                        aria-expanded={lyricsExpanded}
+                        onClick={() => setLyricsExpanded((v) => !v)}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 px-4 py-2 text-xs font-semibold text-[#C4A5FF] transition focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/60"
                       >
-                        <Copy className="h-3 w-3" /> Copy
+                        {lyricsExpanded ? 'Collapse Lyrics' : `View All Lyrics (${allOrderedSections.length} Sections)`}
                       </button>
                     </div>
-                    <p className="whitespace-pre-line text-sm sm:text-base leading-relaxed">{sec.content}</p>
-                  </div>
-                ))}
-              </div>
-            )
+                  ) : null}
+                </div>
+              )
+            })()
           ) : null}
 
           {activeTab === 'chords' ? (
@@ -1484,36 +2033,85 @@ export function SongDetailPage() {
             )
           ) : null}
 
-          {activeTab === 'edit_lyrics' ? (
-            <LyricsEditor
-              songId={song.id}
-              language={song.language}
-              initialSections={sections}
-              initialArrangement={arrangement}
-              userId={user?.id || 'local'}
-              onSaved={(saved, savedArrangement) => {
-                setSections(saved)
-                setArrangement(savedArrangement)
-                setSong((prev) => (prev ? { ...prev, has_lyrics: saved.length > 0 } : prev))
-              }}
-            />
+          {activeTab === 'edit_lyrics' && canEditActiveVersion ? (
+            (() => {
+              const isIsolatedVersionRecord = Boolean(
+                selectedVersion &&
+                  !selectedVersion.isDefault &&
+                  (selectedVersion.sourceKind === 'db_version' || selectedVersion.sourceKind === 'local_version')
+              )
+              const targetEditId = isIsolatedVersionRecord
+                ? `ver:${selectedVersion!.id}`
+                : selectedVersion?.backingSongId || song.id
+              return (
+                <LyricsEditor
+                  key={`lyr-${targetEditId}-${selectedVersion?.id || 'default'}`}
+                  songId={targetEditId}
+                  language={selectedVersion?.language || song.language}
+                  initialSections={sections}
+                  initialArrangement={arrangement}
+                  userId={user?.id || 'local'}
+                  onSaved={(saved, savedArrangement) => {
+                    setSections(saved)
+                    setArrangement(savedArrangement)
+                    setActiveTab('lyrics')
+                    if (isIsolatedVersionRecord && selectedVersion) {
+                      const rawText = saved.map((sec) => `[${sec.section_label}]\n${sec.content}`).join('\n\n')
+                      void updateMusicalVersionContentUnified(
+                        selectedVersion,
+                        { lyricsText: rawText, arrangementOrder: savedArrangement },
+                        user?.id
+                      )
+                        .then(() => loadSong(true))
+                        .catch((err) => showToast(getSupabaseErrorMessage(err, 'Could not save version lyrics.')))
+                    } else {
+                      setSong((prev) => (prev ? { ...prev, has_lyrics: saved.length > 0 } : prev))
+                    }
+                  }}
+                />
+              )
+            })()
           ) : null}
 
-          {activeTab === 'edit_chords' ? (
-            <ChordEditor
-              songId={song.id}
-              initialKey={chordBaseKey}
-              initialChordPro={chordPro}
-              sections={sections}
-              arrangement={arrangement}
-              userId={user?.id || 'local'}
-              onSaved={(savedText, savedKey) => {
-                setChordPro(savedText)
-                setChordBaseKey(savedKey)
-                setDisplayKey(savedKey)
-                setSong((prev) => (prev ? { ...prev, has_chords: true, original_key: savedKey } : prev))
-              }}
-            />
+          {activeTab === 'edit_chords' && canEditActiveVersion ? (
+            (() => {
+              const isIsolatedVersionRecord = Boolean(
+                selectedVersion &&
+                  !selectedVersion.isDefault &&
+                  (selectedVersion.sourceKind === 'db_version' || selectedVersion.sourceKind === 'local_version')
+              )
+              const targetEditId = isIsolatedVersionRecord
+                ? `ver:${selectedVersion!.id}`
+                : selectedVersion?.backingSongId || song.id
+              return (
+                <ChordEditor
+                  key={`ch-${targetEditId}-${selectedVersion?.id || 'default'}`}
+                  songId={targetEditId}
+                  initialKey={chordBaseKey}
+                  initialChordPro={chordPro}
+                  sections={sections}
+                  arrangement={arrangement}
+                  userId={user?.id || 'local'}
+                  onSaved={(savedText, savedKey) => {
+                    setChordPro(savedText)
+                    setChordBaseKey(savedKey)
+                    setDisplayKey(savedKey)
+                    setActiveTab('chords')
+                    if (isIsolatedVersionRecord && selectedVersion) {
+                      void updateMusicalVersionContentUnified(
+                        selectedVersion,
+                        { chordProText: savedText, musicalKey: savedKey },
+                        user?.id
+                      )
+                        .then(() => loadSong(true))
+                        .catch((err) => showToast(getSupabaseErrorMessage(err, 'Could not save version chords.')))
+                    } else {
+                      setSong((prev) => (prev ? { ...prev, has_chords: true, original_key: savedKey } : prev))
+                    }
+                  }}
+                />
+              )
+            })()
           ) : null}
         </div>
 
@@ -1527,6 +2125,7 @@ export function SongDetailPage() {
 
       {/* YouTube Multi-Version Player */}
       <YouTubeIntegration
+        key={`yt-${song.id}`}
         songId={song.id}
         primaryUrl={song.youtube_url}
         videos={(song.youtube_videos || []) as YoutubeVideoRef[]}
@@ -1648,8 +2247,14 @@ export function SongDetailPage() {
                       </div>
                     </div>
 
-                    {sug.moderation_note ? (
-                      <p className="text-[11px] text-[#C4A5FF]">Reviewer note: {sug.moderation_note}</p>
+                    {sug.moderation_note || sug.reviewer_id ? (
+                      <p className="text-[11px] text-[#C4A5FF]">
+                        {sug.moderation_note ? `Reviewer note: ${sug.moderation_note}` : 'Reviewed'}
+                        {sug.reviewer_id && suggestionAuthors[sug.reviewer_id]?.username
+                          ? ` • by @${suggestionAuthors[sug.reviewer_id].username}`
+                          : ''}
+                        {sug.decided_at ? ` • ${new Date(sug.decided_at).toLocaleDateString()}` : ''}
+                      </p>
                     ) : null}
 
                     {sug.status === 'pending' && canEditSong ? (
@@ -1808,8 +2413,8 @@ export function SongDetailPage() {
               </div>
               <div className="space-y-1">
                 <label className="font-semibold">Description</label>
-                <textarea
-                  rows={2}
+                <AutoResizeTextarea
+                  minRows={2}
                   value={metaDraft.description}
                   onChange={(e) => setMetaDraft((d) => ({ ...d, description: e.target.value }))}
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
@@ -1869,11 +2474,12 @@ export function SongDetailPage() {
                     key={ws.id}
                     type="button"
                     disabled={actionBusy}
-                    onClick={openDuplicateDialog}
-                    className="w-full text-left rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] p-3 text-xs font-medium flex items-center justify-between"
+                    onClick={() => void handleAddSongToWorkspace(ws)}
+                    title={`Save a workspace copy of this song inside ${ws.name}`}
+                    className="w-full text-left rounded-xl border border-[var(--lc-border)] hover:border-[#8B5CF6] p-3 text-xs font-medium flex items-center justify-between disabled:opacity-60"
                   >
                     <span>{ws.name}</span>
-                    <span className="text-[#C4A5FF]">Copy here →</span>
+                    <span className="text-[#C4A5FF]">{actionBusy ? 'Adding…' : 'Add to workspace →'}</span>
                   </button>
                 ))}
               </div>
@@ -1971,8 +2577,8 @@ export function SongDetailPage() {
               {suggestCategory === 'lyrics' ? (
                 <div>
                   <label className="block font-medium mb-1">Proposed Lyrics (use [Verse 1], [Chorus], etc.)</label>
-                  <textarea
-                    rows={7}
+                  <AutoResizeTextarea
+                    minRows={7}
                     required
                     value={suggestDraft.lyrics_text}
                     onChange={(e) => setSuggestDraft({ ...suggestDraft, lyrics_text: e.target.value })}
@@ -1999,8 +2605,8 @@ export function SongDetailPage() {
                   </div>
                   <div>
                     <label className="block font-medium mb-1">Proposed ChordPro Sheet</label>
-                    <textarea
-                      rows={6}
+                    <AutoResizeTextarea
+                      minRows={6}
                       required
                       value={suggestDraft.chord_pro_text}
                       onChange={(e) => setSuggestDraft({ ...suggestDraft, chord_pro_text: e.target.value })}
@@ -2111,8 +2717,8 @@ export function SongDetailPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Explanation (optional)</label>
-                  <textarea
-                    rows={2}
+                  <AutoResizeTextarea
+                    minRows={2}
                     value={suggestExplanation}
                     onChange={(e) => setSuggestExplanation(e.target.value)}
                     placeholder="Why should this correction be made?"
@@ -2152,6 +2758,18 @@ export function SongDetailPage() {
           reportedUserId={song.created_by}
           onClose={() => setReportModalOpen(false)}
           onSubmitted={(msg) => showToast(msg)}
+        />
+      ) : null}
+
+      {shareModalOpen && song ? (
+        <ShareResourceModal
+          resourceType="song"
+          resourceId={song.id}
+          resourceTitle={song.title}
+          fallbackPath={`/songs/${song.slug || song.id}`}
+          userId={user?.id}
+          onClose={() => setShareModalOpen(false)}
+          onNotify={(msg) => showToast(msg)}
         />
       ) : null}
 
@@ -2308,6 +2926,300 @@ export function SongDetailPage() {
                 >
                   {actionBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
                   Save to Private Library
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {newVersionModalOpen && song ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Submit New Linked Song Version"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="lc-card max-w-lg w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-bold text-base">Submit New Linked Version</h2>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">
+                  Preserves the original reviewed version, history, and attribution without withdrawing it.
+                </p>
+              </div>
+              <button type="button" onClick={() => setNewVersionModalOpen(false)} className="p-1">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitNewVersion} className="space-y-3 text-xs">
+              <div className="space-y-1">
+                <label className="font-medium" htmlFor="new-ver-label">Version Label *</label>
+                <input
+                  id="new-ver-label"
+                  required
+                  value={newVerLabel}
+                  onChange={(e) => setNewVerLabel(e.target.value)}
+                  placeholder="e.g. v2 Corrected Chords & Chorus"
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="new-ver-key">Key</label>
+                  <select
+                    id="new-ver-key"
+                    value={newVerKey}
+                    onChange={(e) => setNewVerKey(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  >
+                    {ALL_MUSICAL_KEYS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="new-ver-bpm">Tempo (BPM)</label>
+                  <input
+                    id="new-ver-bpm"
+                    type="number"
+                    min={21}
+                    max={299}
+                    value={newVerBpm}
+                    onChange={(e) => setNewVerBpm(e.target.value)}
+                    placeholder="72"
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-medium">Summary Note for Reviewers</label>
+                <AutoResizeTextarea
+                  minRows={2}
+                  value={newVerNotes}
+                  onChange={(e) => setNewVerNotes(e.target.value)}
+                  placeholder="Describe what improved in this new version..."
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setNewVersionModalOpen(false)}
+                  className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                >
+                  {actionBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                  Create &amp; Submit Version
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {addMusicalVerOpen && song ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Musical Version"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="lc-card max-w-xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base flex items-center gap-2">
+                <GitBranch className="h-4 w-4 text-[#C4A5FF]" />
+                Add Musical Version to &ldquo;{song.title}&rdquo;
+              </h2>
+              <button
+                type="button"
+                aria-label="Close add musical version modal"
+                onClick={() => setAddMusicalVerOpen(false)}
+                className="p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              Attaches cleanly under the same canonical song card — no duplicate song card is created.
+            </p>
+            <form onSubmit={handleSaveMusicalVersion} className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="mv-key">Musical Key</label>
+                  <select
+                    id="mv-key"
+                    value={mvKey}
+                    onChange={(e) => setMvKey(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  >
+                    {ALL_MUSICAL_KEYS.map((k) => (
+                      <option key={k} value={k}>Key {k}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="mv-bpm">BPM</label>
+                  <input
+                    id="mv-bpm"
+                    type="number"
+                    min={20}
+                    max={300}
+                    value={mvBpm}
+                    onChange={(e) => setMvBpm(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="mv-meter">Time Sig</label>
+                  <select
+                    id="mv-meter"
+                    value={mvTimeSig}
+                    onChange={(e) => setMvTimeSig(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  >
+                    <option value="4/4">4/4</option>
+                    <option value="3/4">3/4</option>
+                    <option value="6/8">6/8</option>
+                    <option value="2/4">2/4</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="font-medium" htmlFor="mv-lang">Language</label>
+                  <input
+                    id="mv-lang"
+                    value={mvLanguage}
+                    onChange={(e) => setMvLanguage(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-2"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="font-medium" htmlFor="mv-label">Arrangement / Version Label (optional)</label>
+                <input
+                  id="mv-label"
+                  value={mvLabel}
+                  onChange={(e) => setMvLabel(e.target.value)}
+                  placeholder={`e.g. Key ${mvKey} • ${mvBpm || '72'} BPM or Acoustic Sanctuary`}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-medium" htmlFor="mv-lyrics">Version Lyrics (leave unchanged if same as canonical)</label>
+                <AutoResizeTextarea
+                  id="mv-lyrics"
+                  minRows={4}
+                  value={mvLyrics}
+                  onChange={(e) => setMvLyrics(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-medium" htmlFor="mv-chords">Version Chords (ChordPro)</label>
+                <AutoResizeTextarea
+                  id="mv-chords"
+                  minRows={4}
+                  value={mvChords}
+                  onChange={(e) => setMvChords(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5 font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-medium" htmlFor="mv-notes">Notes (optional)</label>
+                <input
+                  id="mv-notes"
+                  value={mvNotes}
+                  onChange={(e) => setMvNotes(e.target.value)}
+                  placeholder="Capo 2, acoustic bridge repeat..."
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAddMusicalVerOpen(false)}
+                  className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] text-white px-4 py-2 font-semibold"
+                >
+                  {actionBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  Save Musical Version
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {deletionModalOpen && song && canRequestSongDeletion ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-md w-full p-6 space-y-4">
+            <h2 className="font-bold text-base">Request Permanent Deletion</h2>
+            <p className="text-xs text-[var(--lc-text-muted)]">
+              Submit <strong>{song.title}</strong> for permanent deletion review. Only the permanent Owner or an authorized Superadmin can approve and execute permanent deletions.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault()
+                setActionBusy(true)
+                try {
+                  const res = await submitDeletionRequest({
+                    resourceType: 'song',
+                    resourceId: song.id,
+                    reason: deletionReason,
+                  })
+                  if (res.error) showToast(res.error)
+                  else {
+                    setDeletionModalOpen(false)
+                    setDeletionReason('')
+                    showToast('Permanent deletion request submitted for Owner/Superadmin review.')
+                  }
+                } finally {
+                  setActionBusy(false)
+                }
+              }}
+              className="space-y-3 text-xs"
+            >
+              <AutoResizeTextarea
+                minRows={3}
+                required
+                minLength={5}
+                value={deletionReason}
+                onChange={(e) => setDeletionReason(e.target.value)}
+                placeholder="Reason for permanent deletion request (min 5 characters)..."
+                className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-2.5"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeletionModalOpen(false)}
+                  className="rounded-xl border border-[var(--lc-border)] px-4 py-2"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy || deletionReason.trim().length < 5}
+                  className="rounded-xl bg-amber-600 hover:bg-amber-500 text-white px-4 py-2 font-semibold disabled:opacity-45"
+                >
+                  Submit Request
                 </button>
               </div>
             </form>

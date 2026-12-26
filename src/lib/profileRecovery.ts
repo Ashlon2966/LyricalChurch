@@ -51,6 +51,8 @@ export const EDITABLE_PROFILE_KEYS = [
   'ministry_interests',
   'notification_prefs',
   'share_bible_progress',
+  'showcase_song_ids',
+  'showcase_presentation_ids',
 ] as const
 
 export interface SafeProfileUpdateResult {
@@ -435,10 +437,30 @@ export async function updateOwnProfileSafely(
     profileCheck.profile,
     'share_bible_progress'
   )
+  const hasRemoteShowcaseColumns =
+    Object.prototype.hasOwnProperty.call(profileCheck.profile, 'showcase_song_ids') &&
+    Object.prototype.hasOwnProperty.call(profileCheck.profile, 'showcase_presentation_ids')
 
-  if (!hasRemoteShareColumn && 'share_bible_progress' in allowedPatch) {
-    const requestedShareValue = Boolean(allowedPatch.share_bible_progress)
-    const { share_bible_progress: _omit, ...corePatch } = allowedPatch
+  const hasShowcaseKeysInPatch = 'showcase_song_ids' in allowedPatch || 'showcase_presentation_ids' in allowedPatch
+  let workingPatch = { ...allowedPatch }
+  let showcaseDeferredWarning = false
+  if (!hasRemoteShowcaseColumns && hasShowcaseKeysInPatch) {
+    delete workingPatch.showcase_song_ids
+    delete workingPatch.showcase_presentation_ids
+    showcaseDeferredWarning = true
+    if (Object.keys(workingPatch).length === 0) {
+      return {
+        error: null,
+        data: profileCheck.profile,
+        warning:
+          'Showcase selection saved locally on this device. Execute Migration 028 in Supabase SQL Editor to sync Top 9 showcase preferences globally.',
+      }
+    }
+  }
+
+  if (!hasRemoteShareColumn && 'share_bible_progress' in workingPatch) {
+    const requestedShareValue = Boolean(workingPatch.share_bible_progress)
+    const { share_bible_progress: _omit, ...corePatch } = workingPatch
 
     if (Object.keys(corePatch).length === 0) {
       return {
@@ -463,23 +485,25 @@ export async function updateOwnProfileSafely(
       data: coreData,
       warning: requestedShareValue
         ? 'Profile settings saved, but cloud Bible progress sharing requires Migration 022 in Supabase. Your sharing preference is saved locally on this device.'
-        : null,
+        : showcaseDeferredWarning
+          ? 'Profile saved locally; Migration 028 enables syncing Top 9 showcase selections across devices.'
+          : null,
     }
   }
 
   let { data, error } = await fromProfiles
-    .update(allowedPatch)
+    .update(workingPatch)
     .eq('id', verifiedUid)
     .select()
     .single()
 
   if (
     error &&
-    'share_bible_progress' in allowedPatch &&
+    'share_bible_progress' in workingPatch &&
     isShareBibleColumnOrGrantError(error)
   ) {
-    const requestedShareValue = Boolean(allowedPatch.share_bible_progress)
-    const { share_bible_progress: _omit, ...fallbackPatch } = allowedPatch
+    const requestedShareValue = Boolean(workingPatch.share_bible_progress)
+    const { share_bible_progress: _omit, ...fallbackPatch } = workingPatch
 
     if (Object.keys(fallbackPatch).length === 0) {
       return { error: formatProfileUpdateError(error), data: null }
@@ -505,9 +529,42 @@ export async function updateOwnProfileSafely(
     error = retry.error
   }
 
+  if (
+    error &&
+    ('showcase_song_ids' in workingPatch || 'showcase_presentation_ids' in workingPatch) &&
+    (getErrorMeta(error).code === '42703' ||
+      getErrorMeta(error).code === 'PGRST204' ||
+      getErrorMeta(error).code === '42501')
+  ) {
+    const { showcase_song_ids: _s1, showcase_presentation_ids: _s2, ...fallbackPatch } = workingPatch
+    if (Object.keys(fallbackPatch).length === 0) {
+      return {
+        error: null,
+        data: profileCheck.profile,
+        warning: 'Showcase saved locally. Execute Migration 028 in Supabase SQL Editor for cloud Top 9 showcase sync.',
+      }
+    }
+    const retry = await fromProfiles.update(fallbackPatch).eq('id', verifiedUid).select().single()
+    if (!retry.error) {
+      return {
+        error: null,
+        data: retry.data,
+        warning: 'Profile saved, and Showcase saved locally (Migration 028 pending for cloud showcase sync).',
+      }
+    }
+    data = retry.data
+    error = retry.error
+  }
+
   if (error) {
     return { error: formatProfileUpdateError(error), data: null }
   }
 
-  return { error: null, data }
+  return {
+    error: null,
+    data,
+    ...(showcaseDeferredWarning
+      ? { warning: 'Profile saved; Showcase selection saved locally until Migration 028 is applied.' }
+      : {}),
+  }
 }

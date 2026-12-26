@@ -22,9 +22,10 @@ import {
 import { SlideStageCanvas } from '../components/studio/SlideStageCanvas'
 import { EmptyState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
-import { supabase } from '../lib/supabase'
+import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import {
   buildMobileRemoteUrl,
+  endLiveRemoteSession,
   lookupLiveRemoteSession,
   normalizeRemoteCode,
   startLiveRemoteSession,
@@ -54,11 +55,18 @@ export function LivePresenterPage() {
   const [remoteCode, setRemoteCode] = useState<string | null>(() => searchParams.get('code'))
   const [remoteBusy, setRemoteBusy] = useState(false)
   const [codeCopied, setCodeCopied] = useState(false)
+  const [remoteError, setRemoteError] = useState<string | null>(null)
   const [stageWidth, setStageWidth] = useState(() =>
     typeof window !== 'undefined' ? Math.min(window.innerWidth - 32, 1280) : 960
   )
   const touchStartX = useRef<number | null>(null)
   const liveChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
+  const remoteCodeRef = useRef<string | null>(remoteCode ? normalizeRemoteCode(remoteCode) : null)
+  const endedRemoteCodesRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    remoteCodeRef.current = remoteCode ? normalizeRemoteCode(remoteCode) : null
+  }, [remoteCode])
 
   useEffect(() => {
     if (!id || authLoading) return
@@ -87,13 +95,36 @@ export function LivePresenterPage() {
   // Persistent BroadcastChannel + Supabase Realtime listener (never torn down per slide change)
   useEffect(() => {
     if (!id) return
+    const applyEndedEvent = (endedCodeRaw?: unknown) => {
+      const endedCode = typeof endedCodeRaw === 'string' ? normalizeRemoteCode(endedCodeRaw) : ''
+      if (endedCode) endedRemoteCodesRef.current.add(endedCode)
+      if (!endedCode || !remoteCodeRef.current || endedCode === remoteCodeRef.current) {
+        if (remoteCodeRef.current) endedRemoteCodesRef.current.add(remoteCodeRef.current)
+        remoteCodeRef.current = null
+        setRemoteCode(null)
+        setCodeCopied(false)
+      }
+    }
+
+    const acceptRemoteCmd = (payload: Record<string, unknown> | null | undefined) => {
+      if (!payload) return
+      const cmdCode = typeof payload.remoteCode === 'string' ? normalizeRemoteCode(payload.remoteCode) : ''
+      if (cmdCode) {
+        if (endedRemoteCodesRef.current.has(cmdCode)) return
+        if (!remoteCodeRef.current || cmdCode !== remoteCodeRef.current) return
+      }
+      if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
+      if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
+      if (typeof payload.countdownSec === 'number') setCountdownSec(payload.countdownSec)
+      if (typeof payload.countdownRunning === 'boolean') setCountdownRunning(payload.countdownRunning)
+    }
+
     const bc = new BroadcastChannel(`lc-live:${id}`)
     bc.onmessage = (e) => {
       if (e.data?.type === 'cmd') {
-        if (typeof e.data.slideIdx === 'number') setSlideIdx(e.data.slideIdx)
-        if (typeof e.data.blackout === 'boolean') setBlackout(e.data.blackout)
-        if (typeof e.data.countdownSec === 'number') setCountdownSec(e.data.countdownSec)
-        if (typeof e.data.countdownRunning === 'boolean') setCountdownRunning(e.data.countdownRunning)
+        acceptRemoteCmd(e.data as Record<string, unknown>)
+      } else if (e.data?.type === 'session_ended') {
+        applyEndedEvent(e.data?.code)
       }
     }
 
@@ -102,11 +133,10 @@ export function LivePresenterPage() {
       channel = supabase
         .channel(`live:${id}`)
         .on('broadcast', { event: 'remote_cmd' }, ({ payload }) => {
-          if (!payload) return
-          if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
-          if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
-          if (typeof payload.countdownSec === 'number') setCountdownSec(payload.countdownSec)
-          if (typeof payload.countdownRunning === 'boolean') setCountdownRunning(payload.countdownRunning)
+          acceptRemoteCmd(payload as Record<string, unknown> | undefined)
+        })
+        .on('broadcast', { event: 'session_ended' }, ({ payload }) => {
+          applyEndedEvent((payload as { code?: unknown } | undefined)?.code)
         })
         .subscribe()
       liveChannelRef.current = channel
@@ -197,6 +227,7 @@ export function LivePresenterPage() {
   const handleEnableRemote = async () => {
     if (!deck || !user || remoteBusy) return
     setRemoteBusy(true)
+    setRemoteError(null)
     const res = await startLiveRemoteSession({
       presentationId: deck.id,
       hostUserId: user.id,
@@ -204,10 +235,49 @@ export function LivePresenterPage() {
     })
     setRemoteBusy(false)
     if (res.ok && res.code) {
-      setRemoteCode(res.code)
+      const clean = normalizeRemoteCode(res.code)
+      endedRemoteCodesRef.current.delete(clean)
+      remoteCodeRef.current = clean
+      setRemoteCode(clean)
       await navigator.clipboard?.writeText(res.code)
       setCodeCopied(true)
       setTimeout(() => setCodeCopied(false), 2500)
+    } else if (res.error) {
+      setRemoteError(res.error)
+    }
+  }
+
+  const handleStopRemote = async () => {
+    if (!deck || !user || remoteBusy) return
+    const terminatingCode = remoteCode ? normalizeRemoteCode(remoteCode) : null
+    setRemoteBusy(true)
+    setRemoteError(null)
+    if (liveChannelRef.current) {
+      await liveChannelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'session_ended',
+          payload: {
+            presentationId: deck.id,
+            code: terminatingCode,
+            endedAt: new Date().toISOString(),
+          },
+        })
+        .catch(() => {})
+    }
+    const res = await endLiveRemoteSession({
+      presentationId: deck.id,
+      hostUserId: user.id,
+      code: terminatingCode,
+    })
+    setRemoteBusy(false)
+    if (res.ok) {
+      if (terminatingCode) endedRemoteCodesRef.current.add(terminatingCode)
+      remoteCodeRef.current = null
+      setRemoteCode(null)
+      setCodeCopied(false)
+    } else {
+      setRemoteError(res.error || 'Could not end live remote session.')
     }
   }
 
@@ -268,7 +338,7 @@ export function LivePresenterPage() {
         </div>
       ) : (
         <div className="relative">
-          <SlideStageCanvas deck={deck} slide={slide} editable={false} maxWidth={stageWidth} />
+          <SlideStageCanvas key={slide.id} deck={deck} slide={slide} editable={false} maxWidth={stageWidth} />
           {countdownSec > 0 ? (
             <div className="absolute top-4 right-4 rounded-xl bg-black/75 border border-[#8B5CF6]/50 px-4 py-2 text-2xl font-mono font-bold text-[#C4A5FF]">
               {formatTimer(countdownSec)}
@@ -276,6 +346,15 @@ export function LivePresenterPage() {
           ) : null}
         </div>
       )}
+
+      {remoteError ? (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 rounded-xl border border-red-500/45 bg-red-950/90 px-4 py-2 text-xs text-red-200 shadow-xl flex items-center gap-2">
+          <span>{remoteError}</span>
+          <button type="button" onClick={() => setRemoteError(null)} className="text-red-300 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : null}
 
       {/* Subtle Floating Control Bar */}
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-2xl bg-[#191920]/90 backdrop-blur-xl border border-white/15 px-3 py-2 flex flex-wrap items-center justify-center gap-2 text-xs text-white shadow-2xl max-w-[95vw]">
@@ -337,19 +416,30 @@ export function LivePresenterPage() {
 
         {user ? (
           remoteCode ? (
-            <button
-              type="button"
-              onClick={async () => {
-                await navigator.clipboard?.writeText(remoteCode)
-                setCodeCopied(true)
-                setTimeout(() => setCodeCopied(false), 2000)
-              }}
-              className="px-2.5 py-1 rounded-lg bg-[#7041A5]/35 border border-[#8B5CF6]/50 text-[#C4A5FF] inline-flex items-center gap-1 font-mono"
-              title="Copy mobile remote pairing code (open /remote on mobile)"
-            >
-              {codeCopied ? <Check className="h-3 w-3" /> : <Smartphone className="h-3 w-3" />}
-              {remoteCode}
-            </button>
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard?.writeText(remoteCode)
+                  setCodeCopied(true)
+                  setTimeout(() => setCodeCopied(false), 2000)
+                }}
+                className="px-2.5 py-1 rounded-lg bg-[#7041A5]/35 border border-[#8B5CF6]/50 text-[#C4A5FF] inline-flex items-center gap-1 font-mono"
+                title="Copy mobile remote pairing code (open /remote on mobile)"
+              >
+                {codeCopied ? <Check className="h-3 w-3" /> : <Smartphone className="h-3 w-3" />}
+                {remoteCode}
+              </button>
+              <button
+                type="button"
+                disabled={remoteBusy}
+                onClick={handleStopRemote}
+                title="End active mobile remote pairing session"
+                className="px-2 py-1 rounded-lg border border-red-500/40 bg-red-500/15 hover:bg-red-500/30 text-red-200 font-semibold"
+              >
+                End Remote
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -514,7 +604,7 @@ export function StageDisplayPage() {
             <span>CURRENT SLIDE ({slideIdx + 1}/{deck.slides.length})</span>
             {blackout ? <span className="text-red-400 font-bold">BLACKOUT ON AUDIENCE</span> : null}
           </div>
-          <SlideStageCanvas deck={deck} slide={current} editable={false} maxWidth={680} />
+          <SlideStageCanvas key={current.id} deck={deck} slide={current} editable={false} maxWidth={680} />
         </div>
 
         <div className="lg:col-span-5 space-y-4">
@@ -577,6 +667,9 @@ export function RemoteControlPage() {
   const [codeInput, setCodeInput] = useState(() => normalizeRemoteCode(routeCode || ''))
   const [activeCode, setActiveCode] = useState(() => normalizeRemoteCode(routeCode || ''))
   const [resolvedDeckId, setResolvedDeckId] = useState<string | null>(queryDeckId)
+  const [sessionHostId, setSessionHostId] = useState<string | null>(null)
+  const [sessionEnded, setSessionEnded] = useState(false)
+  const [cmdNotice, setCmdNotice] = useState<{ tone: 'error' | 'info'; message: string } | null>(null)
   const [deck, setDeck] = useState<PresentationDeck | null>(null)
   const [resolving, setResolving] = useState(false)
   const [requiresAuth, setRequiresAuth] = useState(false)
@@ -586,6 +679,27 @@ export function RemoteControlPage() {
   const [realtimeReady, setRealtimeReady] = useState(false)
 
   const remoteChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
+  const sessionEndedRef = useRef(false)
+
+  useEffect(() => {
+    sessionEndedRef.current = sessionEnded
+  }, [sessionEnded])
+
+  const terminateLocalSession = useCallback((reason: string) => {
+    sessionEndedRef.current = true
+    setSessionEnded(true)
+    setRealtimeReady(false)
+    setActiveCode('')
+    setResolvedDeckId(null)
+    setSessionHostId(null)
+    setDeck(null)
+    setCmdNotice(null)
+    setPairError(reason)
+    if (remoteChannelRef.current && supabase) {
+      void supabase.removeChannel(remoteChannelRef.current)
+      remoteChannelRef.current = null
+    }
+  }, [])
 
   const pairSession = useCallback(
     async (targetCode: string, fallbackDeckId?: string | null) => {
@@ -596,37 +710,51 @@ export function RemoteControlPage() {
       }
       setResolving(true)
       setPairError(null)
+      setCmdNotice(null)
+      setSessionEnded(false)
+      sessionEndedRef.current = false
       setRequiresAuth(false)
 
       const res = await lookupLiveRemoteSession({ code: clean, userId: user?.id })
-      const targetDeckId = res.session?.presentation_id ?? fallbackDeckId ?? null
+      const targetDeckId = res.session?.presentation_id ?? (supabase ? null : fallbackDeckId ?? null)
 
       if (res.session) {
         setSlideIdx(Number(res.session.current_slide_index) || 0)
         setBlackout(Boolean(res.session.is_blackout))
+        setSessionHostId(res.session.host_user_id)
       }
 
       if (!targetDeckId) {
         setResolving(false)
         setDeck(null)
+        setActiveCode('')
         setResolvedDeckId(null)
+        setSessionHostId(null)
+        setRealtimeReady(false)
         setRequiresAuth(Boolean(res.requiresAuth))
         setPairError(res.error || 'Could not find an active presentation for this pairing code.')
         return
       }
 
       setActiveCode(clean)
-      setResolvedDeckId(targetDeckId)
       const loadedDeck = await fetchDeckById(targetDeckId, user?.id)
-      setDeck(loadedDeck)
       if (!loadedDeck) {
+        setDeck(null)
+        setResolvedDeckId(null)
+        setActiveCode('')
+        setSessionHostId(null)
+        setRealtimeReady(false)
         setRequiresAuth(!user)
         setPairError(
           user
             ? 'Paired with session, but you do not have read access to this presentation yet.'
             : 'Sign in with your worship account on mobile to load and control this private presentation.'
         )
+        setResolving(false)
+        return
       }
+      setResolvedDeckId(targetDeckId)
+      setDeck(loadedDeck)
       setResolving(false)
     },
     [user]
@@ -638,36 +766,101 @@ export function RemoteControlPage() {
     if (nextRouteCode) {
       setCodeInput(nextRouteCode)
       void pairSession(nextRouteCode, queryDeckId)
-    } else if (queryDeckId) {
+    } else if (queryDeckId && !supabase) {
       setResolvedDeckId(queryDeckId)
       void fetchDeckById(queryDeckId, user?.id).then((d) => d && setDeck(d))
     }
   }, [routeCode, queryDeckId, authLoading, user?.id, pairSession])
 
-  // Subscribe persistently to live:${resolvedDeckId} so broadcasts are sent over an active socket
+  // Subscribe persistently to live:${resolvedDeckId} + DB session status for immediate termination notice
   useEffect(() => {
-    if (!resolvedDeckId || !supabase) {
+    if (!resolvedDeckId || sessionEnded) {
       setRealtimeReady(false)
       return
     }
+
+    const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(`lc-live:${resolvedDeckId}`) : null
+    if (bc) {
+      bc.onmessage = (e) => {
+        if (e.data?.type === 'session_ended') {
+          const endedCode = typeof e.data.code === 'string' ? normalizeRemoteCode(e.data.code) : ''
+          if (!endedCode || !activeCode || endedCode === activeCode) {
+            terminateLocalSession('This live remote session was ended by the host.')
+          }
+        }
+      }
+    }
+
+    if (!supabase) {
+      setRealtimeReady(false)
+      return () => {
+        bc?.close()
+      }
+    }
+
     const ch = supabase
       .channel(`live:${resolvedDeckId}`)
       .on('broadcast', { event: 'state_sync' }, ({ payload }) => {
-        if (!payload) return
+        if (!payload || sessionEndedRef.current) return
         if (typeof payload.slideIdx === 'number') setSlideIdx(payload.slideIdx)
         if (typeof payload.blackout === 'boolean') setBlackout(payload.blackout)
       })
+      .on('broadcast', { event: 'session_ended' }, ({ payload }) => {
+        const endedCode =
+          typeof (payload as { code?: unknown } | undefined)?.code === 'string'
+            ? normalizeRemoteCode(String((payload as { code?: unknown }).code))
+            : ''
+        if (!endedCode || !activeCode || endedCode === activeCode) {
+          terminateLocalSession('This live remote session has been ended by the host.')
+        }
+      })
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'live_presentation_sessions',
+          filter: `presentation_id=eq.${resolvedDeckId}`,
+        },
+        (change) => {
+          const nextRow = change.new as { remote_code?: string; is_active?: boolean } | null
+          if (!nextRow) return
+          const rowCode = typeof nextRow.remote_code === 'string' ? normalizeRemoteCode(nextRow.remote_code) : ''
+          if ((!activeCode || rowCode === activeCode) && nextRow.is_active === false) {
+            terminateLocalSession('Host deactivated this pairing code. Session disconnected.')
+          }
+        }
+      )
       .subscribe((status) => {
-        setRealtimeReady(status === 'SUBSCRIBED')
+        if (!sessionEndedRef.current) {
+          setRealtimeReady(status === 'SUBSCRIBED')
+        }
       })
 
     remoteChannelRef.current = ch
+
+    const recheckLiveness = async () => {
+      if (!supabase || !activeCode || sessionEndedRef.current) return
+      const res = await lookupLiveRemoteSession({ code: activeCode, userId: user?.id })
+      if (!res.ok || !res.session) {
+        terminateLocalSession('Live remote session is no longer active.')
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void recheckLiveness()
+    }
+    window.addEventListener('focus', recheckLiveness)
+    document.addEventListener('visibilitychange', onVisibility)
+
     return () => {
+      bc?.close()
+      window.removeEventListener('focus', recheckLiveness)
+      document.removeEventListener('visibilitychange', onVisibility)
       setRealtimeReady(false)
       void supabase?.removeChannel(ch)
       remoteChannelRef.current = null
     }
-  }, [resolvedDeckId])
+  }, [resolvedDeckId, activeCode, sessionEnded, user?.id, terminateLocalSession])
 
   const handleSubmitCode = (e: FormEvent) => {
     e.preventDefault()
@@ -694,31 +887,100 @@ export function RemoteControlPage() {
   }
 
   const sendRemoteCmd = async (patch: Record<string, unknown>) => {
+    if (sessionEndedRef.current || !resolvedDeckId) {
+      terminateLocalSession('This remote session has ended. Re-pair with a fresh code.')
+      return
+    }
+
+    setCmdNotice(null)
+
+    if (supabase && activeCode && typeof navigator !== 'undefined' && navigator.onLine) {
+      if (supabase && activeCode && user) {
+        const isSessionHost = !sessionHostId || sessionHostId === user.id
+        if (isSessionHost) {
+          const dbPatch: Record<string, unknown> = {}
+          if (typeof patch.slideIdx === 'number') dbPatch.current_slide_index = patch.slideIdx
+          if (typeof patch.blackout === 'boolean') dbPatch.is_blackout = patch.blackout
+          if (typeof patch.countdownSec === 'number') dbPatch.countdown_seconds_remaining = patch.countdownSec
+          if (typeof patch.countdownRunning === 'boolean') dbPatch.countdown_running = patch.countdownRunning
+          if (Object.keys(dbPatch).length > 0) {
+            const { data: updatedRows, error: dbErr } = await supabase
+              .from('live_presentation_sessions')
+              .update(dbPatch)
+              .eq('remote_code', activeCode)
+              .eq('is_active', true)
+              .select('id')
+            if (dbErr) {
+              setCmdNotice({
+                tone: 'error',
+                message: getSupabaseErrorMessage(dbErr, 'Could not sync remote command to session database.'),
+              })
+              return
+            }
+            if (!updatedRows || updatedRows.length === 0) {
+              terminateLocalSession('This remote session is no longer active. Command blocked.')
+              return
+            }
+          }
+        } else {
+          // Non-host collaborator: verify session is still active (013 RLS limits DB updates to host_user_id)
+          const { data: activeRow, error: checkErr } = await supabase
+            .from('live_presentation_sessions')
+            .select('id')
+            .eq('remote_code', activeCode)
+            .eq('is_active', true)
+            .limit(1)
+            .maybeSingle()
+          if (checkErr) {
+            setCmdNotice({
+              tone: 'error',
+              message: getSupabaseErrorMessage(checkErr, 'Could not verify live session status.'),
+            })
+            return
+          }
+          if (!activeRow) {
+            terminateLocalSession('This remote session has been ended by the host. Command blocked.')
+            return
+          }
+          setCmdNotice({
+            tone: 'info',
+            message: 'Connected as team collaborator (commands sync live; host owns DB session record).',
+          })
+        }
+      } else {
+        const { data: activeRow, error: checkErr } = await supabase
+          .from('live_presentation_sessions')
+          .select('id')
+          .eq('remote_code', activeCode)
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle()
+        if (checkErr) {
+          setCmdNotice({
+            tone: 'error',
+            message: getSupabaseErrorMessage(checkErr, 'Could not verify live session status.'),
+          })
+          return
+        }
+        if (!activeRow) {
+          terminateLocalSession('This remote session has been ended by the host. Command blocked.')
+          return
+        }
+      }
+    }
+
     if (typeof patch.slideIdx === 'number') setSlideIdx(patch.slideIdx)
     if (typeof patch.blackout === 'boolean') setBlackout(patch.blackout)
 
-    if (!resolvedDeckId) return
-    const bc = new BroadcastChannel(`lc-live:${resolvedDeckId}`)
-    bc.postMessage({ type: 'cmd', ...patch })
-    bc.close()
-
-    if (remoteChannelRef.current) {
-      await remoteChannelRef.current.send({ type: 'broadcast', event: 'remote_cmd', payload: patch })
+    const enrichedPatch = { ...patch, ...(activeCode ? { remoteCode: activeCode } : {}) }
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel(`lc-live:${resolvedDeckId}`)
+      bc.postMessage({ type: 'cmd', ...enrichedPatch })
+      bc.close()
     }
 
-    if (supabase && activeCode && user) {
-      const dbPatch: Record<string, unknown> = {}
-      if (typeof patch.slideIdx === 'number') dbPatch.current_slide_index = patch.slideIdx
-      if (typeof patch.blackout === 'boolean') dbPatch.is_blackout = patch.blackout
-      if (typeof patch.countdownSec === 'number') dbPatch.countdown_seconds_remaining = patch.countdownSec
-      if (typeof patch.countdownRunning === 'boolean') dbPatch.countdown_running = patch.countdownRunning
-      if (Object.keys(dbPatch).length > 0) {
-        await supabase
-          .from('live_presentation_sessions')
-          .update(dbPatch)
-          .eq('remote_code', activeCode)
-          .eq('is_active', true)
-      }
+    if (remoteChannelRef.current) {
+      await remoteChannelRef.current.send({ type: 'broadcast', event: 'remote_cmd', payload: enrichedPatch })
     }
   }
 
@@ -798,10 +1060,21 @@ export function RemoteControlPage() {
       </div>
 
       {/* Active Remote Controls */}
-      {resolvedDeckId ? (
+      {resolvedDeckId && !sessionEnded ? (
         <div className="lc-card p-6 space-y-4">
+          {cmdNotice ? (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                cmdNotice.tone === 'error'
+                  ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                  : 'border-[#8B5CF6]/35 bg-[#7041A5]/10 text-[#C4A5FF]'
+              }`}
+            >
+              {cmdNotice.message}
+            </div>
+          ) : null}
           <div className="text-center space-y-1">
-            <div className="flex items-center justify-center gap-2">
+            <div className="flex items-center justify-center gap-2 flex-wrap">
               <span className="rounded-lg bg-[#7041A5]/25 text-[#C4A5FF] px-3 py-1 text-xs font-mono font-bold">
                 PAIRING CODE: {activeCode || 'DIRECT'}
               </span>
@@ -815,6 +1088,13 @@ export function RemoteControlPage() {
                   <Copy className="h-3.5 w-3.5 text-[#C4A5FF]" />
                 </button>
               ) : null}
+              <button
+                type="button"
+                onClick={() => terminateLocalSession('Disconnected from remote controller.')}
+                className="rounded-lg border border-red-500/35 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/15"
+              >
+                Disconnect
+              </button>
             </div>
             <h2 className="text-lg font-bold pt-2">{deck?.title || 'Live Remote Controller'}</h2>
             {deck ? (

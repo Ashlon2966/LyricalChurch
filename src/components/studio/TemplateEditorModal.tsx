@@ -7,6 +7,7 @@ import {
 } from '../../lib/templateLibrary'
 import type { AspectRatioPreset, Template } from '../../types/database'
 import { DIMENSION_PRESETS } from '../../types/studio'
+import { AutoResizeTextarea } from '../ui/AutoResizeTextarea'
 import { SlideStageCanvas } from './SlideStageCanvas'
 
 const BACKGROUND_PRESETS = [
@@ -452,8 +453,8 @@ export function TemplateEditorModal({
 
               <div className="space-y-1">
                 <label className="font-semibold">Main Slide Heading / Placeholder Lyrics</label>
-                <textarea
-                  rows={2}
+                <AutoResizeTextarea
+                  minRows={2}
                   value={currentSlide.elements?.[0]?.content || ''}
                   onChange={(e) => updateElement(0, { content: e.target.value })}
                   className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] p-2.5"

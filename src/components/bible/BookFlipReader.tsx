@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
 import { Bookmark, ChevronLeft, ChevronRight, Volume2, VolumeX, Zap } from 'lucide-react'
-import { computeFlipLeafIndices, paginateBibleVerses } from '../../lib/bibleProgress'
+import { computeFlipLeafIndices, paginateBibleVersesByLayout } from '../../lib/bibleProgress'
 
 interface VerseEntry {
   verse: number
@@ -58,18 +58,62 @@ export function BookFlipReader({
   onNextChapter: () => void
 }) {
   const [lightweight, setLightweight] = useState(false)
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false)
   const [soundEnabled, setSoundEnabled] = useState(false) // Disabled by default per spec
   const [spreadIndex, setSpreadIndex] = useState(0)
   const [flipState, setFlipState] = useState<'idle' | 'next' | 'prev'>('idle')
   const [flippingFrom, setFlippingFrom] = useState(0)
+  const [spreadSize, setSpreadSize] = useState<{ width: number; height: number }>({
+    width: 820,
+    height: 615,
+  })
 
+  const spreadRef = useRef<HTMLDivElement | null>(null)
   const flipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const touchStartRef = useRef<{ x: number; y: number } | null>(null)
 
-  // Paginate verses cleanly (~9 verses per page so left+right spread holds ~18 verses comfortably)
-  const pages = useMemo(() => paginateBibleVerses(verses, 9), [verses])
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    setPrefersReducedMotion(mq.matches)
+    const onChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches)
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+
+  useEffect(() => {
+    const el = spreadRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        setSpreadSize({ width: rect.width, height: rect.height })
+      }
+    }
+    updateSize()
+    const obs = new ResizeObserver(updateSize)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
+
+  const isCompactLayout = spreadSize.width < 600
+  const bodyFontSizePx = spreadSize.width < 520 ? 11 : spreadSize.width < 880 ? 12.6 : 13.8
+
+  // Layout-aware continuous pagination fills both Normal and Extend book views cleanly without bottom gaps or inner scrollbars
+  const pages = useMemo(
+    () =>
+      paginateBibleVersesByLayout(verses, {
+        pageWidthPx: spreadSize.width / 2,
+        pageHeightPx: spreadSize.height,
+        fontSizePx: bodyFontSizePx,
+        lineHeightRatio: isCompactLayout ? 1.42 : 1.5,
+      }),
+    [verses, spreadSize.width, spreadSize.height, bodyFontSizePx, isCompactLayout]
+  )
 
   const totalSpreads = Math.max(1, Math.ceil(pages.length / 2))
+  const safeSpreadIndex = Math.min(spreadIndex, totalSpreads - 1)
+  const reduceMotionActive = lightweight || prefersReducedMotion
 
   useEffect(() => {
     if (flipTimerRef.current) {
@@ -90,43 +134,43 @@ export function BookFlipReader({
 
   const turnNext = useCallback(() => {
     if (flipState !== 'idle') return
-    if (spreadIndex + 1 >= totalSpreads) {
+    if (safeSpreadIndex + 1 >= totalSpreads) {
       onNextChapter()
       return
     }
     if (soundEnabled) playSoftPageTurnSound()
-    if (lightweight) {
-      setSpreadIndex((s) => Math.min(totalSpreads - 1, s + 1))
+    if (reduceMotionActive) {
+      setSpreadIndex((s) => Math.min(totalSpreads - 1, Math.min(s, totalSpreads - 1) + 1))
       return
     }
-    setFlippingFrom(spreadIndex)
+    setFlippingFrom(safeSpreadIndex)
     setFlipState('next')
     flipTimerRef.current = setTimeout(() => {
-      setSpreadIndex((s) => Math.min(totalSpreads - 1, s + 1))
+      setSpreadIndex((s) => Math.min(totalSpreads - 1, Math.min(s, totalSpreads - 1) + 1))
       setFlipState('idle')
       flipTimerRef.current = null
-    }, 520)
-  }, [flipState, spreadIndex, totalSpreads, onNextChapter, soundEnabled, lightweight])
+    }, 560)
+  }, [flipState, safeSpreadIndex, totalSpreads, onNextChapter, soundEnabled, reduceMotionActive])
 
   const turnPrev = useCallback(() => {
     if (flipState !== 'idle') return
-    if (spreadIndex <= 0) {
+    if (safeSpreadIndex <= 0) {
       onPrevChapter()
       return
     }
     if (soundEnabled) playSoftPageTurnSound()
-    if (lightweight) {
-      setSpreadIndex((s) => Math.max(0, s - 1))
+    if (reduceMotionActive) {
+      setSpreadIndex((s) => Math.max(0, Math.min(s, totalSpreads - 1) - 1))
       return
     }
-    setFlippingFrom(spreadIndex)
+    setFlippingFrom(safeSpreadIndex)
     setFlipState('prev')
     flipTimerRef.current = setTimeout(() => {
-      setSpreadIndex((s) => Math.max(0, s - 1))
+      setSpreadIndex((s) => Math.max(0, Math.min(s, totalSpreads - 1) - 1))
       setFlipState('idle')
       flipTimerRef.current = null
-    }, 520)
-  }, [flipState, spreadIndex, onPrevChapter, soundEnabled, lightweight])
+    }, 560)
+  }, [flipState, safeSpreadIndex, totalSpreads, onPrevChapter, soundEnabled, reduceMotionActive])
 
   // Keyboard navigation (Left/Right arrow keys when not typing in an input)
   useEffect(() => {
@@ -171,21 +215,29 @@ export function BookFlipReader({
     }
   }
 
-  const leftPageIdx = spreadIndex * 2
-  const rightPageIdx = spreadIndex * 2 + 1
+  const leftPageIdx =
+    flipState === 'prev' ? Math.max(0, (flippingFrom - 1) * 2) : safeSpreadIndex * 2
+  const rightPageIdx =
+    flipState === 'next' ? Math.min(totalSpreads * 2 - 1, (flippingFrom + 1) * 2 + 1) : safeSpreadIndex * 2 + 1
   const leftVerses = pages[leftPageIdx] ?? []
   const rightVerses = pages[rightPageIdx] ?? []
   const flipLeaf = computeFlipLeafIndices(flippingFrom, flipState)
 
   const renderPageContent = (pageVerses: VerseEntry[], pageNumber: number) => (
-    <div className="h-full flex flex-col justify-between p-5 sm:p-7 text-[#2A2118] select-text">
-      <div>
-        <div className="flex items-center justify-between border-b border-[#D8CBB4] pb-2 mb-4 text-[11px] uppercase tracking-widest text-[#7A6852] font-serif">
+    <div className="h-full flex flex-col justify-between p-2.5 sm:p-4 lg:p-6 text-[#2A2118] select-text overflow-hidden">
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <div className="flex items-center justify-between border-b border-[#D8CBB4] pb-1.5 mb-2.5 text-[9px] sm:text-[10.5px] uppercase tracking-widest text-[#7A6852] font-serif">
           <span>{bookName} {chapter}</span>
           <span>{translationCode}</span>
         </div>
 
-        <div className="space-y-2.5 font-serif text-[14.5px] sm:text-[15.5px] leading-[1.68]">
+        <div
+          className="space-y-1.5 sm:space-y-2 font-serif"
+          style={{
+            fontSize: `${bodyFontSizePx}px`,
+            lineHeight: isCompactLayout ? 1.42 : 1.5,
+          }}
+        >
           {pageVerses.map((v) => {
             const hl = highlights[v.verse]
             const isSel = selectedVerses.has(v.verse)
@@ -194,24 +246,24 @@ export function BookFlipReader({
               <p
                 key={v.verse}
                 onClick={() => onToggleSelectVerse(v.verse)}
-                className={`cursor-pointer rounded px-1.5 py-0.5 transition ${
+                className={`cursor-pointer rounded px-1 py-0.5 transition ${
                   isSel ? 'ring-2 ring-[#7041A5] bg-[#7041A5]/10' : 'hover:bg-[#E7DAC0]/45'
                 }`}
                 style={hl ? { backgroundColor: `${hl}33` } : undefined}
               >
-                <sup className="font-sans text-[10px] font-bold text-[#7041A5] mr-1.5">{v.verse}</sup>
+                <sup className="font-sans text-[8.5px] sm:text-[9.5px] font-bold text-[#7041A5] mr-1">{v.verse}</sup>
                 <span>{v.text}</span>
-                {isBm ? <Bookmark className="inline h-3 w-3 ml-1.5 text-[#7041A5] fill-current" /> : null}
+                {isBm ? <Bookmark className="inline h-2.5 w-2.5 sm:h-3 sm:w-3 ml-1 text-[#7041A5] fill-current" /> : null}
               </p>
             )
           })}
           {pageVerses.length === 0 ? (
-            <p className="italic text-xs text-[#8A7B68] pt-8 text-center">End of {bookName} {chapter}</p>
+            <p className="italic text-[11px] text-[#8A7B68] pt-6 text-center">End of {bookName} {chapter}</p>
           ) : null}
         </div>
       </div>
 
-      <div className="pt-3 border-t border-[#E6DAC4] flex items-center justify-between text-[11px] font-serif text-[#7A6852]">
+      <div className="pt-2 border-t border-[#E6DAC4] flex items-center justify-between text-[9.5px] sm:text-[10.5px] font-serif text-[#7A6852] shrink-0">
         <span>LyricalChurch Study Edition</span>
         <span>Page {pageNumber}</span>
       </div>
@@ -224,7 +276,7 @@ export function BookFlipReader({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs text-[var(--lc-text-muted)]">
           <span>
-            Spread {spreadIndex + 1} of {totalSpreads} • Click any verse to select for slides
+            Spread {safeSpreadIndex + 1} of {totalSpreads} • Click any verse to select for slides
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -267,14 +319,28 @@ export function BookFlipReader({
         {/* Ribbon Bookmark */}
         <div className="hidden sm:block absolute top-0 right-12 w-4 h-12 bg-gradient-to-b from-[#7041A5] to-[#4C1D95] rounded-b-sm shadow-md z-20" />
 
-        <div className="relative grid grid-cols-1 md:grid-cols-2 rounded-2xl overflow-hidden shadow-[0_18px_45px_rgba(0,0,0,0.65)] bg-[#F7EEDB]">
-          {/* Left Page */}
+        <div
+          ref={spreadRef}
+          className="relative grid grid-cols-2 grid-rows-[minmax(0,1fr)] min-h-[340px] sm:min-h-0 sm:aspect-[4/3] w-full max-w-[1280px] mx-auto rounded-2xl shadow-[0_18px_45px_rgba(0,0,0,0.65)] bg-[#F7EEDB]"
+          style={{ transformStyle: 'preserve-3d' }}
+        >
+          {/* Center Spine Gutter Shading */}
           <div
-            className="relative min-h-[440px] sm:min-h-[540px] border-b md:border-b-0 md:border-r border-[#D2C2A6]"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-8 z-20"
             style={{
               background:
-                'radial-gradient(circle at 20% 20%, #FCF7EC 0%, #F4E9D2 100%)',
-              boxShadow: 'inset -20px 0 32px rgba(92, 68, 42, 0.14)',
+                'linear-gradient(90deg, rgba(66,46,28,0) 0%, rgba(66,46,28,0.16) 46%, rgba(44,27,24,0.28) 50%, rgba(66,46,28,0.16) 54%, rgba(66,46,28,0) 100%)',
+            }}
+          />
+
+          {/* Left Page */}
+          <div
+            className="relative h-full min-h-0 overflow-hidden rounded-l-2xl border-r border-[#D2C2A6]"
+            style={{
+              background:
+                'linear-gradient(90deg, #EFE1C6 0%, #FAF3E3 14%, #FCF7EC 88%, #EFE2C8 100%)',
+              boxShadow: 'inset -22px 0 34px rgba(92, 68, 42, 0.16)',
             }}
           >
             {renderPageContent(leftVerses, leftPageIdx + 1)}
@@ -282,19 +348,19 @@ export function BookFlipReader({
               type="button"
               onClick={turnPrev}
               aria-label="Previous page"
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full bg-[#2C1B18]/10 hover:bg-[#7041A5]/25 text-[#3B2A1E] flex items-center justify-center transition"
+              className="absolute left-1.5 sm:left-2 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-9 sm:w-9 rounded-full bg-[#2C1B18]/10 hover:bg-[#7041A5]/25 text-[#3B2A1E] flex items-center justify-center transition z-10"
             >
-              <ChevronLeft className="h-5 w-5" />
+              <ChevronLeft className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
           </div>
 
           {/* Right Page */}
           <div
-            className="relative min-h-[440px] sm:min-h-[540px]"
+            className="relative h-full min-h-0 overflow-hidden rounded-r-2xl"
             style={{
               background:
-                'radial-gradient(circle at 80% 20%, #FCF7EC 0%, #F4E9D2 100%)',
-              boxShadow: 'inset 20px 0 32px rgba(92, 68, 42, 0.14)',
+                'linear-gradient(90deg, #EFE2C8 0%, #FCF7EC 12%, #FAF3E3 86%, #EFE1C6 100%)',
+              boxShadow: 'inset 22px 0 34px rgba(92, 68, 42, 0.16)',
             }}
           >
             {renderPageContent(rightVerses, rightPageIdx + 1)}
@@ -302,42 +368,66 @@ export function BookFlipReader({
               type="button"
               onClick={turnNext}
               aria-label="Next page"
-              className="absolute right-2 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full bg-[#2C1B18]/10 hover:bg-[#7041A5]/25 text-[#3B2A1E] flex items-center justify-center transition"
+              className="absolute right-1.5 sm:right-2 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-9 sm:w-9 rounded-full bg-[#2C1B18]/10 hover:bg-[#7041A5]/25 text-[#3B2A1E] flex items-center justify-center transition z-10"
             >
-              <ChevronRight className="h-5 w-5" />
+              <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
           </div>
 
-          {/* 3D Turning Page Leaf Animation */}
-          {!lightweight && flipState !== 'idle' ? (
+          {/* Realistic Dynamic 3D Page-Curl Leaf Animation */}
+          {!reduceMotionActive && flipState !== 'idle' ? (
             <div
-              className="hidden md:block absolute top-0 right-0 w-1/2 h-full origin-left z-30 pointer-events-none"
+              className="block absolute top-0 right-0 w-1/2 h-full origin-left z-30 pointer-events-none"
               style={{
                 transformStyle: 'preserve-3d',
+                willChange: 'transform',
                 animation:
                   flipState === 'next'
-                    ? 'lcFlipNext 0.52s cubic-bezier(0.45, 0.05, 0.25, 1) forwards'
-                    : 'lcFlipPrev 0.52s cubic-bezier(0.45, 0.05, 0.25, 1) forwards',
+                    ? 'lcFlipNext 0.56s cubic-bezier(0.42, 0.08, 0.22, 1) forwards'
+                    : 'lcFlipPrev 0.56s cubic-bezier(0.42, 0.08, 0.22, 1) forwards',
               }}
             >
               <div
-                className="absolute inset-0 bg-[#F7EEDB] border-l border-[#C9B796] shadow-2xl"
+                className="absolute inset-0 bg-[#F7EEDB] rounded-r-2xl border-l border-[#C9B796] shadow-2xl overflow-hidden"
                 style={{
                   backfaceVisibility: 'hidden',
-                  boxShadow: '-12px 0 35px rgba(0,0,0,0.3)',
+                  WebkitBackfaceVisibility: 'hidden',
+                  transform: 'rotateY(0deg) translateZ(2px)',
+                  background:
+                    'linear-gradient(90deg, #E8D8B9 0%, #FDF8EE 14%, #F7EEDB 88%, #EADBC0 100%)',
+                  boxShadow: '-14px 0 38px rgba(0,0,0,0.28)',
                 }}
               >
                 {renderPageContent(pages[flipLeaf.frontPageIdx] ?? [], flipLeaf.frontPageIdx + 1)}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(90deg, rgba(44,27,24,0.16) 0%, rgba(255,255,255,0.18) 28%, rgba(44,27,24,0.06) 100%)',
+                  }}
+                />
               </div>
               <div
-                className="absolute inset-0 bg-[#F3E6CE] border-r border-[#C9B796]"
+                className="absolute inset-0 bg-[#F3E6CE] rounded-l-2xl border-r border-[#C9B796] overflow-hidden"
                 style={{
                   backfaceVisibility: 'hidden',
-                  transform: 'rotateY(180deg)',
-                  boxShadow: '12px 0 35px rgba(0,0,0,0.28)',
+                  WebkitBackfaceVisibility: 'hidden',
+                  transform: 'rotateY(180deg) translateZ(2px)',
+                  background:
+                    'linear-gradient(90deg, #EADBC0 0%, #F7EEDB 12%, #FDF8EE 86%, #E8D8B9 100%)',
+                  boxShadow: '14px 0 38px rgba(0,0,0,0.26)',
                 }}
               >
                 {renderPageContent(pages[flipLeaf.backPageIdx] ?? [], flipLeaf.backPageIdx + 1)}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(270deg, rgba(44,27,24,0.16) 0%, rgba(255,255,255,0.18) 28%, rgba(44,27,24,0.06) 100%)',
+                  }}
+                />
               </div>
             </div>
           ) : null}
@@ -346,12 +436,14 @@ export function BookFlipReader({
 
       <style>{`
         @keyframes lcFlipNext {
-          0% { transform: rotateY(0deg); }
-          100% { transform: rotateY(-180deg); }
+          0% { transform: rotateY(0deg); filter: brightness(1); }
+          50% { transform: rotateY(-90deg) skewY(-1.5deg); filter: brightness(0.95); }
+          100% { transform: rotateY(-180deg); filter: brightness(1); }
         }
         @keyframes lcFlipPrev {
-          0% { transform: rotateY(-180deg); }
-          100% { transform: rotateY(0deg); }
+          0% { transform: rotateY(-180deg); filter: brightness(1); }
+          50% { transform: rotateY(-90deg) skewY(1.5deg); filter: brightness(0.95); }
+          100% { transform: rotateY(0deg); filter: brightness(1); }
         }
       `}</style>
 
@@ -363,7 +455,7 @@ export function BookFlipReader({
           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-4 py-2 text-xs font-semibold hover:border-[#8B5CF6]"
         >
           <ChevronLeft className="h-4 w-4" />
-          {spreadIndex === 0 ? 'Previous Chapter' : 'Previous Page'}
+          {safeSpreadIndex === 0 ? 'Previous Chapter' : 'Previous Page'}
         </button>
 
         <div className="flex items-center gap-1.5">
@@ -373,7 +465,7 @@ export function BookFlipReader({
               type="button"
               onClick={() => setSpreadIndex(idx)}
               className={`h-2.5 rounded-full transition-all ${
-                spreadIndex === idx ? 'w-7 bg-[#8B5CF6]' : 'w-2.5 bg-[var(--lc-border)]'
+                safeSpreadIndex === idx ? 'w-7 bg-[#8B5CF6]' : 'w-2.5 bg-[var(--lc-border)]'
               }`}
               aria-label={`Go to spread ${idx + 1}`}
             />
@@ -385,7 +477,7 @@ export function BookFlipReader({
           onClick={turnNext}
           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-4 py-2 text-xs font-semibold hover:border-[#8B5CF6]"
         >
-          {spreadIndex + 1 >= totalSpreads ? 'Next Chapter' : 'Next Page'}
+          {safeSpreadIndex + 1 >= totalSpreads ? 'Next Chapter' : 'Next Page'}
           <ChevronRight className="h-4 w-4" />
         </button>
       </div>

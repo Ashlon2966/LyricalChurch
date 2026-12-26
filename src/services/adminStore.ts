@@ -4,6 +4,7 @@ import {
   type HeroBrandingConfig,
   type HomepageCopyConfig,
 } from '../lib/heroBranding.ts'
+import { parseSongVariantMeta } from '../lib/songVariants.ts'
 import type {
   ActivityLogItem,
   AdminVoteStats,
@@ -153,13 +154,144 @@ export async function adminModerateContent(
     p_is_featured: isFeatured,
     p_moderation_note: note.trim(),
   })
-  return { error: error ? getSupabaseErrorMessage(error) : null }
+  if (error) return { error: getSupabaseErrorMessage(error) }
+
+  if (contentType === 'song') {
+    try {
+      const { purgeDeletedSongFromCaches, unSuppressRestoredSongInCaches } = await import('./songStore.ts')
+      if (moderationStatus === 'removed') {
+        await purgeDeletedSongFromCaches({ id: contentId })
+      } else {
+        await unSuppressRestoredSongInCaches({ id: contentId })
+      }
+    } catch {
+      // ignore cache sync warning
+    }
+  }
+  return { error: null }
 }
 
-export async function adminDeleteSong(songId: string): Promise<{ error: string | null }> {
+export async function adminDeleteSong(
+  songId: string,
+  options?: { slug?: string; title?: string; actorId?: string; permanent?: boolean }
+): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
-  const { error } = await supabase.from('songs').delete().eq('id', songId)
-  return { error: error ? getSupabaseErrorMessage(error) : null }
+  const permanent = options?.permanent ?? true
+
+  // Capture linked cloud version IDs before deletion so tombstones/sync cleanup remove stale db_version links
+  let preFetchedVersionIds: string[] = []
+  try {
+    const { data: verRows } = await supabase
+      .from('song_versions')
+      .select('id')
+      .eq('canonical_song_id', songId)
+    if (Array.isArray(verRows)) {
+      preFetchedVersionIds = verRows
+        .map((r) => (typeof (r as { id?: unknown }).id === 'string' ? (r as { id: string }).id : ''))
+        .filter(Boolean)
+    }
+  } catch {
+    // Ignore pre-029 missing song_versions table
+  }
+
+  // Prefer Migration 030 governance RPC (enforces Owner > Superadmin hierarchy & seed suppression atomically)
+  const { data: rpcData, error: rpcErr } = await supabase.rpc('delete_song_safe', {
+    p_song_id: songId,
+    p_permanent: permanent,
+  })
+  if (!rpcErr) {
+    const rpcVers = Array.isArray((rpcData as { version_ids?: unknown } | null)?.version_ids)
+      ? ((rpcData as { version_ids: unknown[] }).version_ids.filter((v): v is string => typeof v === 'string'))
+      : []
+    const versionIds = Array.from(new Set([...preFetchedVersionIds, ...rpcVers]))
+    const { purgeDeletedSongFromCaches } = await import('./songStore.ts')
+    await purgeDeletedSongFromCaches({
+      id: songId,
+      slug: options?.slug ?? ((rpcData as { slug?: string } | null)?.slug || undefined),
+      title: options?.title,
+      actorId: options?.actorId,
+      versionIds,
+    })
+    return { error: null }
+  }
+
+  const code = (rpcErr as { code?: string }).code || ''
+  const msg = rpcErr.message || ''
+  const missingRpc = code === '42883' || code === 'PGRST202' || /delete_song_safe/i.test(msg)
+  if (!missingRpc) {
+    return { error: getSupabaseErrorMessage(rpcErr, 'Song deletion failed.') }
+  }
+
+  // Safe pre-Migration-030 fallback: NEVER delete child song_versions before songs.delete succeeds cleanly
+  if (!permanent) {
+    const modRes = await adminModerateContent('song', songId, 'removed', false)
+    if (modRes.error) return modRes
+  } else {
+    const { error, count } = await supabase.from('songs').delete({ count: 'exact' }).eq('id', songId)
+    if (error) return { error: getSupabaseErrorMessage(error, 'Could not delete song from Supabase.') }
+    if (count === 0) {
+      return {
+        error:
+          'Song deletion was denied by row-level permissions or the song was already removed.',
+      }
+    }
+  }
+
+  const { purgeDeletedSongFromCaches } = await import('./songStore.ts')
+  await purgeDeletedSongFromCaches({
+    id: songId,
+    slug: options?.slug,
+    title: options?.title,
+    actorId: options?.actorId,
+    versionIds: preFetchedVersionIds,
+  })
+  return { error: null }
+}
+
+export async function adminRestoreArchivedSong(
+  songId: string,
+  options?: { slug?: string; actorId?: string }
+): Promise<{
+  error: string | null
+  moderationStatus?: ModerationStatus
+  isPublic?: boolean
+}> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+
+  const { data: rpcData, error: rpcErr } = await supabase.rpc('restore_archived_song_safe', {
+    p_song_id: songId,
+  })
+  if (!rpcErr) {
+    const { unSuppressRestoredSongInCaches } = await import('./songStore.ts')
+    await unSuppressRestoredSongInCaches({
+      id: songId,
+      slug: options?.slug,
+      actorId: options?.actorId,
+    })
+    const payload = (rpcData ?? {}) as { moderation_status?: ModerationStatus; is_public?: boolean }
+    return {
+      error: null,
+      moderationStatus: payload.moderation_status ?? 'published',
+      isPublic: payload.is_public ?? true,
+    }
+  }
+
+  const code = (rpcErr as { code?: string }).code || ''
+  const msg = rpcErr.message || ''
+  const missingRpc = code === '42883' || code === 'PGRST202' || /restore_archived_song_safe/i.test(msg)
+  if (!missingRpc) {
+    return { error: getSupabaseErrorMessage(rpcErr, 'Could not restore archived song.') }
+  }
+
+  const fallback = await adminModerateContent('song', songId, 'published', null)
+  if (fallback.error) return fallback
+  const { unSuppressRestoredSongInCaches } = await import('./songStore.ts')
+  await unSuppressRestoredSongInCaches({
+    id: songId,
+    slug: options?.slug,
+    actorId: options?.actorId,
+  })
+  return { error: null, moderationStatus: 'published', isPublic: true }
 }
 
 export async function fetchAdminTemplates(): Promise<{ templates: Template[]; error: string | null }> {
@@ -199,13 +331,33 @@ export async function adminCreateTemplate(input: {
   return { error: error ? getSupabaseErrorMessage(error) : null }
 }
 
-export async function adminDeleteTemplate(templateId: string): Promise<{ error: string | null }> {
+export async function adminDeleteTemplate(
+  templateId: string,
+  actorId?: string
+): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(templateId)) {
-    return { error: 'Built-in starter templates can be edited globally via Edit Starter Globally.' }
+    const { suppressStarterTemplateId } = await import('./songStore.ts')
+    await suppressStarterTemplateId(templateId, actorId)
+    return { error: null }
   }
-  const { error } = await supabase.from('templates').delete().eq('id', templateId)
-  return { error: error ? getSupabaseErrorMessage(error) : null }
+
+  const { error: rpcErr } = await supabase.rpc('delete_template_safe', { p_template_id: templateId })
+  if (!rpcErr) return { error: null }
+  const code = (rpcErr as { code?: string }).code || ''
+  if (code !== '42883' && code !== 'PGRST202' && !/delete_template_safe/i.test(rpcErr.message || '')) {
+    return { error: getSupabaseErrorMessage(rpcErr) }
+  }
+
+  const { error, count } = await supabase.from('templates').delete({ count: 'exact' }).eq('id', templateId)
+  if (error) return { error: getSupabaseErrorMessage(error) }
+  if (count === 0) {
+    return {
+      error:
+        'Template deletion was denied by row-level permissions (or already removed). Ensure Owner/Superadmin privileges or unapprove first.',
+    }
+  }
+  return { error: null }
 }
 
 export async function fetchAdminSuggestions(): Promise<{
@@ -418,8 +570,8 @@ export async function fetchSuperadminSlots(): Promise<{ slots: SuperadminSlot[];
 }
 
 export async function ownerManageSuperadminSlot(
-  slotNumber: 1 | 2 | 3 | 4 | 5,
-  action: 'assign' | 'vacate' | 'move_up' | 'move_down',
+  slotNumber: number,
+  action: 'assign' | 'vacate' | 'vacate_compact' | 'move_up' | 'move_down' | 'compact',
   targetUserId?: string | null
 ): Promise<{ error: string | null }> {
   if (!supabase) return { error: 'Supabase not configured.' }
@@ -429,6 +581,140 @@ export async function ownerManageSuperadminSlot(
     p_target_user_id: targetUserId ?? null,
   })
   return { error: error ? getSupabaseErrorMessage(error) : null }
+}
+
+export async function ownerCompactSuperadminSlots(): Promise<{ error: string | null }> {
+  return ownerManageSuperadminSlot(1, 'compact', null)
+}
+
+export async function ownerSetSuperadminCapacity(
+  nextCapacity: number
+): Promise<{ error: string | null; pendingMigration024?: boolean }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  const { error } = await supabase.rpc('owner_set_superadmin_capacity', {
+    p_next_capacity: nextCapacity,
+  })
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || /owner_set_superadmin_capacity/i.test(error.message || '')) {
+      return { error: null, pendingMigration024: true }
+    }
+    return { error: getSupabaseErrorMessage(error) }
+  }
+  return { error: null }
+}
+
+export async function ownerSetAdminCapacity(
+  nextCapacity: number
+): Promise<{ error: string | null; pendingMigration032?: boolean }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  const { error } = await supabase.rpc('owner_set_admin_capacity', {
+    p_next_capacity: nextCapacity,
+  })
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || code === '42883' || /owner_set_admin_capacity/i.test(error.message || '')) {
+      return { error: null, pendingMigration032: true }
+    }
+    return { error: getSupabaseErrorMessage(error) }
+  }
+  return { error: null }
+}
+
+export interface PlatformRoleCapacities {
+  superadmin_capacity: number
+  superadmin_occupied: number
+  superadmin_min: number
+  superadmin_max: number
+  admin_capacity: number
+  admin_occupied: number
+  admin_min: number
+  admin_max: number
+}
+
+export async function fetchPlatformRoleCapacities(): Promise<{
+  capacities: PlatformRoleCapacities | null
+  error: string | null
+}> {
+  if (!supabase) return { capacities: null, error: null }
+  const { data, error } = await supabase.rpc('get_platform_role_capacities')
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || code === '42883' || /get_platform_role_capacities/i.test(error.message || '')) {
+      return { capacities: null, error: null }
+    }
+    return { capacities: null, error: getSupabaseErrorMessage(error) }
+  }
+  return { capacities: (data as PlatformRoleCapacities) ?? null, error: null }
+}
+
+export async function fetchPublicContactGovernance(): Promise<{
+  owner: {
+    id: string
+    username: string
+    display_name: string
+    avatar_url: string
+    role_title: string
+    church_name: string
+    bio: string
+  } | null
+  superadmin_slots: Array<{
+    slot_number: number
+    user_id: string | null
+    display_name?: string
+    username?: string
+    avatar_url?: string
+    role_title?: string
+    church_name?: string
+    bio?: string
+    occupied?: boolean
+  }>
+  admins: Array<{
+    id: string
+    role?: 'admin' | 'moderator'
+    display_name: string
+    username?: string
+    avatar_url?: string
+    role_title?: string
+    church_name?: string
+    bio?: string
+  }>
+} | null> {
+  if (!supabase) return null
+  const { data, error } = await supabase.rpc('get_public_contact_governance')
+  if (error || !data || typeof data !== 'object') return null
+  return data as {
+    owner: {
+      id: string
+      username: string
+      display_name: string
+      avatar_url: string
+      role_title: string
+      church_name: string
+      bio: string
+    } | null
+    superadmin_slots: Array<{
+      slot_number: number
+      user_id: string | null
+      display_name?: string
+      username?: string
+      avatar_url?: string
+      role_title?: string
+      church_name?: string
+      bio?: string
+      occupied?: boolean
+    }>
+    admins: Array<{
+      id: string
+      role?: 'admin' | 'moderator'
+      display_name: string
+      username?: string
+      avatar_url?: string
+      role_title?: string
+      church_name?: string
+      bio?: string
+    }>
+  }
 }
 
 export async function fetchOwnerGovernanceOverview(): Promise<{
@@ -556,8 +842,9 @@ export async function adminSetCuratedResourceApproval(
   return { error: error ? getSupabaseErrorMessage(error) : null }
 }
 
-export async function uploadPlatformHeroImage(
-  file: File
+export async function uploadPlatformBrandingImage(
+  file: File,
+  folder: 'hero' | 'contact' | 'seats' = 'contact'
 ): Promise<{ url: string | null; error: string | null }> {
   if (!supabase) return { url: null, error: 'Supabase not configured.' }
   const allowedTypes = new Set(['image/png', 'image/webp', 'image/jpeg', 'image/avif'])
@@ -565,11 +852,13 @@ export async function uploadPlatformHeroImage(
     return { url: null, error: 'Please upload a PNG, WEBP, JPG, or AVIF image.' }
   }
   if (file.size > 5 * 1024 * 1024) {
-    return { url: null, error: 'Hero image must be 5 MB or smaller.' }
+    return { url: null, error: 'Image must be 5 MB or smaller.' }
   }
   const ext = (file.name.split('.').pop() || 'webp').toLowerCase().replace(/[^a-z0-9]/g, '')
   const safeExt = ['png', 'webp', 'jpg', 'jpeg', 'avif'].includes(ext) ? ext : 'webp'
-  const objectPath = `hero/hero-${Date.now()}.${safeExt}`
+  // Align with Migration 018 platform-branding Storage RLS (^(hero|branding)/...)
+  const storagePrefix = folder === 'hero' ? 'hero' : `branding/${folder}`
+  const objectPath = `${storagePrefix}-${Date.now()}.${safeExt}`
   const { error: uploadErr } = await supabase.storage
     .from('platform-branding')
     .upload(objectPath, file, { upsert: true })
@@ -585,6 +874,12 @@ export async function uploadPlatformHeroImage(
 
   const { data } = supabase.storage.from('platform-branding').getPublicUrl(objectPath)
   return { url: data.publicUrl, error: null }
+}
+
+export async function uploadPlatformHeroImage(
+  file: File
+): Promise<{ url: string | null; error: string | null }> {
+  return uploadPlatformBrandingImage(file, 'hero')
 }
 
 export async function adminSetHomepageHero(
@@ -613,4 +908,309 @@ export async function adminSetHomepageContent(
   )
   if (error) return { copy: null, error }
   return { copy: normalized, error: null }
+}
+
+export async function fetchSongMergeReferenceCounts(
+  secondarySongId: string,
+  allCatalogSongs: Array<{
+    occasion_tags?: string[]
+    is_public?: boolean
+    moderation_status?: ModerationStatus
+  }> = []
+): Promise<{
+  favourites: number
+  likes: number
+  votes: number
+  comments: number
+  suggestions: number
+  collections: number
+  servicePlans: number
+  presentations: number
+  variantChildren: number
+}> {
+  const variantChildren = allCatalogSongs.filter((s) => {
+    const meta = parseSongVariantMeta({
+      occasion_tags: s.occasion_tags ?? [],
+      is_public: s.is_public ?? true,
+      moderation_status: s.moderation_status,
+    })
+    return meta.parentSongId === secondarySongId || meta.remixOfId === secondarySongId
+  }).length
+
+  if (!supabase || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(secondarySongId)) {
+    return {
+      favourites: 0,
+      likes: 0,
+      votes: 0,
+      comments: 0,
+      suggestions: 0,
+      collections: 0,
+      servicePlans: 0,
+      presentations: 0,
+      variantChildren,
+    }
+  }
+
+  // Prefer SECURITY DEFINER admin RPC (023/027+) when deployed so private user favourites/collections/plans count accurately
+  try {
+    const { data: rpcCounts, error: rpcErr } = await supabase.rpc('get_song_merge_reference_counts_admin', {
+      p_song_id: secondarySongId,
+    })
+    if (!rpcErr && rpcCounts && typeof rpcCounts === 'object') {
+      const c = rpcCounts as Record<string, unknown>
+      let presentationsCount = Number(c.presentations) || 0
+      if (c.presentations === undefined) {
+        const { count } = await supabase
+          .from('presentations')
+          .select('*', { count: 'exact', head: true })
+          .eq('song_id', secondarySongId)
+        presentationsCount = count ?? 0
+      }
+      return {
+        favourites: Number(c.favourites) || 0,
+        likes: Number(c.likes) || 0,
+        votes: Number(c.votes) || 0,
+        comments: Number(c.comments) || 0,
+        suggestions: Number(c.suggestions) || 0,
+        collections: Number(c.collections) || 0,
+        servicePlans: Number(c.servicePlans) || 0,
+        presentations: presentationsCount,
+        variantChildren,
+      }
+    }
+  } catch {
+    // Fallback cleanly to direct read queries if Migration 023 is not yet applied
+  }
+
+  const countTable = async (
+    table: string,
+    filters: Array<[string, string]>
+  ): Promise<number> => {
+    try {
+      let q = supabase!.from(table).select('*', { count: 'exact', head: true })
+      for (const [col, val] of filters) q = q.eq(col, val)
+      const { count } = await q
+      return count ?? 0
+    } catch {
+      return 0
+    }
+  }
+
+  const [favourites, likes, votes, comments, suggestions, collections, servicePlans, presentations] = await Promise.all([
+    countTable('song_favourites', [['song_id', secondarySongId]]),
+    countTable('content_likes', [['content_type', 'song'], ['content_id', secondarySongId]]),
+    countTable('content_votes', [['content_type', 'song'], ['content_id', secondarySongId]]),
+    countTable('comments', [['resource_type', 'song'], ['resource_id', secondarySongId]]),
+    countTable('song_edit_suggestions', [['song_id', secondarySongId]]),
+    countTable('collection_songs', [['song_id', secondarySongId]]),
+    countTable('service_plan_items', [['song_id', secondarySongId]]),
+    countTable('presentations', [['song_id', secondarySongId]]),
+  ])
+
+  return {
+    favourites,
+    likes,
+    votes,
+    comments,
+    suggestions,
+    collections,
+    servicePlans,
+    presentations,
+    variantChildren,
+  }
+}
+
+export interface SongMergeHistoryRecord {
+  id: string
+  canonical_song_id: string
+  merged_song_id: string
+  canonical_song_title: string
+  merged_song_title: string
+  merged_by: string | null
+  merge_reason: string
+  merge_status: 'merged' | 'reverted'
+  reverted_by: string | null
+  reverted_at: string | null
+  created_at: string
+  moved_references?: Record<string, unknown>
+}
+
+export async function fetchSongMergeHistory(): Promise<{
+  history: SongMergeHistoryRecord[]
+  backendReady: boolean
+}> {
+  if (!supabase) return { history: [], backendReady: false }
+  const { data, error } = await supabase
+    .from('song_merge_history')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50)
+
+  if (error) {
+    return { history: [], backendReady: false }
+  }
+  return { history: (data as SongMergeHistoryRecord[]) ?? [], backendReady: true }
+}
+
+export async function adminMergeDuplicateSongs(params: {
+  primarySongId: string
+  secondarySongId: string
+  reason: string
+}): Promise<{ mergeId: string | null; error: string | null }> {
+  if (!supabase) return { mergeId: null, error: 'Supabase not configured.' }
+  const { data, error } = await supabase.rpc('admin_merge_duplicate_songs', {
+    p_primary_song_id: params.primarySongId,
+    p_secondary_song_id: params.secondarySongId,
+    p_reason: params.reason.trim(),
+  })
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || /admin_merge_duplicate_songs/i.test(error.message || '')) {
+      return {
+        mergeId: null,
+        error: 'Atomic merge requires executing Migration 027 in Supabase SQL Editor first.',
+      }
+    }
+    return { mergeId: null, error: getSupabaseErrorMessage(error) }
+  }
+  return { mergeId: (data as string) || null, error: null }
+}
+
+export async function adminRestoreMergedSong(mergeId: string): Promise<{ error: string | null }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  const { error } = await supabase.rpc('admin_restore_merged_song', { p_merge_id: mergeId })
+  return { error: error ? getSupabaseErrorMessage(error) : null }
+}
+
+export async function adminConsolidateSongAsVersion(params: {
+  canonicalSongId: string
+  variantSongId: string
+  versionLabel?: string
+  reason?: string
+}): Promise<{ versionId: string | null; error: string | null }> {
+  if (!supabase) return { versionId: null, error: 'Supabase not configured.' }
+  const { data, error } = await supabase.rpc('admin_consolidate_song_as_version', {
+    p_canonical_song_id: params.canonicalSongId,
+    p_variant_song_id: params.variantSongId,
+    p_version_label: (params.versionLabel || '').trim(),
+    p_reason: (params.reason || '').trim(),
+  })
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || /admin_consolidate_song_as_version/i.test(error.message || '')) {
+      return {
+        versionId: null,
+        error:
+          'Server-side version consolidation RPC requires executing Migration 029 in Supabase SQL Editor first (songs remain grouped safely in the UI meanwhile).',
+      }
+    }
+    return { versionId: null, error: getSupabaseErrorMessage(error) }
+  }
+  return { versionId: (data as string) || null, error: null }
+}
+
+export interface TemplateMergeHistoryRecord {
+  id: string
+  canonical_template_id: string
+  merged_template_id: string
+  canonical_template_title: string
+  merged_template_title: string
+  merged_by: string | null
+  merge_reason: string
+  merge_status: 'merged' | 'reverted'
+  reverted_by: string | null
+  reverted_at: string | null
+  created_at: string
+  moved_references?: Record<string, unknown>
+}
+
+export async function fetchTemplateMergeReferenceCounts(templateId: string): Promise<{
+  favourites: number
+  copies: number
+  likes: number
+  votes: number
+  comments: number
+}> {
+  if (!supabase || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(templateId)) {
+    return { favourites: 0, copies: 0, likes: 0, votes: 0, comments: 0 }
+  }
+  try {
+    const { data, error } = await supabase.rpc('get_template_merge_reference_counts_admin', {
+      p_template_id: templateId,
+    })
+    if (!error && data && typeof data === 'object') {
+      const c = data as Record<string, unknown>
+      return {
+        favourites: Number(c.favourites) || 0,
+        copies: Number(c.copies) || 0,
+        likes: Number(c.likes) || 0,
+        votes: Number(c.votes) || 0,
+        comments: Number(c.comments) || 0,
+      }
+    }
+  } catch {
+    // Fallback below if Migration 028 hasn't run remotely yet
+  }
+  const countTable = async (table: string, filters: Array<[string, string]>): Promise<number> => {
+    try {
+      let q = supabase!.from(table).select('*', { count: 'exact', head: true })
+      for (const [k, v] of filters) q = q.eq(k, v)
+      const { count } = await q
+      return count ?? 0
+    } catch {
+      return 0
+    }
+  }
+  const [favourites, copies, likes, votes, comments] = await Promise.all([
+    countTable('template_favourites', [['template_id', templateId]]),
+    countTable('template_copies', [['template_id', templateId]]),
+    countTable('content_likes', [['content_type', 'template'], ['content_id', templateId]]),
+    countTable('content_votes', [['content_type', 'template'], ['content_id', templateId]]),
+    countTable('comments', [['resource_type', 'template'], ['resource_id', templateId]]),
+  ])
+  return { favourites, copies, likes, votes, comments }
+}
+
+export async function fetchTemplateMergeHistory(): Promise<{
+  history: TemplateMergeHistoryRecord[]
+  backendReady: boolean
+}> {
+  if (!supabase) return { history: [], backendReady: false }
+  const { data, error } = await supabase
+    .from('template_merge_history')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50)
+  if (error) return { history: [], backendReady: false }
+  return { history: (data as TemplateMergeHistoryRecord[]) ?? [], backendReady: true }
+}
+
+export async function adminMergeDuplicateTemplates(params: {
+  primaryTemplateId: string
+  secondaryTemplateId: string
+  reason: string
+}): Promise<{ mergeId: string | null; error: string | null }> {
+  if (!supabase) return { mergeId: null, error: 'Supabase not configured.' }
+  const { data, error } = await supabase.rpc('admin_merge_duplicate_templates', {
+    p_primary_template_id: params.primaryTemplateId,
+    p_secondary_template_id: params.secondaryTemplateId,
+    p_reason: params.reason.trim(),
+  })
+  if (error) {
+    const code = (error as { code?: string }).code || ''
+    if (code === 'PGRST202' || /admin_merge_duplicate_templates/i.test(error.message || '')) {
+      return {
+        mergeId: null,
+        error: 'Atomic template merge requires executing Migration 028 in Supabase SQL Editor first.',
+      }
+    }
+    return { mergeId: null, error: getSupabaseErrorMessage(error) }
+  }
+  return { mergeId: (data as string) || null, error: null }
+}
+
+export async function adminRestoreMergedTemplate(mergeId: string): Promise<{ error: string | null }> {
+  if (!supabase) return { error: 'Supabase not configured.' }
+  const { error } = await supabase.rpc('admin_restore_merged_template', { p_merge_id: mergeId })
+  return { error: error ? getSupabaseErrorMessage(error) : null }
 }

@@ -71,7 +71,8 @@ export function CommentsSection({
 
   const loadComments = useCallback(
     async (silent = false) => {
-      if (!supabase || !isUuidResource) {
+      if (!supabase || !isUuidResource || !user) {
+        setComments([])
         setLoading(false)
         return
       }
@@ -102,7 +103,7 @@ export function CommentsSection({
         setLoading(false)
       }
     },
-    [resourceType, resourceId, isUuidResource]
+    [resourceType, resourceId, isUuidResource, user]
   )
 
   useEffect(() => {
@@ -224,6 +225,9 @@ export function CommentsSection({
         setLikesMap((prev) => ({ ...prev, [commentId]: current }))
         showToast(res.error, 'error')
       }
+    } catch (err) {
+      setLikesMap((prev) => ({ ...prev, [commentId]: current }))
+      showToast(getSupabaseErrorMessage(err, 'Could not update comment like.'), 'error')
     } finally {
       setLikingId(null)
     }

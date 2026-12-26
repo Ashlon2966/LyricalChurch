@@ -3,7 +3,8 @@ import type { SongSortMode } from '../services/songStore.ts'
 const VALID_SORTS = new Set<SongSortMode>(['popularity', 'recent', 'updated', 'title_asc', 'title_desc'])
 
 export function parseSortParam(raw: string | null): SongSortMode {
-  return raw && VALID_SORTS.has(raw as SongSortMode) ? (raw as SongSortMode) : 'popularity'
+  if (raw === 'popular') return 'popularity'
+  return raw && VALID_SORTS.has(raw as SongSortMode) ? (raw as SongSortMode) : 'recent'
 }
 
 export function buildSongFilterParams(
@@ -16,7 +17,7 @@ export function buildSongFilterParams(
     else next.delete('q')
   }
   if ('sort' in patch) {
-    if (patch.sort && patch.sort !== 'popularity') next.set('sort', patch.sort)
+    if (patch.sort && patch.sort !== 'recent') next.set('sort', patch.sort)
     else next.delete('sort')
   }
   if ('lang' in patch) {

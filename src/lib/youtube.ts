@@ -27,6 +27,12 @@ export function extractYouTubeVideoId(url: string): string | null {
   return null
 }
 
+export function normalizeYouTubeUrl(url: string): string {
+  const trimmed = url.trim()
+  if (!trimmed) return ''
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed.replace(/^\/+/, '')}`
+}
+
 export function getYouTubeEmbedUrl(url: string): string | null {
   const id = extractYouTubeVideoId(url)
   return id ? `https://www.youtube-nocookie.com/embed/${id}?rel=0` : null

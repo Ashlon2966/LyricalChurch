@@ -285,5 +285,5 @@ test('Phase D (4): Bible first-time Genesis 1 start, returning resume, invalid r
   const pdfSrc = readFileSync(path.join(root, 'src/components/bible/PdfBookReader.tsx'), 'utf8')
   assert.match(pdfSrc, /cancelRenderTasks/)
   assert.match(pdfSrc, /RenderingCancelledException/)
-  assert.match(pdfSrc, /activeDocRef\.current\.destroy/)
+  assert.match(pdfSrc, /safeDestroyDoc\(activeDocRef\.current\)/)
 })

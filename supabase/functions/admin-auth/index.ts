@@ -11,6 +11,8 @@ function buildCorsHeaders(req: Request): Record<string, string> {
   const configuredOrigin = Deno.env.get('APP_ORIGIN')?.trim()
   const allowedOrigins = new Set([
     DEFAULT_ALLOWED_ORIGIN,
+    'https://www.lyricalchurch.ashy404.cv',
+    'https://lyricalchurch.ashy404.cv',
     ...(configuredOrigin ? [configuredOrigin] : []),
     'http://localhost:5173',
     'http://127.0.0.1:5173',

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   BookOpen,
   Bookmark,
   BookText,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Highlighter,
   History,
@@ -22,26 +24,37 @@ import {
 } from 'lucide-react'
 import { BookFlipReader } from '../components/bible/BookFlipReader'
 import { BibleProgressSection } from '../components/bible/BibleProgressSection'
-import { PdfBookReader } from '../components/bible/PdfBookReader'
-import { ErrorState, LoadingState } from '../components/ui/StateViews'
+const PdfBookReader = lazy(() =>
+  import('../components/bible/PdfBookReader').then((m) => ({ default: m.PdfBookReader }))
+)
+import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import {
   BIBLE_BOOKS,
+  BIBLE_CANONS,
   BIBLE_TRANSLATIONS,
   BUILTIN_READING_PLANS,
+  getBibleBookMeta,
+  getBibleBooksForCanon,
   getVerseOfTheDayRef,
   loadBibleTranslation,
+  loadDeuterocanonTexts,
   parseScriptureReference,
+  resolveChapterVersesForBook,
   searchBibleVerses,
   VERIFIED_CROSS_REFERENCES,
   type BibleBookData,
+  type BibleCanonId,
   type BibleSearchHit,
+  type DeuterocanonBookData,
 } from '../lib/bible'
 import {
   buildBibleProfileSummary,
   loadSavedBibleProgress,
   saveBibleProgress,
+  type BibleViewMode,
 } from '../lib/bibleProgress'
 import { supabase } from '../lib/supabase'
 import { getBibleLocalKV, getSyncQueueForUser, setBibleLocalKV } from '../services/localCache'
@@ -90,11 +103,13 @@ export function BiblePage() {
   const [customPdfName, setCustomPdfName] = useState<string>('')
   const [parallelMode, setParallelMode] = useState(false)
   const [booksData, setBooksData] = useState<BibleBookData[] | null>(null)
+  const [deuterocanonMap, setDeuterocanonMap] = useState<Record<string, DeuterocanonBookData> | null>(null)
   const [parallelData, setParallelData] = useState<BibleBookData[] | null>(null)
   const [loading, setLoading] = useState(true)
   const [translationError, setTranslationError] = useState<string | null>(null)
 
   // First-time users start cleanly at Genesis 1; returning users resume from saved progress.
+  const [canon, setCanon] = useState<BibleCanonId>('protestant')
   const [testament, setTestament] = useState<'OT' | 'NT'>('OT')
   const [bookId, setBookId] = useState<number>(1)
   const [chapter, setChapter] = useState<number>(1)
@@ -107,17 +122,21 @@ export function BiblePage() {
     bookId: number
     chapter: number
     readingMode: 'digital' | 'book'
+    viewMode: BibleViewMode
+    canon: BibleCanonId
     dirty: boolean
   } | null>(null)
   const customPdfUrlRef = useRef<string>('')
 
   const [readingMode, setReadingMode] = useState<'digital' | 'book'>('digital')
+  const [viewMode, setViewMode] = useState<BibleViewMode>('normal')
   const [digitalTheme, setDigitalTheme] = useState<'dark' | 'light' | 'sepia'>('dark')
   const [fontFamily, setFontFamily] = useState<'serif' | 'sans' | 'cormorant'>('serif')
   const [fontSize, setFontSize] = useState(18)
   const [lineHeight, setLineHeight] = useState(1.75)
   const [readingWidth, setReadingWidth] = useState<'narrow' | 'medium' | 'wide'>('medium')
-  const [distractionFree, setDistractionFree] = useState(false)
+  const distractionFree = viewMode === 'focus'
+  const extendedView = viewMode === 'extend'
 
   // Tools drawer / side panel
   const [sideTab, setSideTab] = useState<'search' | 'notes' | 'plans' | 'xrefs' | 'history'>('search')
@@ -189,6 +208,22 @@ export function BiblePage() {
   }, [translation])
 
   useEffect(() => {
+    if (canon === 'protestant' && bookId <= 66) return
+    if (deuterocanonMap) return
+    let active = true
+    void loadDeuterocanonTexts()
+      .then((map) => {
+        if (active) setDeuterocanonMap(map)
+      })
+      .catch(() => {
+        // Handled cleanly if unavailable offline before first load
+      })
+    return () => {
+      active = false
+    }
+  }, [canon, bookId, deuterocanonMap])
+
+  useEffect(() => {
     if (!parallelMode) return
     let active = true
     const other: 'KJV' | 'BBE' = translation === 'KJV' ? 'BBE' : 'KJV'
@@ -220,18 +255,33 @@ export function BiblePage() {
     }
     void loadSavedBibleProgress(user.id).then((saved) => {
       if (!active) return
-      const meta = BIBLE_BOOKS.find((b) => b.id === saved.bookId) ?? BIBLE_BOOKS[0]
+      const savedCanon: BibleCanonId = saved.canon ?? 'protestant'
+      const meta = getBibleBookMeta(saved.bookId, savedCanon) ?? BIBLE_BOOKS[0]
+      setCanon(savedCanon)
       setTranslation(saved.translation)
       setTestament(meta.testament)
       setBookId(meta.id)
       setChapter(saved.chapter)
       setReadingMode(saved.readingMode)
+      if (saved.viewMode) setViewMode(saved.viewMode)
       setProgressReady(true)
     })
     return () => {
       active = false
     }
   }, [user?.id])
+
+  // Esc key exits Focus mode cleanly
+  useEffect(() => {
+    if (viewMode !== 'focus') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setViewMode('normal')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [viewMode])
 
   // Debounced user-scoped reading progress persistence (never overwrites before initial hydration)
   useEffect(() => {
@@ -243,6 +293,8 @@ export function BiblePage() {
       bookId,
       chapter,
       readingMode,
+      viewMode,
+      canon,
       dirty: true,
     }
     if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
@@ -253,6 +305,8 @@ export function BiblePage() {
         bookId,
         chapter,
         readingMode,
+        viewMode,
+        canon,
       })
     }, 450)
     return () => {
@@ -261,7 +315,7 @@ export function BiblePage() {
         progressTimerRef.current = null
       }
     }
-  }, [progressReady, user?.id, translation, bookId, chapter, readingMode])
+  }, [progressReady, user?.id, translation, bookId, chapter, readingMode, viewMode, canon])
 
   useEffect(() => {
     return () => {
@@ -272,6 +326,8 @@ export function BiblePage() {
           bookId: pending.bookId,
           chapter: pending.chapter,
           readingMode: pending.readingMode,
+          viewMode: pending.viewMode,
+          canon: pending.canon,
         })
       }
     }
@@ -452,28 +508,52 @@ export function BiblePage() {
     }
   }, [user])
 
-  const currentBookMeta = useMemo(
-    () => BIBLE_BOOKS.find((b) => b.id === bookId) ?? BIBLE_BOOKS[42],
-    [bookId]
+  const canonMeta = useMemo(
+    () => BIBLE_CANONS.find((c) => c.id === canon) ?? BIBLE_CANONS[0],
+    [canon]
   )
 
-  const chapterVerses = useMemo(() => {
-    if (!booksData) return []
-    const book = booksData[bookId - 1]
-    const raw = book?.chapters?.[chapter - 1] ?? []
-    return raw.map((text, idx) => ({ verse: idx + 1, text }))
-  }, [booksData, bookId, chapter])
+  const canonBooks = useMemo(() => getBibleBooksForCanon(canon), [canon])
+
+  const currentBookMeta = useMemo(
+    () => getBibleBookMeta(bookId, canon) ?? canonBooks.find((b) => b.id === bookId) ?? canonBooks[0],
+    [bookId, canon, canonBooks]
+  )
+
+  const resolvedChapterState = useMemo(
+    () =>
+      resolveChapterVersesForBook({
+        bookId,
+        chapter,
+        canon,
+        baseBooksData: booksData,
+        deuterocanonMap,
+      }),
+    [bookId, chapter, canon, booksData, deuterocanonMap]
+  )
+
+  const chapterVerses = useMemo(
+    () => resolvedChapterState.verses.map((text, idx) => ({ verse: idx + 1, text })),
+    [resolvedChapterState.verses]
+  )
 
   const parallelVerses = useMemo(() => {
-    if (!parallelData) return []
+    if (!parallelData || currentBookMeta.deuterocanonKey || currentBookMeta.hasOfflineText === false) return []
     const book = parallelData[bookId - 1]
     return book?.chapters?.[chapter - 1] ?? []
-  }, [parallelData, bookId, chapter])
+  }, [parallelData, bookId, chapter, currentBookMeta])
 
-  // Track reading history (strictly scoped to authenticated user)
+  // Track reading history (strictly scoped to authenticated user and deferred until initial progress loads)
+  const lastTrackedHistRef = useRef<string>('')
   useEffect(() => {
-    if (!user?.id) return
+    if (!user?.id || !progressReady) return
     const scope = user.id
+    const trackKey = `${scope}:${bookId}:${chapter}:${translation}`
+    if (lastTrackedHistRef.current === trackKey) {
+      setSelectedVerses(new Set())
+      return
+    }
+    lastTrackedHistRef.current = trackKey
     const entry: ReadingHistoryItem = {
       bookId,
       bookName: currentBookMeta.name,
@@ -489,7 +569,7 @@ export function BiblePage() {
       void setBibleLocalKV(`history:${scope}`, next)
       return next
     })
-    if (supabase && typeof navigator !== 'undefined' && navigator.onLine && progressReady) {
+    if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
       void supabase
         .from('bible_reading_history')
         .insert({
@@ -501,7 +581,7 @@ export function BiblePage() {
         .then(() => {}, () => {})
     }
     setSelectedVerses(new Set())
-  }, [bookId, chapter, translation, currentBookMeta.name, user, progressReady])
+  }, [bookId, chapter, translation, currentBookMeta.name, user?.id, progressReady])
 
   const votd = useMemo(() => {
     const ref = getVerseOfTheDayRef()
@@ -510,25 +590,75 @@ export function BiblePage() {
     return { ...ref, bookName: meta?.name || 'John', text }
   }, [booksData])
 
-  const navigateTo = useCallback((nextBookId: number, nextChapter: number, verseNum?: number) => {
-    const meta = BIBLE_BOOKS.find((b) => b.id === nextBookId) ?? BIBLE_BOOKS[0]
-    setTestament(meta.testament)
-    setBookId(meta.id)
-    setChapter(Math.max(1, Math.min(meta.chaptersCount, nextChapter)))
-    setJumpVerse(verseNum ?? null)
-    if (verseNum) setNoteVerseTarget(verseNum)
-  }, [])
+  const navigateTo = useCallback(
+    (nextBookId: number, nextChapter: number, verseNum?: number, explicitCanon?: BibleCanonId) => {
+      const targetCanon = explicitCanon ?? canon
+      const targetBooks = getBibleBooksForCanon(targetCanon)
+      const meta =
+        getBibleBookMeta(nextBookId, targetCanon) ??
+        targetBooks.find((b) => b.id === nextBookId) ??
+        targetBooks[0]
+      setTestament(meta.testament)
+      setBookId(meta.id)
+      setChapter(Math.max(1, Math.min(meta.chaptersCount, nextChapter)))
+      setJumpVerse(verseNum ?? null)
+      if (verseNum) setNoteVerseTarget(verseNum)
+    },
+    [canon]
+  )
+
+  const handleSelectCanon = (nextCanon: BibleCanonId) => {
+    setCanon(nextCanon)
+    const nextBooks = getBibleBooksForCanon(nextCanon)
+    const matched = nextBooks.find((b) => b.id === bookId)
+    if (matched) {
+      setBookId(matched.id)
+      setTestament(matched.testament)
+      setChapter((c) => Math.max(1, Math.min(matched.chaptersCount, c)))
+    } else {
+      const fallback = nextBooks[0]
+      setBookId(fallback.id)
+      setTestament(fallback.testament)
+      setChapter(1)
+    }
+  }
+
+  const goToAdjacentChapter = useCallback(
+    (delta: -1 | 1) => {
+      if (delta === -1) {
+        if (chapter > 1) {
+          navigateTo(bookId, chapter - 1)
+          return
+        }
+        const curIdx = canonBooks.findIndex((b) => b.id === bookId)
+        if (curIdx > 0) {
+          const prevBook = canonBooks[curIdx - 1]
+          navigateTo(prevBook.id, prevBook.chaptersCount)
+        }
+        return
+      }
+      if (chapter < currentBookMeta.chaptersCount) {
+        navigateTo(bookId, chapter + 1)
+        return
+      }
+      const curIdx = canonBooks.findIndex((b) => b.id === bookId)
+      if (curIdx >= 0 && curIdx < canonBooks.length - 1) {
+        navigateTo(canonBooks[curIdx + 1].id, 1)
+      }
+    },
+    [chapter, bookId, currentBookMeta.chaptersCount, canonBooks, navigateTo]
+  )
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault()
-    const ref = parseScriptureReference(searchQuery)
+    const ref = parseScriptureReference(searchQuery, canon)
     if (ref) {
       navigateTo(ref.bookId, ref.chapter, ref.verseStart)
       setSearchHits([])
       return
     }
     if (booksData) {
-      setSearchHits(searchBibleVerses(booksData, searchQuery, 60))
+      setSearchHits(searchBibleVerses(booksData, searchQuery, 60, canon, deuterocanonMap))
     }
   }
 
@@ -701,9 +831,16 @@ export function BiblePage() {
     if (presScope === 'selected' && selectedVerses.size > 0) {
       targetVerses = chapterVerses.filter((v) => selectedVerses.has(v.verse))
     } else if (presScope === 'range') {
+      if (rangeStart > rangeEnd) {
+        showToast('Start verse cannot be greater than end verse.', 'error')
+        return
+      }
       targetVerses = chapterVerses.filter((v) => v.verse >= rangeStart && v.verse <= rangeEnd)
     }
-    if (targetVerses.length === 0) return
+    if (targetVerses.length === 0) {
+      showToast('No verses matched the selected passage range.', 'error')
+      return
+    }
 
     const preset = DIMENSION_PRESETS.find((d) => d.id === presAspect) ?? DIMENSION_PRESETS[0]
     const bg =
@@ -785,8 +922,8 @@ export function BiblePage() {
   }, [highlights, bookId, chapter])
 
   const filteredBooks = useMemo(
-    () => BIBLE_BOOKS.filter((b) => b.testament === testament),
-    [testament]
+    () => canonBooks.filter((b) => b.testament === testament),
+    [canonBooks, testament]
   )
 
   const currentTranslationMeta =
@@ -814,7 +951,96 @@ export function BiblePage() {
   }, [chapterVerses, bookId, chapter, currentBookMeta.name])
 
   return (
-    <div className={distractionFree ? 'fixed inset-0 z-50 overflow-y-auto bg-[var(--lc-bg)] p-4 sm:p-8' : 'space-y-6'}>
+    <div className={distractionFree ? 'fixed inset-0 z-50 overflow-y-auto bg-[var(--lc-bg)] p-3 sm:p-6' : 'space-y-6'}>
+      {distractionFree ? (
+        <div
+          role="region"
+          aria-label="Bible fullscreen controls"
+          className="max-w-6xl mx-auto mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--lc-border)] bg-[var(--lc-surface)]/95 backdrop-blur-md px-3.5 py-2.5 shadow-lg"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-bold text-sm flex items-center gap-1.5">
+              <BookOpen className="h-4 w-4 text-[#C4A5FF]" />
+              {currentBookMeta.name} {chapter}
+            </span>
+            <span className="rounded-md bg-[#7041A5]/20 px-2 py-0.5 text-[11px] font-semibold text-[#C4A5FF]">
+              {translation}
+            </span>
+            <span className="hidden sm:inline text-[11px] text-[var(--lc-text-muted)]">
+              • {readingMode === 'book' ? 'Book Mode' : 'Digital Mode'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => goToAdjacentChapter(-1)}
+              aria-label="Previous chapter"
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 font-semibold hover:border-[#8B5CF6]"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>Previous</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void toggleChapterComplete(bookId, chapter)}
+              className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 font-semibold transition ${
+                completedChapters.includes(`${bookId}:${chapter}`)
+                  ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
+                  : 'border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/25 text-[#C4A5FF]'
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>{completedChapters.includes(`${bookId}:${chapter}`) ? 'Chapter Read ✓' : 'Mark as Read'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => goToAdjacentChapter(1)}
+              aria-label="Next chapter"
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] px-2.5 py-1.5 font-semibold hover:border-[#8B5CF6]"
+            >
+              <span>Next</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+
+            <div className="inline-flex rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-0.5 mr-1">
+              {(['normal', 'extend', 'focus'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setViewMode(m)}
+                  title={
+                    m === 'normal'
+                      ? 'Normal view with study sidebar'
+                      : m === 'extend'
+                        ? 'Extend view (hides sidebar, keeps controls)'
+                        : 'Focus fullscreen view (Esc to exit)'
+                  }
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold capitalize ${
+                    viewMode === m ? 'bg-[#7041A5] text-white' : 'text-[var(--lc-text-muted)]'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setViewMode('normal')}
+              aria-label="Exit Fullscreen"
+              title="Exit Focus / Fullscreen (Esc)"
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 font-semibold hover:border-[#8B5CF6]"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+              <span>Exit</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Top Header + Verse of the Day */}
       {!distractionFree ? (
         <div className="space-y-4">
@@ -822,10 +1048,10 @@ export function BiblePage() {
             <div>
               <h1 className="text-2xl font-bold flex items-center gap-2">
                 <BookOpen className="h-6 w-6 text-[#8B5CF6]" />
-                The Holy Bible (66 Books)
+                The Holy Bible ({canonMeta.totalCountLabel})
               </h1>
               <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-                Read in 3D Realistic Book Mode or customizable Digital Mode, highlight verses, and turn any passage into slides.
+                Switch between Protestant (66), Catholic (73), and Eastern Orthodox (76–78) canons in Digital or 3D Book Mode.
               </p>
             </div>
 
@@ -872,8 +1098,8 @@ export function BiblePage() {
             {[
               { id: 'kjv', label: 'KJV (English Text)', active: pdfEdition === 'none' && translation === 'KJV', onClick: () => { setPdfEdition('none'); setTranslation('KJV') } },
               { id: 'bbe', label: 'BBE (US Public Domain)', active: pdfEdition === 'none' && translation === 'BBE', onClick: () => { setPdfEdition('none'); setTranslation('BBE') } },
-              { id: 'povitr', label: 'Povitr Pustok (Konkani PDF)', active: pdfEdition === 'povitr', onClick: () => setPdfEdition('povitr') },
-              { id: 'holy_pdf', label: 'The Holy Bible (PDF)', active: pdfEdition === 'holy_bible', onClick: () => setPdfEdition('holy_bible') },
+              { id: 'povitr', label: 'Povitr Pustok (Konkani Catholic PDF)', active: pdfEdition === 'povitr', onClick: () => setPdfEdition('povitr') },
+              { id: 'holy_pdf', label: 'The Holy Bible (66-Book KJV PDF)', active: pdfEdition === 'holy_bible', onClick: () => setPdfEdition('holy_bible') },
             ].map((ed) => (
               <button
                 key={ed.id}
@@ -901,15 +1127,46 @@ export function BiblePage() {
                   setCustomPdfUrl(URL.createObjectURL(file))
                   setCustomPdfName(file.name.replace(/\.pdf$/i, ''))
                   setPdfEdition('custom')
+                  e.target.value = ''
                 }}
               />
             </label>
           </div>
-          {pdfEdition === 'povitr' ? (
-            <p className="text-[11px] text-amber-300/90">
-              Licensing Notice: <strong>Povitr Pustok</strong> (Roman-script Konkani) copyright belongs to the Archdiocese of Goa / Diocesan Centre for Biblical Apostolate (DCBA). Use locally/for personal study; obtain DCBA permission before public web redistribution.
-            </p>
-          ) : null}
+
+          {/* Bible Canon Tradition Selector + Honest Scope Banner */}
+          {pdfEdition === 'none' ? (
+            <div className="lc-card p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--lc-text-muted)]">Biblical Canon:</span>
+                <div className="inline-flex flex-wrap rounded-xl bg-[var(--lc-bg)] p-0.5 border border-[var(--lc-border)]">
+                  {BIBLE_CANONS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => handleSelectCanon(c.id)}
+                      className={`rounded-lg px-3 py-1.5 font-semibold transition ${
+                        canon === c.id ? 'bg-[#7041A5] text-white' : 'text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]'
+                      }`}
+                    >
+                      {c.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-[11px] text-[var(--lc-text-muted)] leading-relaxed lg:text-right max-w-2xl">
+                <strong className="text-[var(--lc-text)]">{canonMeta.otCountLabel} + {canonMeta.ntCount} NT:</strong> {canonMeta.traditionNotes}
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] px-3.5 py-2 text-[11px] text-[var(--lc-text-muted)]">
+              <strong className="text-[var(--lc-text)]">Standalone PDF Scope:</strong>{' '}
+              {pdfEdition === 'povitr'
+                ? 'Povitr Pustok is a standalone Konkani Catholic Bible PDF.'
+                : pdfEdition === 'holy_bible'
+                  ? 'The Holy Bible PDF is a standalone 66-book Protestant KJV edition (does not contain Deuterocanonical/Orthodox-only books).'
+                  : 'Local user-selected PDF file.'}
+            </div>
+          )}
 
           {/* Verse of the Day */}
           {votd.text ? (
@@ -934,27 +1191,32 @@ export function BiblePage() {
       ) : null}
 
       {/* Navigation Bar: Testament / Book / Chapter / Translation / Audio / Distraction-Free */}
-      {pdfEdition === 'none' ? (
+      {pdfEdition === 'none' && !distractionFree ? (
       <div className="lc-card p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-xl bg-[var(--lc-bg)] p-0.5 border border-[var(--lc-border)]">
-            {(['OT', 'NT'] as const).map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => {
-                  setTestament(t)
-                  const first = BIBLE_BOOKS.find((b) => b.testament === t)!
-                  setBookId(first.id)
-                  setChapter(1)
-                }}
-                className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
-                  testament === t ? 'bg-[#7041A5] text-white' : 'text-[var(--lc-text-muted)]'
-                }`}
-              >
-                {t === 'OT' ? 'Old Testament (39)' : 'New Testament (27)'}
-              </button>
-            ))}
+            {(['OT', 'NT'] as const).map((t) => {
+              const countInCanon = canonBooks.filter((b) => b.testament === t).length
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => {
+                    setTestament(t)
+                    const first = canonBooks.find((b) => b.testament === t) ?? canonBooks[0]
+                    setBookId(first.id)
+                    setChapter(1)
+                  }}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                    testament === t ? 'bg-[#7041A5] text-white' : 'text-[var(--lc-text-muted)]'
+                  }`}
+                >
+                  {t === 'OT'
+                    ? `Old Testament (${canon === 'orthodox' ? `49–51 • ${countInCanon}` : countInCanon})`
+                    : `New Testament (${countInCanon})`}
+                </button>
+              )
+            })}
           </div>
 
           <select
@@ -1034,44 +1296,72 @@ export function BiblePage() {
             {speaking ? 'Stop Audio' : 'Listen'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setDistractionFree((d) => !d)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--lc-border)] px-3 py-1.5 text-xs font-medium"
-          >
-            {distractionFree ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            {distractionFree ? 'Exit Fullscreen' : 'Focus'}
-          </button>
+          <div className="inline-flex rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-0.5" role="group" aria-label="Bible reading view mode">
+            {([
+              { id: 'normal', label: 'Normal', icon: Columns2, title: 'Normal view with study tools panel' },
+              { id: 'extend', label: 'Extend', icon: Maximize2, title: 'Wide reading view hiding sidebar while keeping controls' },
+              { id: 'focus', label: 'Focus', icon: Maximize2, title: 'Distraction-free fullscreen focus mode' },
+            ] as const).map((modeOpt) => {
+              const Icon = modeOpt.icon
+              return (
+                <button
+                  key={modeOpt.id}
+                  type="button"
+                  onClick={() => setViewMode(modeOpt.id)}
+                  title={modeOpt.title}
+                  aria-label={`${modeOpt.label} Bible view`}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    viewMode === modeOpt.id
+                      ? 'bg-[#7041A5] text-white'
+                      : 'text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]'
+                  }`}
+                >
+                  {modeOpt.id !== 'normal' ? <Icon className="h-3 w-3" /> : null}
+                  {modeOpt.label}
+                </button>
+              )
+            })}
+          </div>
         </div>
       </div>
       ) : null}
 
       {/* Main Layout: Reader + Study Tools */}
       {pdfEdition !== 'none' ? (
-        <PdfBookReader
-          pdfUrl={
-            pdfEdition === 'custom'
-              ? customPdfUrl
-              : pdfEdition === 'povitr'
-                ? '/bible/pdfs/povitr-pustok.pdf'
-                : '/bible/pdfs/the-holy-bible.pdf'
-          }
-          editionId={pdfEdition === 'custom' ? `custom:${customPdfName}` : pdfEdition}
-          title={
-            pdfEdition === 'custom'
-              ? customPdfName || 'Local Bible PDF'
-              : pdfEdition === 'povitr'
-                ? 'Povitr Pustok'
-                : 'The Holy Bible'
-          }
-          languageLabel={pdfEdition === 'povitr' ? 'Konkani' : pdfEdition === 'custom' ? 'Local File' : 'English PDF'}
-          mode={readingMode}
-        />
+        <Suspense fallback={<LoadingState label="Loading PDF Reader module..." />}>
+          <PdfBookReader
+            pdfUrl={
+              pdfEdition === 'custom'
+                ? customPdfUrl
+                : pdfEdition === 'povitr'
+                  ? '/bible/pdfs/povitr-pustok.pdf'
+                  : '/bible/pdfs/the-holy-bible.pdf'
+            }
+            editionId={pdfEdition === 'custom' ? `custom:${customPdfName}` : pdfEdition}
+            title={
+              pdfEdition === 'custom'
+                ? customPdfName || 'Local Bible PDF'
+                : pdfEdition === 'povitr'
+                  ? 'Povitr Pustok'
+                  : 'The Holy Bible'
+            }
+            languageLabel={pdfEdition === 'povitr' ? 'Konkani' : pdfEdition === 'custom' ? 'Local File' : 'English PDF'}
+            mode={readingMode}
+          />
+        </Suspense>
       ) : (
-      <div className={`grid gap-6 ${distractionFree ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-12'}`}>
-        <div className={distractionFree ? 'w-full' : 'xl:col-span-8 space-y-4'}>
-          {loading ? (
-            <LoadingState label={`Loading ${currentTranslationMeta.name}...`} />
+      <div
+        className={`grid gap-6 ${
+          distractionFree
+            ? 'grid-cols-1 max-w-6xl mx-auto'
+            : extendedView
+              ? 'grid-cols-1 max-w-7xl mx-auto'
+              : 'grid-cols-1 xl:grid-cols-12'
+        }`}
+      >
+        <div className={distractionFree || extendedView ? 'w-full space-y-4' : 'xl:col-span-8 space-y-4'}>
+          {loading || (!deuterocanonMap && (Boolean(currentBookMeta.deuterocanonKey) || (canon === 'orthodox' && bookId === 19 && chapter === 151))) ? (
+            <LoadingState label={`Loading ${currentBookMeta.deuterocanonKey ? `${currentBookMeta.name}` : currentTranslationMeta.name}...`} />
           ) : translationError || !booksData ? (
             <ErrorState
               message={
@@ -1080,31 +1370,55 @@ export function BiblePage() {
               }
               onRetry={() => void loadPrimaryTranslation(translation)}
             />
+          ) : resolvedChapterState.unavailableNotice ? (
+            <div className="lc-card p-8 space-y-4 text-center">
+              <p className="text-base font-bold text-[#C4A5FF]">
+                {currentBookMeta.name} — Chapter {chapter} of {currentBookMeta.chaptersCount}
+              </p>
+              <p className="text-xs sm:text-sm text-[var(--lc-text-muted)] max-w-xl mx-auto leading-relaxed">
+                {resolvedChapterState.unavailableNotice} LyricalChurch preserves accurate canonical structure and never fabricates missing scripture text.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => goToAdjacentChapter(-1)}
+                  className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold hover:border-[#8B5CF6]"
+                >
+                  ← Previous Chapter
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void toggleChapterComplete(bookId, chapter)}
+                  className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 px-3.5 py-2 font-semibold text-[#C4A5FF]"
+                >
+                  {completedChapters.includes(`${bookId}:${chapter}`) ? 'Chapter Marked Read ✓' : 'Mark Chapter as Read'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => goToAdjacentChapter(1)}
+                  className="rounded-xl border border-[var(--lc-border)] px-3.5 py-2 font-semibold hover:border-[#8B5CF6]"
+                >
+                  Next Chapter →
+                </button>
+              </div>
+            </div>
           ) : readingMode === 'book' ? (
             <BookFlipReader
               bookName={currentBookMeta.name}
               chapter={chapter}
-              translationCode={translation}
+              translationCode={resolvedChapterState.usingDeutFallback ? 'KJV1611/DRC' : translation}
               verses={chapterVerses}
               bookmarkedVerses={chapterBookmarksSet}
               highlights={chapterHighlightsMap}
               selectedVerses={selectedVerses}
               onToggleSelectVerse={toggleSelectVerse}
-              onPrevChapter={() => {
-                if (chapter > 1) navigateTo(bookId, chapter - 1)
-                else if (bookId > 1) {
-                  const prevBook = BIBLE_BOOKS[bookId - 2]
-                  navigateTo(prevBook.id, prevBook.chaptersCount)
-                }
-              }}
-              onNextChapter={() => {
-                if (chapter < currentBookMeta.chaptersCount) navigateTo(bookId, chapter + 1)
-                else if (bookId < 66) navigateTo(bookId + 1, 1)
-              }}
+              onPrevChapter={() => goToAdjacentChapter(-1)}
+              onNextChapter={() => goToAdjacentChapter(1)}
             />
           ) : (
             <div className={`rounded-3xl border p-5 sm:p-8 shadow-xl space-y-5 ${digitalSurfaceClass}`}>
-              {/* Digital Reading Controls */}
+              {/* Digital Reading Controls (hidden in distraction-free mode to preserve reading space) */}
+              {!distractionFree ? (
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-current/10 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   {(['dark', 'light', 'sepia'] as const).map((th) => (
@@ -1169,6 +1483,7 @@ export function BiblePage() {
                   </select>
                 </div>
               </div>
+              ) : null}
 
               {/* Verses Container */}
               <div
@@ -1193,6 +1508,7 @@ export function BiblePage() {
                       {currentBookMeta.name} {chapter}
                     </h2>
                   </div>
+                  {!distractionFree ? (
                   <button
                     type="button"
                     onClick={() => toggleChapterComplete(bookId, chapter)}
@@ -1205,6 +1521,7 @@ export function BiblePage() {
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     {completedChapters.includes(`${bookId}:${chapter}`) ? 'Chapter Read' : 'Mark Read'}
                   </button>
+                  ) : null}
                 </div>
 
                 {chapterVerses.map((v, idx) => {
@@ -1298,13 +1615,11 @@ export function BiblePage() {
                 })}
               </div>
 
+              {!distractionFree ? (
               <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-2 text-xs font-sans">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (chapter > 1) navigateTo(bookId, chapter - 1)
-                    else if (bookId > 1) navigateTo(bookId - 1, BIBLE_BOOKS[bookId - 2].chaptersCount)
-                  }}
+                  onClick={() => goToAdjacentChapter(-1)}
                   className="rounded-xl border border-current/20 px-4 py-2 font-semibold"
                 >
                   ← Previous Chapter
@@ -1322,19 +1637,21 @@ export function BiblePage() {
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     {completedChapters.includes(`${bookId}:${chapter}`) ? 'Marked as Read ✓' : 'Mark Chapter as Read'}
                   </button>
-                  <span className="text-[11px] opacity-70">{currentTranslationMeta.attribution}</span>
+                  <span className="text-[11px] opacity-70">
+                    {resolvedChapterState.usingDeutFallback && currentBookMeta.textNotice
+                      ? currentBookMeta.textNotice
+                      : currentTranslationMeta.attribution}
+                  </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (chapter < currentBookMeta.chaptersCount) navigateTo(bookId, chapter + 1)
-                    else if (bookId < 66) navigateTo(bookId + 1, 1)
-                  }}
+                  onClick={() => goToAdjacentChapter(1)}
                   className="rounded-xl border border-current/20 px-4 py-2 font-semibold"
                 >
                   Next Chapter →
                 </button>
               </div>
+              ) : null}
             </div>
           )}
         </div>
@@ -1386,6 +1703,12 @@ export function BiblePage() {
                     </button>
                   </form>
                   <div className="max-h-96 overflow-y-auto space-y-2">
+                    {searchQuery.trim() && searchHits.length === 0 ? (
+                      <EmptyState
+                        title="No matching verses found"
+                        description="Try a scripture reference (e.g. Psalm 23:1) or a keyword in this translation."
+                      />
+                    ) : null}
                     {searchHits.map((hit) => (
                       <button
                         key={`${hit.bookId}:${hit.chapter}:${hit.verse}`}
@@ -1419,8 +1742,8 @@ export function BiblePage() {
                         className="w-16 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2 py-1 text-xs"
                       />
                     </div>
-                    <textarea
-                      rows={3}
+                    <AutoResizeTextarea
+                      minRows={3}
                       required
                       value={noteInput}
                       onChange={(e) => setNoteInput(e.target.value)}
@@ -1519,7 +1842,7 @@ export function BiblePage() {
                   <BibleProgressSection
                     compact
                     summary={buildBibleProfileSummary({
-                      progress: { translation, bookId, chapter, readingMode },
+                      progress: { translation, bookId, chapter, readingMode, canon },
                       completedChapterKeys: completedChapters,
                       history,
                       shareOnProfile: true,

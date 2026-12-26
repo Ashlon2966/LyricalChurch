@@ -7,18 +7,23 @@ import {
   Compass,
   Filter,
   Flame,
+  Laptop,
   LayoutTemplate,
   Music2,
   Presentation,
-  Search,
   Sparkles,
   Users,
 } from 'lucide-react'
 import { SongCard } from '../components/songs/SongCard'
+import { SearchAutocomplete, type SearchSuggestionItem } from '../components/ui/SearchAutocomplete'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
+import { WINDOWS_INSTALLER_DOWNLOAD_URL } from '../lib/desktopUpdater'
+import { isTauriRuntime } from '../lib/runtime'
 import { fetchPublicCreatorsMap } from '../services/communityStore'
-import { listSongsUnified, listTemplatesUnified } from '../services/songStore'
+import type { CanonicalSongEntry } from '../lib/songCanonical'
+import { matchesCanonicalSongFilter } from '../lib/songCanonical'
+import { listCanonicalSongsUnified, listTemplatesUnified } from '../services/songStore'
 import {
   DEFAULT_HERO_BRANDING,
   DEFAULT_HOMEPAGE_COPY,
@@ -46,6 +51,7 @@ export function LandingHomePage() {
     ...DEFAULT_HOMEPAGE_COPY,
   }))
   const [songs, setSongs] = useState<Song[]>([])
+  const [canonicalEntriesById, setCanonicalEntriesById] = useState<Record<string, CanonicalSongEntry>>({})
   const [templates, setTemplates] = useState<Template[]>([])
   const [creatorsMap, setCreatorsMap] = useState<Record<string, PublicCreatorProfile>>({})
   const [loading, setLoading] = useState(true)
@@ -57,17 +63,24 @@ export function LandingHomePage() {
   const [artistFilter, setArtistFilter] = useState('All')
   const [keyFilter, setKeyFilter] = useState('All')
   const [tempoFilter, setTempoFilter] = useState<'all' | 'slow' | 'medium' | 'fast'>('all')
-  const [sortBy, setSortBy] = useState<'popularity' | 'recent'>('popularity')
+  const [sortBy, setSortBy] = useState<'popularity' | 'recent'>('recent')
 
   const loadData = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [sList, tList] = await Promise.all([listSongsUnified(user?.id), listTemplatesUnified(user?.id)])
-      setSongs(sList)
+      const [canonicalCatalog, tList] = await Promise.all([
+        listCanonicalSongsUnified(user?.id),
+        listTemplatesUnified(user?.id),
+      ])
+      const byId: Record<string, CanonicalSongEntry> = {}
+      for (const entry of canonicalCatalog) byId[entry.canonicalSong.id] = entry
+      setCanonicalEntriesById(byId)
+      const cSongs = canonicalCatalog.map((c) => c.canonicalSong)
+      setSongs(cSongs)
       setTemplates(tList)
       const ids = [
-        ...sList.map((s) => s.created_by),
+        ...cSongs.map((s) => s.created_by),
         ...tList.map((t) => t.creator_id),
       ].filter((id): id is string => Boolean(id))
       if (ids.length > 0) {
@@ -78,7 +91,7 @@ export function LandingHomePage() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [user?.id])
 
   useEffect(() => {
     loadData()
@@ -117,26 +130,34 @@ export function LandingHomePage() {
     [songs]
   )
 
-  const filteredSongs = useMemo(() => {
-    let list = [...songs]
-    if (languageFilter === 'English') list = list.filter((s) => s.language === 'English')
-    else if (languageFilter === 'Hindi') list = list.filter((s) => s.language === 'Hindi')
-    else if (languageFilter === 'other') list = list.filter((s) => s.language !== 'English' && s.language !== 'Hindi')
-
-    if (categoryFilter !== 'All') list = list.filter((s) => s.category_name === categoryFilter)
-    if (artistFilter !== 'All') list = list.filter((s) => s.artist_name === artistFilter)
-    if (keyFilter !== 'All') list = list.filter((s) => s.original_key === keyFilter)
-    if (tempoFilter === 'slow') list = list.filter((s) => (s.tempo_bpm ?? 70) < 70)
-    else if (tempoFilter === 'medium') list = list.filter((s) => (s.tempo_bpm ?? 75) >= 70 && (s.tempo_bpm ?? 75) <= 95)
-    else if (tempoFilter === 'fast') list = list.filter((s) => (s.tempo_bpm ?? 100) > 95)
+  const filteredSongRows = useMemo(() => {
+    const matchedRows: Array<{ song: Song; matchedVersionId?: string }> = []
+    for (const song of songs) {
+      if (artistFilter !== 'All' && song.artist_name !== artistFilter) continue
+      const entry = canonicalEntriesById[song.id]
+      if (entry) {
+        const res = matchesCanonicalSongFilter(entry, {
+          language: languageFilter === 'all' ? 'All' : languageFilter,
+          category: categoryFilter,
+          key: keyFilter,
+          tempoRange: tempoFilter,
+        })
+        if (!res.matched) continue
+        matchedRows.push({ song, matchedVersionId: res.matchedVersion.id })
+      } else {
+        matchedRows.push({ song })
+      }
+    }
 
     if (sortBy === 'recent') {
-      list.sort((a, b) => b.created_at.localeCompare(a.created_at))
+      matchedRows.sort((a, b) => b.song.created_at.localeCompare(a.song.created_at))
     } else {
-      list.sort((a, b) => b.popularity_score - a.popularity_score)
+      matchedRows.sort((a, b) => b.song.popularity_score - a.song.popularity_score)
     }
-    return list.slice(0, 12)
-  }, [songs, languageFilter, categoryFilter, artistFilter, keyFilter, tempoFilter, sortBy])
+    return matchedRows.slice(0, 12)
+  }, [songs, canonicalEntriesById, languageFilter, categoryFilter, artistFilter, keyFilter, tempoFilter, sortBy])
+
+  const filteredSongs = useMemo(() => filteredSongRows.map((r) => r.song), [filteredSongRows])
 
   const handleHeroSearch = (e: FormEvent) => {
     e.preventDefault()
@@ -206,19 +227,42 @@ export function LandingHomePage() {
             {heroCopy.subtitle}
           </p>
 
-          {/* 2. SEARCH BAR FOR WORSHIP SONGS */}
+          {/* 2. SEARCH BAR FOR WORSHIP SONGS WITH INSTANT SUGGESTIONS */}
           <form onSubmit={handleHeroSearch} className="flex flex-col sm:flex-row gap-2.5 max-w-2xl">
-            <div className="relative flex-1">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-zinc-300" />
-              <input
-                type="search"
-                aria-label="Search worship songs, hymns, artists, or scripture references"
-                value={heroSearch}
-                onChange={(e) => setHeroSearch(e.target.value)}
-                placeholder={heroCopy.searchPlaceholder}
-                className="w-full rounded-2xl border border-white/20 bg-black/45 backdrop-blur-sm pl-11 pr-4 py-3.5 text-sm text-white placeholder:text-zinc-300/75 focus:outline-none focus:ring-2 focus:ring-[#C4A5FF]/70"
-              />
-            </div>
+            <SearchAutocomplete
+              className="flex-1"
+              ariaLabel="Search worship songs, hymns, artists, or scripture references"
+              value={heroSearch}
+              onChange={setHeroSearch}
+              suggestions={[
+                ...songs.map((s): SearchSuggestionItem => ({
+                  id: `song:${s.slug || s.id}`,
+                  label: s.title,
+                  sublabel: `${s.artist_name} • Key ${s.original_key}`,
+                  badge: 'Song',
+                  keywords: `${s.category_name} ${s.bible_references} ${s.language}`,
+                })),
+                ...templates.map((t): SearchSuggestionItem => ({
+                  id: `tpl:${t.id}`,
+                  label: t.title,
+                  sublabel: t.category || 'Presentation Template',
+                  badge: 'Template',
+                  keywords: t.description,
+                })),
+              ]}
+              onSelectSuggestion={(item) => {
+                if (item.id.startsWith('song:')) {
+                  navigate(`/songs/${encodeURIComponent(item.id.slice(5))}`)
+                } else if (item.id.startsWith('tpl:')) {
+                  navigate(`/studio?template=${encodeURIComponent(item.id.slice(4))}`)
+                }
+              }}
+              emptySuggestionText="No songs found in the library."
+              emptyActionLabel="Add Song in Library"
+              onEmptyAction={(q) => navigate(`/songs?q=${encodeURIComponent(q)}`)}
+              placeholder={heroCopy.searchPlaceholder}
+              inputClassName="rounded-2xl border-white/20 bg-black/45 backdrop-blur-sm pl-10 pr-9 py-3.5 text-sm text-white placeholder:text-zinc-300/75"
+            />
             <button
               type="submit"
               className="rounded-2xl bg-gradient-to-r from-[#7041A5] to-[#8B5CF6] hover:brightness-110 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-[#7041A5]/40 transition flex items-center justify-center gap-2 shrink-0"
@@ -250,6 +294,18 @@ export function LandingHomePage() {
               <Users className="h-4 w-4 text-[#C4A5FF]" />
               {user ? 'Go to Workspaces' : 'Create Free Church Account'}
             </Link>
+            {!isTauriRuntime() ? (
+              <a
+                href={WINDOWS_INSTALLER_DOWNLOAD_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Download standalone Windows Desktop Installer (.exe)"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-black/35 backdrop-blur-sm hover:bg-white/15 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition"
+              >
+                <Laptop className="h-4 w-4 text-[#C4A5FF]" />
+                Download Windows App (.exe)
+              </a>
+            ) : null}
           </div>
         </div>
       </section>
@@ -289,7 +345,14 @@ export function LandingHomePage() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {featuredSongs.map((song, idx) => (
-              <SongCard key={song.id} song={song} index={idx} />
+              <SongCard
+                key={song.id}
+                song={song}
+                index={idx}
+                creator={song.created_by ? creatorsMap[song.created_by] : undefined}
+                versions={canonicalEntriesById[song.id]?.versions}
+                canonicalSlug={song.slug}
+              />
             ))}
           </div>
         )}
@@ -451,25 +514,28 @@ export function LandingHomePage() {
               onChange={(e) => setSortBy(e.target.value as 'popularity' | 'recent')}
               className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-xs"
             >
-              <option value="popularity">Sort: Popularity</option>
               <option value="recent">Sort: Recently Added</option>
+              <option value="popularity">Sort: Popularity</option>
             </select>
           </div>
         </div>
 
         {!loading && filteredSongs.length === 0 ? (
           <EmptyState
-            title="No matching worship songs"
-            description="Adjust your language, key, tempo, or category filters to explore more songs."
+            title="No songs found in the library."
+            description="Adjust your language, key, tempo, or category filters to explore more songs, or add a new song."
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {filteredSongs.map((song, idx) => (
+            {filteredSongRows.map(({ song, matchedVersionId }, idx) => (
               <SongCard
                 key={song.id}
                 song={song}
                 index={idx}
                 creator={song.created_by ? creatorsMap[song.created_by] : undefined}
+                versions={canonicalEntriesById[song.id]?.versions}
+                initialVersionId={matchedVersionId}
+                canonicalSlug={song.slug}
               />
             ))}
           </div>
@@ -501,11 +567,13 @@ export function LandingHomePage() {
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {templates.slice(0, 8).map((tpl) => (
+            {templates.slice(0, 8).map((tpl) => {
+              const creator = tpl.creator_id ? creatorsMap[tpl.creator_id] : undefined
+              return (
               <Link
                 key={tpl.id}
                 to={`/studio?template=${tpl.id}`}
-                className="lc-card p-4 flex flex-col justify-between gap-3 hover:border-[#8B5CF6]/55 transition"
+                className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-3 hover:border-[#8B5CF6]/55 transition"
               >
                 <div className="space-y-2">
                   <div className="h-28 rounded-xl bg-gradient-to-br from-[#7041A5]/60 via-[#24163b] to-[#101014] flex items-center justify-center p-3 text-center">
@@ -516,6 +584,9 @@ export function LandingHomePage() {
                     <span>{tpl.slide_count} slides</span>
                   </div>
                   <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{tpl.description}</p>
+                  <p className="text-[11px] text-[var(--lc-text-muted)] truncate">
+                    By {creator?.username ? `@${creator.username}` : !tpl.creator_id ? '@ashlon-braganca' : 'Platform Catalog'}
+                  </p>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {tpl.tags.slice(0, 3).map((tag) => (
@@ -525,7 +596,8 @@ export function LandingHomePage() {
                   ))}
                 </div>
               </Link>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>

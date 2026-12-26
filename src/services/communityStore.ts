@@ -5,6 +5,7 @@ import {
   type ProfileRecoveryClient,
 } from '../lib/profileRecovery.ts'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase.ts'
+import { suggestUsernameCandidates, validateUsernameFormat } from '../lib/username.ts'
 import type {
   CreatorContacts,
   LikeSummary,
@@ -55,27 +56,130 @@ export function isValidPhoneNumber(countryCode: string, phoneNumber: string): bo
   return /^[0-9 ()-]{4,20}$/.test(phoneNumber.trim())
 }
 
+const ANON_CREATOR_RPC_ENABLED =
+  typeof import.meta !== 'undefined' &&
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_ENABLE_ANON_CREATOR_RPC === 'true'
+
+export async function checkUsernameAvailability(
+  rawUsername: string,
+  excludeUserId?: string
+): Promise<{ available: boolean; normalized: string; suggestions: string[]; reason?: string }> {
+  const rawNoAt = rawUsername.trim().replace(/^@+/, '')
+  const checked = validateUsernameFormat(rawNoAt)
+  if (!checked.normalized) {
+    return { available: false, normalized: '', suggestions: [], reason: 'Enter a username or leave blank to auto-generate.' }
+  }
+  if (!checked.ok) {
+    return {
+      available: false,
+      normalized: checked.normalized,
+      suggestions: suggestUsernameCandidates(checked.normalized),
+      reason: checked.error,
+    }
+  }
+  if (!supabase) {
+    return { available: true, normalized: checked.normalized, suggestions: [] }
+  }
+
+  try {
+    const { data: sessionRes } = await supabase.auth.getSession()
+    let existingId: string | null = null
+
+    if (sessionRes.session) {
+      const { data } = await supabase
+        .from('public_creator_profiles')
+        .select('id')
+        .ilike('username', checked.normalized)
+        .maybeSingle()
+      existingId = (data?.id as string | undefined) ?? null
+    } else if (ANON_CREATOR_RPC_ENABLED) {
+      const { data } = await supabase.rpc('get_public_creator_profile', { p_username: checked.normalized })
+      const row = Array.isArray(data) ? data[0] : data
+      existingId = (row?.id as string | undefined) ?? null
+    } else {
+      return { available: true, normalized: checked.normalized, suggestions: [] }
+    }
+
+    if (existingId && existingId !== excludeUserId) {
+      return {
+        available: false,
+        normalized: checked.normalized,
+        suggestions: suggestUsernameCandidates(checked.normalized),
+        reason: `@${checked.normalized} is already taken.`,
+      }
+    }
+    return { available: true, normalized: checked.normalized, suggestions: [] }
+  } catch {
+    return { available: true, normalized: checked.normalized, suggestions: [] }
+  }
+}
+
 export async function fetchPublicCreatorByUsername(username: string): Promise<PublicCreatorProfile | null> {
-  if (!supabase || !username.trim()) return null
+  const cleanHandle = username.trim().replace(/^@+/, '')
+  if (!supabase || !cleanHandle) return null
+  const { data: sessionRes } = await supabase.auth.getSession()
+  if (!sessionRes.session) {
+    const { data, error } = await supabase.rpc('get_public_creator_profile', { p_username: cleanHandle })
+    const row = Array.isArray(data) ? data[0] : data
+    if (!error && row) return row as PublicCreatorProfile
+    return null
+  }
   const { data, error } = await supabase
     .from('public_creator_profiles')
     .select('*')
-    .ilike('username', username.trim())
+    .ilike('username', cleanHandle)
     .maybeSingle()
-  if (error || !data) return null
-  return data as PublicCreatorProfile
+  if (!error && data) return data as PublicCreatorProfile
+  // Fallback to SECURITY DEFINER RPC in case view filters or case differ
+  const rpcRes = await supabase.rpc('get_public_creator_profile', { p_username: cleanHandle })
+  const rpcRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data
+  return !rpcRes.error && rpcRow ? (rpcRow as PublicCreatorProfile) : null
+}
+
+export async function fetchPublicOwnerCreatorProfile(): Promise<PublicCreatorProfile | null> {
+  if (!supabase) return null
+  const { data, error } = await supabase.rpc('get_public_owner_profile')
+  const row = Array.isArray(data) ? data[0] : data
+  if (!error && row) return row as PublicCreatorProfile
+  const gov = await supabase.rpc('get_public_contact_governance')
+  const owner = (gov.data as { owner?: Partial<PublicCreatorProfile> } | null)?.owner
+  if (!gov.error && owner && owner.id) {
+    return {
+      id: owner.id,
+      username: owner.username || 'ashlon-braganca',
+      display_name: owner.display_name || 'Ashlon Bragança',
+      avatar_url: owner.avatar_url || '',
+      church_name: owner.church_name || 'LyricalChurch',
+      role_title: owner.role_title || 'Founder & Permanent Platform Owner',
+      bio: owner.bio || '',
+      country_region: '',
+      ministry_interests: [],
+      is_public: true,
+      created_at: new Date().toISOString(),
+    }
+  }
+  return null
 }
 
 export async function fetchPublicCreatorsMap(userIds: string[]): Promise<Record<string, PublicCreatorProfile>> {
   const uniqueIds = Array.from(new Set(userIds.filter(Boolean)))
   if (!supabase || uniqueIds.length === 0) return {}
-  const { data, error } = await supabase
-    .from('public_creator_profiles')
-    .select('*')
-    .in('id', uniqueIds)
-  if (error || !data) return {}
+  const { data: sessionRes } = await supabase.auth.getSession()
+  let rows: PublicCreatorProfile[] | null = null
+  if (!sessionRes.session) {
+    const { data, error } = await supabase.rpc('get_public_creator_profiles', { p_ids: uniqueIds })
+    if (error || !Array.isArray(data)) return {}
+    rows = data as PublicCreatorProfile[]
+  } else {
+    const { data, error } = await supabase
+      .from('public_creator_profiles')
+      .select('*')
+      .in('id', uniqueIds)
+    if (error || !data) return {}
+    rows = data as PublicCreatorProfile[]
+  }
   const map: Record<string, PublicCreatorProfile> = {}
-  for (const row of data as PublicCreatorProfile[]) {
+  for (const row of rows) {
     map[row.id] = row
   }
   return map
@@ -114,7 +218,69 @@ export interface CreatorPublicContent {
   songs: Song[]
   templates: Template[]
   quotes: CreatorQuoteContribution[]
-  presentations: Array<Pick<Presentation, 'id' | 'title' | 'description' | 'aspect_ratio' | 'created_at'>>
+  presentations: Array<
+    Pick<
+      Presentation,
+      'id' | 'title' | 'description' | 'aspect_ratio' | 'created_at' | 'updated_at' | 'is_public'
+    > & { publication_status?: string }
+  >
+}
+
+export interface CreatorShowcaseIds {
+  showcase_song_ids: string[]
+  showcase_presentation_ids: string[]
+}
+
+let showcaseRpcProbePromise: Promise<boolean> | null = null
+
+async function isMigration028ShowcaseRpcReady(): Promise<boolean> {
+  if (!supabase) return false
+  if (!showcaseRpcProbePromise) {
+    showcaseRpcProbePromise = (async () => {
+      try {
+        const { data: sessionRes } = await supabase.auth.getSession()
+        if (!sessionRes.session) {
+          return import.meta.env?.VITE_ENABLE_SHOWCASE_RPC === 'true'
+        }
+        const { data, error } = await supabase
+          .from('platform_settings')
+          .select('key')
+          .eq('key', 'suppressed_starter_templates')
+          .maybeSingle()
+        return !error && Boolean(data?.key)
+      } catch {
+        return false
+      }
+    })()
+  }
+  return showcaseRpcProbePromise
+}
+
+export async function fetchPublicCreatorShowcase(userId: string): Promise<CreatorShowcaseIds> {
+  if (!supabase || !isUuidValue(userId)) {
+    return { showcase_song_ids: [], showcase_presentation_ids: [] }
+  }
+  try {
+    const rpcReady = await isMigration028ShowcaseRpcReady()
+    if (!rpcReady) {
+      return { showcase_song_ids: [], showcase_presentation_ids: [] }
+    }
+    const { data, error } = await supabase.rpc('get_public_creator_showcase', { p_user_id: userId })
+    if (error || !data || typeof data !== 'object') {
+      return { showcase_song_ids: [], showcase_presentation_ids: [] }
+    }
+    const obj = data as { showcase_song_ids?: unknown; showcase_presentation_ids?: unknown }
+    return {
+      showcase_song_ids: Array.isArray(obj.showcase_song_ids)
+        ? obj.showcase_song_ids.filter((x): x is string => typeof x === 'string')
+        : [],
+      showcase_presentation_ids: Array.isArray(obj.showcase_presentation_ids)
+        ? obj.showcase_presentation_ids.filter((x): x is string => typeof x === 'string')
+        : [],
+    }
+  } catch {
+    return { showcase_song_ids: [], showcase_presentation_ids: [] }
+  }
 }
 
 export async function fetchCreatorPublicContent(userId: string): Promise<CreatorPublicContent> {
@@ -140,17 +306,23 @@ export async function fetchCreatorPublicContent(userId: string): Promise<Creator
       .order('created_at', { ascending: false }),
     supabase
       .from('presentations')
-      .select('id, title, description, aspect_ratio, created_at')
+      .select('id, title, description, aspect_ratio, is_public, publication_status, created_at, updated_at')
       .eq('created_by', userId)
       .eq('is_public', true)
       .order('created_at', { ascending: false }),
   ])
 
   return {
-    songs: ((songsRes.data ?? []) as Song[]).filter((s) => !s.moderation_status || s.moderation_status === 'published'),
-    templates: ((tplRes.data ?? []) as Template[]).filter((t) => !t.moderation_status || t.moderation_status === 'published'),
+    songs: ((songsRes.data ?? []) as Song[]).filter(
+      (s) => (!s.moderation_status || s.moderation_status === 'published') && !s.merged_into_song_id
+    ),
+    templates: ((tplRes.data ?? []) as Template[]).filter(
+      (t) => (!t.moderation_status || t.moderation_status === 'published') && !t.merged_into_template_id
+    ),
     quotes: (quotesRes.data ?? []) as CreatorQuoteContribution[],
-    presentations: (presRes.data ?? []) as CreatorPublicContent['presentations'],
+    presentations: ((presRes.data ?? []) as CreatorPublicContent['presentations']).filter(
+      (pr) => pr.is_public === true && (!pr.publication_status || pr.publication_status === 'published')
+    ),
   }
 }
 

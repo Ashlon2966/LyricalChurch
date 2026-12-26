@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -19,22 +19,17 @@ import {
   encodeArrangementNotes,
   normalizeArrangementLabel,
 } from '../../lib/songArrangement'
+import {
+  DEFAULT_SONG_SECTION_PRESETS,
+  mapSectionLabelToDbType,
+  type SongSectionPreset,
+} from '../../lib/songSectionsConfig'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
+import { fetchConfiguredSongSectionPresets } from '../../services/platformConfigService'
 import { saveLocalSongArrangement, saveLocalSongSections } from '../../services/songStore'
 import type { LyricSection, LyricSectionType } from '../../types/database'
 
-const SECTION_PRESETS: Array<{ value: LyricSectionType; buttonLabel: string; defaultLabel: string }> = [
-  { value: 'intro', buttonLabel: 'Intro', defaultLabel: 'Intro' },
-  { value: 'verse', buttonLabel: 'Verse', defaultLabel: 'Verse' },
-  { value: 'pre_chorus', buttonLabel: 'Pre-Chorus', defaultLabel: 'Pre-Chorus' },
-  { value: 'chorus', buttonLabel: 'Chorus', defaultLabel: 'Chorus' },
-  { value: 'interlude', buttonLabel: 'Instrumental', defaultLabel: 'Instrumental' },
-  { value: 'bridge', buttonLabel: 'Bridge', defaultLabel: 'Bridge' },
-  { value: 'interlude', buttonLabel: 'Interlude', defaultLabel: 'Interlude' },
-  { value: 'tag', buttonLabel: 'Tag', defaultLabel: 'Tag' },
-  { value: 'outro', buttonLabel: 'Outro', defaultLabel: 'Outro' },
-  { value: 'ending', buttonLabel: 'Ending', defaultLabel: 'Ending' },
-]
+
 
 const SELECT_SECTION_TYPES: Array<{ value: LyricSectionType; label: string }> = [
   { value: 'intro', label: 'Intro' },
@@ -84,16 +79,35 @@ export function LyricsEditor({
         ]
   )
   const [arrangement, setArrangement] = useState<string[]>(() => initialArrangement)
+  const [sectionPresets, setSectionPresets] = useState<SongSectionPreset[]>(DEFAULT_SONG_SECTION_PRESETS)
+  const [customSectionInput, setCustomSectionInput] = useState('')
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [savedNotice, setSavedNotice] = useState<string | null>(null)
 
-  const addSection = (type: LyricSectionType, defaultLabel: string) => {
+  useEffect(() => {
+    let active = true
+    void fetchConfiguredSongSectionPresets().then((presets) => {
+      if (active) setSectionPresets(presets)
+    })
+    const onUpdated = () => {
+      void fetchConfiguredSongSectionPresets().then((presets) => {
+        if (active) setSectionPresets(presets)
+      })
+    }
+    window.addEventListener('lc-song-sections-updated', onUpdated)
+    return () => {
+      active = false
+      window.removeEventListener('lc-song-sections-updated', onUpdated)
+    }
+  }, [])
+
+  const addSection = (type: LyricSectionType, defaultLabel: string, presetContent?: string) => {
     const matching = sections.filter(
       (s) =>
-        s.section_type === type &&
-        (type !== 'interlude' || s.section_label.toLowerCase().startsWith(defaultLabel.toLowerCase()))
+        s.section_label.toLowerCase().startsWith(defaultLabel.toLowerCase()) ||
+        (s.section_type === type && type !== 'interlude' && defaultLabel.toLowerCase() === type.toLowerCase())
     ).length
     const count = matching + 1
     const label =
@@ -105,7 +119,7 @@ export function LyricsEditor({
       id: crypto.randomUUID(),
       section_type: type,
       section_label: label,
-      content: defaultLabel === 'Instrumental' ? '(Instrumental — chords / solo cues)' : '',
+      content: presetContent ?? (defaultLabel === 'Instrumental' ? '(Instrumental — chords / solo cues)' : ''),
     }
     setSections((prev) => [...prev, newSec])
   }
@@ -236,7 +250,8 @@ export function LyricsEditor({
       }))
 
       const isUuid = /^[0-9a-f-]{36}$/i.test(songId)
-      if (supabase && navigator.onLine && isUuid && userId && userId !== 'local') {
+      const isSyntheticSeedUuid = /^00000000-0000-4000-8000-/i.test(songId)
+      if (supabase && (typeof navigator === 'undefined' || navigator.onLine !== false) && isUuid && !isSyntheticSeedUuid && userId && userId !== 'local') {
         const { data: existingLyrics, error: fetchErr } = await supabase
           .from('lyrics')
           .select('id, notes')
@@ -316,17 +331,48 @@ export function LyricsEditor({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
-          {SECTION_PRESETS.map((st) => (
+          {sectionPresets.map((st) => (
             <button
-              key={st.buttonLabel}
+              key={st.id}
               type="button"
-              onClick={() => addSection(st.value, st.defaultLabel)}
+              onClick={() => addSection(st.sectionType, st.label, st.defaultContent)}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] px-2.5 py-1.5 text-[11px] font-medium transition"
             >
               <Plus className="h-3 w-3 text-[#C4A5FF]" />
-              {st.buttonLabel}
+              {st.label}
             </button>
           ))}
+          <div className="inline-flex items-center gap-1">
+            <input
+              type="text"
+              value={customSectionInput}
+              onChange={(e) => setCustomSectionInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const label = customSectionInput.trim().slice(0, 48)
+                  if (!label) return
+                  addSection(mapSectionLabelToDbType(label), label)
+                  setCustomSectionInput('')
+                }
+              }}
+              placeholder="Custom section..."
+              aria-label="Custom section label"
+              className="w-32 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2 py-1 text-[11px]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const label = customSectionInput.trim().slice(0, 48)
+                if (!label) return
+                addSection(mapSectionLabelToDbType(label), label)
+                setCustomSectionInput('')
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/45 bg-[#7041A5]/15 hover:bg-[#7041A5]/30 px-2.5 py-1 text-[11px] font-semibold text-[#C4A5FF]"
+            >
+              + Custom
+            </button>
+          </div>
         </div>
 
         <button

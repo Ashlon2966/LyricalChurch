@@ -4,12 +4,14 @@ import { useAuth } from '../../contexts/AuthContext'
 import { getSupabaseErrorMessage, supabase } from '../../lib/supabase'
 import {
   collectYouTubeThumbnailCandidates,
+  extractYouTubeVideoId,
   getYouTubeEmbedUrl,
   getYouTubeThumbnailUrl,
+  normalizeYouTubeUrl,
   type YouTubeThumbnailCandidate,
 } from '../../lib/youtube'
 import { getBibleLocalKV, setBibleLocalKV } from '../../services/localCache'
-import type { YoutubeVideoRef } from '../../types/database'
+import type { Song, YoutubeVideoRef } from '../../types/database'
 
 const VERSION_LABELS: YoutubeVideoRef['label'][] = [
   'Original',
@@ -33,7 +35,11 @@ export function YouTubeIntegration({
   canEdit: boolean
   currentCoverUrl?: string
   onUpdated: (primaryUrl: string, videos: YoutubeVideoRef[]) => void
-  onApplyCoverThumbnail?: (thumbUrl: string, attribution: string) => Promise<void> | void
+  onApplyCoverThumbnail?: (
+    thumbUrl: string,
+    attribution: string,
+    preservedFields?: Partial<Pick<Song, 'youtube_url' | 'youtube_videos'>>
+  ) => Promise<void> | void
 }) {
   const { user } = useAuth()
   const combinedVideos: YoutubeVideoRef[] =
@@ -54,7 +60,7 @@ export function YouTubeIntegration({
   const activeVideo = combinedVideos[selectedIdx] ?? combinedVideos[0]
   const embedUrl = activeVideo ? getYouTubeEmbedUrl(activeVideo.url) : null
 
-  const saveVideos = async (nextVideos: YoutubeVideoRef[]) => {
+  const saveVideos = async (nextVideos: YoutubeVideoRef[]): Promise<boolean> => {
     setSaving(true)
     setError(null)
     try {
@@ -64,10 +70,25 @@ export function YouTubeIntegration({
         const localYts = (await getBibleLocalKV<Record<string, YoutubeVideoRef[]>>(ytKey)) ?? {}
         localYts[songId] = nextVideos
         await setBibleLocalKV(ytKey, localYts)
+
+        // Keep offline/local song snapshot aligned with the latest YouTube references.
+        const localSongsKey = `lyricalchurch:${user.id}:local_songs`
+        const localSongs = (await getBibleLocalKV<Song[]>(localSongsKey)) ?? []
+        const localIdx = localSongs.findIndex((item) => item.id === songId)
+        if (localIdx >= 0) {
+          localSongs[localIdx] = {
+            ...localSongs[localIdx],
+            youtube_url: nextPrimary,
+            youtube_videos: nextVideos,
+            updated_at: new Date().toISOString(),
+          }
+          await setBibleLocalKV(localSongsKey, localSongs)
+        }
       }
 
       const isUuid = /^[0-9a-f-]{36}$/i.test(songId)
-      if (supabase && navigator.onLine && isUuid) {
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false
+      if (supabase && isOnline && isUuid) {
         const { error: updErr } = await supabase
           .from('songs')
           .update({
@@ -78,8 +99,10 @@ export function YouTubeIntegration({
         if (updErr) throw updErr
       }
       onUpdated(nextPrimary, nextVideos)
+      return true
     } catch (err) {
       setError(getSupabaseErrorMessage(err, 'Could not save YouTube video reference.'))
+      return false
     } finally {
       setSaving(false)
     }
@@ -87,21 +110,34 @@ export function YouTubeIntegration({
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault()
-    if (!getYouTubeEmbedUrl(newUrl)) {
-      setError('Please enter a valid YouTube URL (e.g. https://www.youtube.com/watch?v=... or https://youtu.be/...).')
+    if (saving) return
+    const normalizedUrl = normalizeYouTubeUrl(newUrl)
+    const videoId = extractYouTubeVideoId(normalizedUrl)
+    if (!videoId || !getYouTubeEmbedUrl(normalizedUrl)) {
+      setError('Please enter a valid YouTube URL (e.g. https://www.youtube.com/watch?v=... or youtu.be/...).')
       return
     }
-    const addedUrl = newUrl.trim()
-    const next = [...combinedVideos, { label: newLabel, url: addedUrl }]
-    await saveVideos(next)
+    const existingIdx = combinedVideos.findIndex((v) => extractYouTubeVideoId(v.url) === videoId)
+    if (existingIdx >= 0) {
+      setSelectedIdx(existingIdx)
+      setError('That YouTube video is already attached to this song.')
+      return
+    }
+    const nextPrimary = combinedVideos[0]?.url || normalizedUrl
+    const next = [...combinedVideos, { label: newLabel, url: normalizedUrl }]
+    const ok = await saveVideos(next)
+    if (!ok) return
     setNewUrl('')
     setSelectedIdx(next.length - 1)
 
     if (onApplyCoverThumbnail) {
-      const addedThumb = getYouTubeThumbnailUrl(addedUrl)
+      const addedThumb = getYouTubeThumbnailUrl(normalizedUrl)
       if (addedThumb) {
         if (!currentCoverUrl.trim()) {
-          await onApplyCoverThumbnail(addedThumb, `YouTube Thumbnail (${newLabel})`)
+          await onApplyCoverThumbnail(addedThumb, `YouTube Thumbnail (${newLabel})`, {
+            youtube_url: nextPrimary,
+            youtube_videos: next,
+          })
         } else {
           const allCandidates = collectYouTubeThumbnailCandidates(next)
           if (allCandidates.length > 0) {
@@ -258,17 +294,23 @@ export function YouTubeIntegration({
             ))}
           </select>
           <input
-            type="url"
-            required
+            type="text"
+            inputMode="url"
             value={newUrl}
-            onChange={(e) => setNewUrl(e.target.value)}
+            onChange={(e) => {
+              setNewUrl(e.target.value)
+              if (error) setError(null)
+            }}
             placeholder="Paste YouTube URL (e.g. https://youtu.be/...)"
+            aria-label="YouTube video URL"
             className="flex-1 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3.5 py-2 text-xs"
           />
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+            title="Attach YouTube reference video to this song"
+            aria-label="Attach YouTube Video"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
           >
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
             Attach Video

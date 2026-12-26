@@ -20,7 +20,6 @@ import {
   MessageSquare,
   Plus,
   Presentation,
-  Search,
   Smartphone,
   Sparkles,
   Trash2,
@@ -34,6 +33,8 @@ import { ReportContentModal } from '../components/community/ReportContentModal'
 import { SongCard } from '../components/songs/SongCard'
 import { TemplateEditorModal } from '../components/studio/TemplateEditorModal'
 import { TemplatePreviewModal, TemplateThumbnail } from '../components/studio/TemplatePreviewModal'
+import { AutoResizeTextarea } from '../components/ui/AutoResizeTextarea'
+import { SearchAutocomplete, type SearchSuggestionItem } from '../components/ui/SearchAutocomplete'
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/StateViews'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
@@ -46,10 +47,27 @@ import {
   type TemplateScopeFilter,
   type TemplateSortMode,
 } from '../lib/templateSorting'
+import {
+  DEFAULT_PLATFORM_MINISTRIES,
+  type PlatformMinistryConfig,
+} from '../lib/plannerConfig'
+import {
+  checkMinistryUsageCount,
+  fetchConfiguredMinistries,
+  saveConfiguredMinistries,
+} from '../services/platformConfigService'
+import {
+  fetchAdminMinistrySuggestions,
+  fetchUserMinistrySuggestions,
+  reviewMinistrySuggestion,
+  submitMinistrySuggestion,
+  type MinistrySuggestionRecord,
+} from '../services/ministrySuggestionsStore'
 import { DEFAULT_MINISTRIES, slugify, WORSHIP_OCCASIONS } from '../lib/utils'
 import {
   acceptCollaborationInvitation,
   createPresentationCollabInvitation,
+  endLiveRemoteSession,
   fetchActiveCollaborators,
   parseJoinSessionInput,
   upsertCollaborationPresence,
@@ -65,11 +83,13 @@ import {
   getFavouriteTemplateIds,
   getSeedOverrideTargetId,
   isStarterTemplateId,
-  listSongsUnified,
+  listCanonicalSongsUnified,
   listTemplatesUnified,
   saveUserTemplateUnified,
   toggleFavouriteTemplateUnified,
 } from '../services/songStore'
+import type { CanonicalSongEntry } from '../lib/songCanonical'
+import { getTemplatePermissions } from '../lib/templateDuplicates'
 import { listDeckProjectsUnified, persistDeck, saveDeckExplicit } from '../services/studioStore'
 import type { LikeSummary, Ministry, MinistryType, PublicCreatorProfile, Song, Template, VoteSummary, Workspace } from '../types/database'
 import { createDefaultSlide, type PresentationDeck } from '../types/studio'
@@ -116,10 +136,12 @@ export function DiscoverPage() {
   const [occasion, setOccasion] = useState(searchParams.get('occasion') || 'Sunday Worship')
   const [recLang, setRecLang] = useState('All')
   const [songs, setSongs] = useState<Song[]>([])
+  const [canonicalEntries, setCanonicalEntries] = useState<CanonicalSongEntry[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [favIds, setFavIds] = useState<Set<string>>(new Set())
   const [worshipSet, setWorshipSet] = useState<Song[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     setQuery(searchParams.get('q') || '')
@@ -128,20 +150,30 @@ export function DiscoverPage() {
   }, [searchParams])
 
   useEffect(() => {
+    let active = true
     void (async () => {
+      setLoading(true)
+      setLoadError(null)
       try {
-        const [sList, tList, favs] = await Promise.all([
-          listSongsUnified(user?.id),
-          listTemplatesUnified(),
+        const [cList, tList, favs] = await Promise.all([
+          listCanonicalSongsUnified(user?.id),
+          listTemplatesUnified(user?.id),
           getFavouriteSongIds(user?.id),
         ])
-        setSongs(sList)
+        if (!active) return
+        setCanonicalEntries(cList)
+        setSongs(cList.map((e) => e.canonicalSong))
         setTemplates(tList)
         setFavIds(favs)
+      } catch (err) {
+        if (active) setLoadError(err instanceof Error ? err.message : 'Unable to load discovery library.')
       } finally {
-        setLoading(false)
+        if (active) setLoading(false)
       }
     })()
+    return () => {
+      active = false
+    }
   }, [user?.id])
 
   const recommendations = useMemo(() => {
@@ -178,13 +210,20 @@ export function DiscoverPage() {
   }
 
   const qLower = query.trim().toLowerCase()
-  const matchedSongs = songs.filter((s) => {
+  const matchedEntries = canonicalEntries.filter((entry) => {
     if (!qLower) return true
+    const s = entry.canonicalSong
     return (
       s.title.toLowerCase().includes(qLower) ||
       s.artist_name.toLowerCase().includes(qLower) ||
       s.category_name.toLowerCase().includes(qLower) ||
-      s.bible_references.toLowerCase().includes(qLower)
+      s.bible_references.toLowerCase().includes(qLower) ||
+      entry.versions.some(
+        (v) =>
+          v.musicalKey.toLowerCase() === qLower ||
+          (v.tempoBpm && String(v.tempoBpm) === qLower) ||
+          v.versionLabel.toLowerCase().includes(qLower)
+      )
     )
   })
 
@@ -205,25 +244,48 @@ export function DiscoverPage() {
         </p>
       </div>
 
-      {/* Global Search */}
+      {/* Global Search with Instant Suggestions */}
       <div className="lc-card p-4 flex flex-col sm:flex-row gap-3">
-        <div className="relative flex-1">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--lc-text-muted)]" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value)
-              setSearchParams((prev) => {
-                if (e.target.value) prev.set('q', e.target.value)
-                else prev.delete('q')
-                return prev
-              })
-            }}
-            placeholder="Global search: songs, artists, templates, scripture..."
-            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-10 pr-4 py-2.5 text-sm"
-          />
-        </div>
+        <SearchAutocomplete
+          className="flex-1"
+          ariaLabel="Search worship songs and templates"
+          value={query}
+          onChange={(next) => {
+            setQuery(next)
+            setSearchParams((prev) => {
+              if (next) prev.set('q', next)
+              else prev.delete('q')
+              return prev
+            })
+          }}
+          suggestions={[
+            ...canonicalEntries.map((entry): SearchSuggestionItem => ({
+              id: `song:${entry.canonicalSong.slug || entry.canonicalSong.id}`,
+              label: entry.canonicalSong.title,
+              sublabel: `${entry.canonicalSong.artist_name} • ${entry.versions.map((v) => v.musicalKey).join(', ')}`,
+              badge: 'Song',
+              keywords: `${entry.canonicalSong.category_name} ${entry.canonicalSong.bible_references}`,
+            })),
+            ...templates.map((t): SearchSuggestionItem => ({
+              id: `tpl:${t.id}`,
+              label: t.title,
+              sublabel: t.category || 'Presentation Template',
+              badge: 'Template',
+              keywords: t.description,
+            })),
+          ]}
+          onSelectSuggestion={(item) => {
+            if (item.id.startsWith('song:')) {
+              navigate(`/songs/${encodeURIComponent(item.id.slice(5))}`)
+            } else if (item.id.startsWith('tpl:')) {
+              navigate(`/studio?template=${encodeURIComponent(item.id.slice(4))}`)
+            }
+          }}
+          emptySuggestionText="No songs or templates match your search yet."
+          emptyActionLabel="Browse Full Song Library"
+          onEmptyAction={(q) => navigate(`/songs?q=${encodeURIComponent(q)}`)}
+          placeholder="Global search: songs, artists, templates, scripture..."
+        />
         <select
           aria-label="Select occasion"
           value={occasion}
@@ -305,16 +367,35 @@ export function DiscoverPage() {
 
       {loading ? (
         <LoadingState label="Searching worship resources..." />
+      ) : loadError ? (
+        <ErrorState message={loadError} />
       ) : (
         <>
           <section className="space-y-3">
-            <h2 className="font-bold text-lg">All Matching Songs ({matchedSongs.length})</h2>
-            {matchedSongs.length === 0 ? (
-              <EmptyState title="No matching songs" description="Try another keyword." />
+            <h2 className="font-bold text-lg">All Matching Songs ({matchedEntries.length})</h2>
+            {matchedEntries.length === 0 ? (
+              <EmptyState
+                title="No songs found in the library."
+                description="Try another keyword, or add this worship song to the library."
+                action={
+                  <Link
+                    to="/songs"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Song in Library
+                  </Link>
+                }
+              />
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {matchedSongs.slice(0, 12).map((s, i) => (
-                  <SongCard key={s.id} song={s} index={i} />
+                {matchedEntries.slice(0, 12).map((entry, i) => (
+                  <SongCard
+                    key={entry.canonicalSong.id}
+                    song={entry.canonicalSong}
+                    index={i}
+                    versions={entry.versions}
+                    canonicalSlug={entry.canonicalSong.slug}
+                  />
                 ))}
               </div>
             )}
@@ -322,15 +403,30 @@ export function DiscoverPage() {
 
           <section className="space-y-3">
             <h2 className="font-bold text-lg">Templates ({matchedTemplates.length})</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {matchedTemplates.map((t) => (
-                <Link key={t.id} to="/templates" className="lc-card lc-hover-card p-4 space-y-2">
-                  <p className="font-semibold text-sm">{t.title}</p>
-                  <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{t.description}</p>
-                  <span className="inline-block text-[11px] text-[#C4A5FF]">{t.category}</span>
-                </Link>
-              ))}
-            </div>
+            {matchedTemplates.length === 0 ? (
+              <EmptyState
+                title="No matching templates found."
+                description="Try broadening your keyword or create a custom presentation template."
+                action={
+                  <Link
+                    to="/templates"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#8B5CF6]/45 text-[#C4A5FF] hover:bg-[#7041A5]/20 px-4 py-2 text-xs font-semibold"
+                  >
+                    Browse All Templates
+                  </Link>
+                }
+              />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {matchedTemplates.map((t) => (
+                  <Link key={t.id} to={`/studio?template=${encodeURIComponent(t.id)}`} className="lc-card lc-hover-card p-4 space-y-2">
+                    <p className="font-semibold text-sm">{t.title}</p>
+                    <p className="text-xs text-[var(--lc-text-muted)] line-clamp-2">{t.description}</p>
+                    <span className="inline-block text-[11px] text-[#C4A5FF]">{t.category}</span>
+                  </Link>
+                ))}
+              </div>
+            )}
           </section>
         </>
       )}
@@ -662,8 +758,22 @@ export function WorkspacesPage() {
                     onClick={async (e) => {
                       e.stopPropagation()
                       if (!supabase) return
-                      await supabase.from('workspaces').update({ is_archived: true }).eq('id', ws.id)
-                      setWorkspaces((prev) => prev.filter((x) => x.id !== ws.id))
+                      const { error: archErr } = await supabase
+                        .from('workspaces')
+                        .update({ is_archived: true })
+                        .eq('id', ws.id)
+                      if (archErr) {
+                        const msg = getSupabaseErrorMessage(archErr, 'Could not archive workspace.')
+                        setError(msg)
+                        showToast(msg, 'error')
+                        return
+                      }
+                      setWorkspaces((prev) => {
+                        const remaining = prev.filter((x) => x.id !== ws.id)
+                        setSelectedWs((cur) => (cur?.id === ws.id ? (remaining[0] ?? null) : cur))
+                        return remaining
+                      })
+                      showToast(`Workspace "${ws.name}" archived.`, 'info')
                     }}
                     title="Archive workspace"
                     className="p-1 text-red-400 hover:bg-red-500/15 rounded"
@@ -782,7 +892,7 @@ export function WorkspacesPage() {
 }
 
 export function TemplatesPage() {
-  const { user, isSuperAdmin, isPlatformOwner, isSuspended } = useAuth()
+  const { user, isSuperAdmin, isPlatformAdmin, isPlatformOwner, isSuspended } = useAuth()
   const { showToast } = useToast()
   const canGlobalEditTemplates = isSuperAdmin || isPlatformOwner
   const navigate = useNavigate()
@@ -889,16 +999,28 @@ export function TemplatesPage() {
 
       {/* Filter & Time / Alphabetical Sequence Sort Controls */}
       <div className="lc-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
-        <div className="lg:col-span-2 relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--lc-text-muted)]" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search templates by title or theme..."
-            className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] pl-9 pr-3 py-2"
-          />
-        </div>
+        <SearchAutocomplete
+          className="lg:col-span-2"
+          ariaLabel="Search templates"
+          value={query}
+          onChange={setQuery}
+          suggestions={templates.map((t): SearchSuggestionItem => ({
+            id: t.id,
+            label: t.title,
+            sublabel: `${t.category} • ${t.slide_count || (Array.isArray((t.payload as { slides?: unknown[] } | undefined)?.slides) ? (t.payload as { slides: unknown[] }).slides.length : 1)} slides`,
+            badge: t.is_featured ? 'Featured' : 'Template',
+            keywords: t.description,
+          }))}
+          onSelectSuggestion={(item) => {
+            const matchedTpl = templates.find((t) => t.id === item.id)
+            if (matchedTpl) setPreviewTarget(matchedTpl)
+          }}
+          emptySuggestionText="No matching templates found."
+          emptyActionLabel={user && !isSuspended ? 'Create Custom Template' : undefined}
+          onEmptyAction={() => setEditorTarget({ template: null, open: true })}
+          inputClassName="py-2 text-xs"
+          placeholder="Search templates by title or theme..."
+        />
         <select
           aria-label="Filter template category"
           value={categoryFilter}
@@ -950,8 +1072,19 @@ export function TemplatesPage() {
       ) : filteredTemplates.length === 0 ? (
         <EmptyState
           icon={<LayoutTemplate className="h-6 w-6" />}
-          title="No templates match your filters"
+          title="No matching templates found."
           description="Try clearing search or category filters, or create your own reusable worship template."
+          action={
+            user && !isSuspended ? (
+              <button
+                type="button"
+                onClick={() => setEditorTarget({ template: null, open: true })}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" /> Create Custom Template
+              </button>
+            ) : undefined
+          }
         />
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -959,13 +1092,15 @@ export function TemplatesPage() {
             const isFav = favIds.has(tpl.id)
             const creator = tpl.creator_id ? creatorsMap[tpl.creator_id] : undefined
             const isStarterTpl = isStarterTemplateId(tpl.id)
-            const canEditDirect =
-              Boolean(user && !isSuspended) &&
-              (canGlobalEditTemplates ||
-                (!isStarterTpl &&
-                  tpl.creator_id === user?.id &&
-                  !tpl.is_featured &&
-                  !tpl.is_platform_approved))
+            const perms = getTemplatePermissions(tpl, {
+              userId: user?.id,
+              ownerUserId: null,
+              isPlatformOwner,
+              isSuperAdmin,
+              isPlatformAdmin,
+              isSuspended,
+            })
+            const canEditDirect = perms.canEditDirect
             return (
               <div key={tpl.id} className="lc-card lc-hover-card p-4 flex flex-col justify-between gap-3">
                 <div className="space-y-2.5">
@@ -1011,46 +1146,69 @@ export function TemplatesPage() {
                     ) : (
                       <span className="inline-flex items-center gap-1 truncate">
                         <User className="h-3 w-3 shrink-0" />
-                        Platform Template
+                        {perms.originKind === 'starter' ? 'Built-in Starter' : 'Platform Template'}
                       </span>
                     )}
-                    <div className="flex items-center gap-1">
-                      {canEditDirect && (canGlobalEditTemplates || tpl.creator_id === user?.id) && !isStarterTpl ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {perms.canDelete ? (
                         <button
                           type="button"
                           onClick={async () => {
-                            await deleteUserTemplateUnified(tpl.id, user!.id, { isAdmin: canGlobalEditTemplates })
-                            setTemplates((prev) => prev.filter((item) => item.id !== tpl.id))
-                            showToast(`Deleted template "${tpl.title}".`, 'success')
+                            if (!window.confirm(`Delete template "${tpl.title}"?`)) return
+                            try {
+                              await deleteUserTemplateUnified(tpl.id, user!.id, {
+                                isAdmin: isPlatformAdmin,
+                                isSuperAdmin,
+                                isPlatformOwner,
+                              })
+                              setTemplates((prev) => prev.filter((item) => item.id !== tpl.id))
+                              showToast(`Deleted template "${tpl.title}".`, 'success')
+                            } catch (err) {
+                              showToast(
+                                err instanceof Error ? err.message : 'Could not delete template.',
+                                'error'
+                              )
+                            }
                           }}
                           title="Delete template"
-                          className="p-1 rounded hover:bg-red-500/15 text-red-400"
+                          aria-label={`Delete ${tpl.title}`}
+                          className="p-1.5 rounded hover:bg-red-500/15 text-red-400"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
+                      ) : perms.originKind === 'mine' && perms.reasonIfLocked ? (
+                        <span
+                          title={perms.reasonIfLocked}
+                          className="text-[10px] text-amber-300/90 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/25"
+                        >
+                          Approved
+                        </span>
                       ) : null}
                       {user && tpl.creator_id !== user.id && !isSuspended ? (
                         <button
                           type="button"
                           onClick={() => setReportTarget(tpl)}
                           title="Report template"
-                          className="p-1 rounded hover:bg-red-500/15 hover:text-red-300"
+                          aria-label={`Report ${tpl.title}`}
+                          className="p-1.5 rounded hover:bg-red-500/15 hover:text-red-300"
                         >
-                          <Flag className="h-3 w-3" />
+                          <Flag className="h-3.5 w-3.5" />
                         </button>
                       ) : null}
                     </div>
                   </div>
-                  <EngagementBar
-                    contentType="template"
-                    contentId={tpl.id}
-                    compact
-                    initialLikeCount={likeSummaries[tpl.id]?.like_count ?? 0}
-                    initialLiked={likeSummaries[tpl.id]?.liked_by_me ?? false}
-                    initialUpvoteCount={voteSummaries[tpl.id]?.upvote_count ?? 0}
-                    initialVote={voteSummaries[tpl.id]?.my_vote ?? 0}
-                    onNotify={(msg) => setNotice(msg)}
-                  />
+                  {!isStarterTpl ? (
+                    <EngagementBar
+                      contentType="template"
+                      contentId={tpl.id}
+                      compact
+                      initialLikeCount={likeSummaries[tpl.id]?.like_count ?? 0}
+                      initialLiked={likeSummaries[tpl.id]?.liked_by_me ?? false}
+                      initialUpvoteCount={voteSummaries[tpl.id]?.upvote_count ?? 0}
+                      initialVote={voteSummaries[tpl.id]?.my_vote ?? 0}
+                      onNotify={(msg) => setNotice(msg)}
+                    />
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <button
@@ -1098,11 +1256,13 @@ export function TemplatesPage() {
           initialTemplate={editorTarget.template}
           canEditOriginal={Boolean(
             editorTarget.template &&
-              (canGlobalEditTemplates ||
-                (!isStarterTemplateId(editorTarget.template.id) &&
-                  editorTarget.template.creator_id === user.id &&
-                  !editorTarget.template.is_featured &&
-                  !editorTarget.template.is_platform_approved))
+              getTemplatePermissions(editorTarget.template, {
+                userId: user.id,
+                isPlatformOwner,
+                isSuperAdmin,
+                isPlatformAdmin,
+                isSuspended,
+              }).canEditDirect
           )}
           isAdminMode={canGlobalEditTemplates}
           onClose={() => setEditorTarget({ template: null, open: false })}
@@ -1120,6 +1280,8 @@ export function TemplatesPage() {
               saved,
               ...prev.filter((item) => item.id !== saved.id && (!overriddenSeedId || item.id !== overriddenSeedId)),
             ])
+            setEditorTarget({ template: null, open: false })
+            setPreviewTarget(saved)
             showToast(
               asNewCopy
                 ? `Saved customizable template "${saved.title}" to your library.`
@@ -1184,72 +1346,640 @@ export function TemplatesPage() {
 }
 
 export function MinistriesPage() {
+  const { user, isSuperAdmin, isPlatformAdmin, isSuspended } = useAuth()
   const { showToast } = useToast()
-  const [customMinistries, setCustomMinistries] = useState<Array<{ name: string; description: string; color: string }>>([])
+  const [ministries, setMinistries] = useState<PlatformMinistryConfig[]>(DEFAULT_PLATFORM_MINISTRIES)
+  const [workspaceMinistries, setWorkspaceMinistries] = useState<Ministry[]>([])
+  const [mySuggestions, setMySuggestions] = useState<MinistrySuggestionRecord[]>([])
+  const [adminSuggestions, setAdminSuggestions] = useState<MinistrySuggestionRecord[]>([])
+  const [minSearch, setMinSearch] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [showArchived, setShowArchived] = useState(false)
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
+  const [newColor, setNewColor] = useState('#8B5CF6')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState({ name: '', description: '', color: '#7041A5' })
+  const [focusedMinistryId, setFocusedMinistryId] = useState<string | null>(null)
 
-  const handleAddCustom = (e: FormEvent) => {
+  // Suggestion modal state for ordinary users (and admins proposing reviewable changes)
+  const [suggestModalOpen, setSuggestModalOpen] = useState(false)
+  const [suggestType, setSuggestType] = useState<'new' | 'edit'>('new')
+  const [suggestTargetId, setSuggestTargetId] = useState<string | null>(null)
+  const [suggestTargetName, setSuggestTargetName] = useState('')
+  const [suggestName, setSuggestName] = useState('')
+  const [suggestDesc, setSuggestDesc] = useState('')
+  const [suggestColor, setSuggestColor] = useState('#8B5CF6')
+  const [suggestReason, setSuggestReason] = useState('')
+  const [submittingSug, setSubmittingSug] = useState(false)
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
+
+  const loadSuggestions = useCallback(async () => {
+    if (!user?.id) {
+      setMySuggestions([])
+      setAdminSuggestions([])
+      return
+    }
+    const own = await fetchUserMinistrySuggestions(user.id)
+    setMySuggestions(own)
+    if (isPlatformAdmin) {
+      const adm = await fetchAdminMinistrySuggestions()
+      setAdminSuggestions(adm.suggestions)
+    }
+  }, [user?.id, isPlatformAdmin])
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      setLoading(true)
+      const list = await fetchConfiguredMinistries()
+      if (!active) return
+      setMinistries(list)
+      if (supabase && user?.id) {
+        const { data } = await supabase.from('ministries').select('*').order('name')
+        if (active && Array.isArray(data)) {
+          setWorkspaceMinistries(data as Ministry[])
+        }
+      }
+      await loadSuggestions()
+      if (active) setLoading(false)
+    }
+    void load()
+    const onUpdated = () => {
+      void fetchConfiguredMinistries().then((list) => {
+        if (active) setMinistries(list)
+      })
+      void loadSuggestions()
+    }
+    window.addEventListener('lc-ministries-updated', onUpdated)
+    return () => {
+      active = false
+      window.removeEventListener('lc-ministries-updated', onUpdated)
+    }
+  }, [user?.id, loadSuggestions])
+
+  const persistList = async (next: PlatformMinistryConfig[], successMsg: string) => {
+    setSaving(true)
+    const res = await saveConfiguredMinistries(next, user?.id)
+    setMinistries(res.ministries)
+    setSaving(false)
+    if (res.error) {
+      showToast(res.error, 'error')
+    } else {
+      showToast(successMsg, 'success')
+    }
+  }
+
+  const handleAddMinistry = (e: FormEvent) => {
     e.preventDefault()
+    if (!isSuperAdmin || saving) return
     const nameCheck = validateRequiredText(newName, 'Ministry name', { minLength: 2, maxLength: 80 })
     if (!nameCheck.ok) {
       showToast(nameCheck.error || 'Ministry name cannot be empty.', 'error')
       return
     }
-    setCustomMinistries((prev) => [
-      { name: nameCheck.value, description: newDesc.trim() || 'Custom church ministry section.', color: '#8B5CF6' },
-      ...prev,
-    ])
-    showToast(`Ministry "${nameCheck.value}" added locally.`, 'success')
+    const added: PlatformMinistryConfig = {
+      id: `min-${Date.now().toString(36)}`,
+      slug: slugify(nameCheck.value) || `ministry-${Date.now()}`,
+      name: nameCheck.value,
+      ministryType: 'custom',
+      description: newDesc.trim() || 'Church ministry workspace & team.',
+      color: /^#[0-9a-fA-F]{6}$/.test(newColor) ? newColor : '#8B5CF6',
+      isActive: true,
+      order: ministries.length + 1,
+    }
     setNewName('')
     setNewDesc('')
+    setFocusedMinistryId(added.id)
+    void persistList([...ministries, added], `Ministry "${added.name}" added and synced.`)
   }
+
+  const handleRemoveMinistry = async (min: PlatformMinistryConfig) => {
+    if (!isSuperAdmin || saving) return
+    const refs = await checkMinistryUsageCount(min, user?.id)
+    if (refs > 0) {
+      await persistList(
+        ministries.map((m) => (m.id === min.id ? { ...m, isActive: false } : m)),
+        `"${min.name}" is referenced (${refs} record(s)); archived safely instead of deleting historical data.`
+      )
+      return
+    }
+    await persistList(
+      ministries.filter((m) => m.id !== min.id),
+      `Removed unused ministry "${min.name}".`
+    )
+  }
+
+  const openSuggestNew = (prefillName = '') => {
+    setSuggestType('new')
+    setSuggestTargetId(null)
+    setSuggestTargetName('')
+    setSuggestName(prefillName)
+    setSuggestDesc('')
+    setSuggestColor('#8B5CF6')
+    setSuggestReason('')
+    setSuggestModalOpen(true)
+  }
+
+  const openSuggestEdit = (m: PlatformMinistryConfig) => {
+    setSuggestType('edit')
+    setSuggestTargetId(m.id)
+    setSuggestTargetName(m.name)
+    setSuggestName(m.name)
+    setSuggestDesc(m.description)
+    setSuggestColor(m.color || '#8B5CF6')
+    setSuggestReason('')
+    setSuggestModalOpen(true)
+  }
+
+  const handleSubmitSuggestion = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!user?.id || submittingSug) return
+    setSubmittingSug(true)
+    try {
+      const res = await submitMinistrySuggestion({
+        userId: user.id,
+        suggestionType: suggestType,
+        targetMinistryId: suggestTargetId,
+        targetMinistryName: suggestTargetName,
+        proposedName: suggestName,
+        proposedDescription: suggestDesc,
+        proposedColor: suggestColor,
+        reason: suggestReason,
+      })
+      if (res.error) {
+        showToast(res.error, 'error')
+      } else {
+        setSuggestModalOpen(false)
+        showToast('Ministry suggestion submitted for authorized review.', 'success')
+        await loadSuggestions()
+      }
+    } finally {
+      setSubmittingSug(false)
+    }
+  }
+
+  const visibleMinistries = useMemo(() => {
+    const q = minSearch.trim().toLowerCase()
+    return ministries.filter((m) => {
+      if (!showArchived && !m.isActive) return false
+      if (focusedMinistryId && q === '' && m.id === focusedMinistryId) return true
+      if (!q) return true
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.description.toLowerCase().includes(q) ||
+        m.ministryType.toLowerCase().includes(q)
+      )
+    })
+  }, [ministries, showArchived, minSearch, focusedMinistryId])
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <Church className="h-6 w-6 text-[#8B5CF6]" />
-          Church Ministries
-        </h1>
-        <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
-          Dedicated ministry workspaces for Song, Dance, Media, Music, Youth, Prayer & Adoration, Liturgy, Events, plus your own custom ministries.
-        </p>
-      </div>
-
-      <form onSubmit={handleAddCustom} className="lc-card p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end text-xs">
-        <input
-          required
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder="Custom Ministry Name (e.g. Choir / Outreach)"
-          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
-        />
-        <input
-          value={newDesc}
-          onChange={(e) => setNewDesc(e.target.value)}
-          placeholder="Description & ministry focus..."
-          className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
-        />
-        <button type="submit" className="rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold">
-          + Add Custom Ministry
-        </button>
-      </form>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {[...customMinistries, ...DEFAULT_MINISTRIES].map((m, idx) => (
-          <div key={`${m.name}-${idx}`} className="lc-card p-5 space-y-3">
-            <div
-              className="h-10 w-10 rounded-xl flex items-center justify-center text-white font-bold"
-              style={{ backgroundColor: m.color }}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Church className="h-6 w-6 text-[#8B5CF6]" />
+            Church Ministries
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--lc-text-muted)]">
+            Ministry directories synchronized across Creator Profiles, Worship Service Plans, and Workspaces.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {user && !isSuspended ? (
+            <button
+              type="button"
+              onClick={() => openSuggestNew('')}
+              className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/20 hover:bg-[#7041A5]/35 text-[#E2D2FF] px-3.5 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5"
             >
-              {m.name[0]}
-            </div>
-            <h2 className="font-bold text-base">{m.name}</h2>
-            <p className="text-xs text-[var(--lc-text-muted)] leading-relaxed">{m.description}</p>
-          </div>
-        ))}
+              <Plus className="h-3.5 w-3.5" />
+              Suggest New Ministry
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setShowArchived((v) => !v)}
+            className="rounded-xl border border-[var(--lc-border)] px-3 py-1.5 text-xs font-semibold hover:border-[#8B5CF6]"
+          >
+            {showArchived ? 'Hide Archived' : `Show Archived (${ministries.filter((m) => !m.isActive).length})`}
+          </button>
+        </div>
       </div>
+
+      {/* Live Search & Instant Ministry Suggestions */}
+      <div className="lc-card p-3.5">
+        <SearchAutocomplete
+          ariaLabel="Search ministries"
+          value={minSearch}
+          onChange={(val) => {
+            setMinSearch(val)
+            setFocusedMinistryId(null)
+          }}
+          suggestions={ministries
+            .filter((m) => showArchived || m.isActive)
+            .map((m): SearchSuggestionItem => ({
+              id: m.id,
+              label: m.name,
+              sublabel: m.description,
+              badge: m.isActive ? 'Ministry' : 'Archived',
+              keywords: m.ministryType,
+            }))}
+          onSelectSuggestion={(item) => {
+            setMinSearch(item.label)
+            setFocusedMinistryId(item.id)
+          }}
+          emptySuggestionText="We couldn't find a matching ministry."
+          emptyActionLabel={user && !isSuspended ? 'Suggest This Ministry' : undefined}
+          onEmptyAction={(q) => openSuggestNew(q)}
+          placeholder="Search ministries by name or focus..."
+        />
+      </div>
+
+      {isSuperAdmin ? (
+        <form onSubmit={handleAddMinistry} className="lc-card p-4 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end text-xs">
+          <div className="sm:col-span-4 space-y-1">
+            <label className="font-semibold">Ministry Name *</label>
+            <input
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="e.g. Choir / Outreach / Hospitality"
+              className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+            />
+          </div>
+          <div className="sm:col-span-5 space-y-1">
+            <label className="font-semibold">Description</label>
+            <input
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+              placeholder="Ministry focus & responsibilities..."
+              className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+            />
+          </div>
+          <div className="sm:col-span-1 space-y-1">
+            <label className="font-semibold">Color</label>
+            <input
+              type="color"
+              value={newColor}
+              onChange={(e) => setNewColor(e.target.value)}
+              className="h-9 w-full rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] p-1 cursor-pointer"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={saving}
+            className="sm:col-span-2 rounded-xl bg-[#7041A5] text-white py-2.5 font-semibold disabled:opacity-50"
+          >
+            + Add Ministry
+          </button>
+        </form>
+      ) : null}
+
+      {loading ? (
+        <LoadingState label="Loading ministries..." />
+      ) : visibleMinistries.length === 0 ? (
+        <EmptyState
+          icon={<Church className="h-6 w-6" />}
+          title="We couldn't find a matching ministry."
+          description="Try another keyword, or propose a new ministry for review by authorized administrators."
+          action={
+            user && !isSuspended ? (
+              <button
+                type="button"
+                onClick={() => openSuggestNew(minSearch.trim())}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" /> Suggest &ldquo;{minSearch.trim() || 'New Ministry'}&rdquo;
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {visibleMinistries.map((m) => {
+            const isEditing = editingId === m.id
+            const isHighlighted = focusedMinistryId === m.id
+            return (
+              <div
+                key={m.id}
+                className={`lc-card p-5 space-y-3 ${!m.isActive ? 'opacity-70 border-amber-500/35' : ''} ${isHighlighted ? 'ring-2 ring-[#8B5CF6]' : ''}`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div
+                    className="h-10 w-10 rounded-xl flex items-center justify-center text-white font-bold shrink-0"
+                    style={{ backgroundColor: m.color }}
+                  >
+                    {m.name[0]}
+                  </div>
+                  {!m.isActive ? (
+                    <span className="rounded-full bg-amber-500/20 text-amber-200 px-2 py-0.5 text-[10px] font-semibold">
+                      Archived
+                    </span>
+                  ) : null}
+                </div>
+
+                {isEditing && isSuperAdmin ? (
+                  <div className="space-y-2 text-xs">
+                    <input
+                      value={editDraft.name}
+                      onChange={(e) => setEditDraft((d) => ({ ...d, name: e.target.value }))}
+                      className="w-full rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5 font-semibold"
+                    />
+                    <AutoResizeTextarea
+                      minRows={2}
+                      value={editDraft.description}
+                      onChange={(e) => setEditDraft((d) => ({ ...d, description: e.target.value }))}
+                      className="w-full rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-2.5 py-1.5"
+                    />
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          setEditingId(null)
+                          void persistList(
+                            ministries.map((x) =>
+                              x.id === m.id
+                                ? { ...x, name: editDraft.name.trim() || x.name, description: editDraft.description.trim(), color: editDraft.color }
+                                : x
+                            ),
+                            `Updated "${editDraft.name || m.name}".`
+                          )
+                        }}
+                        className="rounded-lg bg-[#7041A5] text-white px-2.5 py-1 font-semibold"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingId(null)}
+                        className="rounded-lg border border-[var(--lc-border)] px-2.5 py-1"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <h2 className="font-bold text-base">{m.name}</h2>
+                    <p className="text-xs text-[var(--lc-text-muted)] leading-relaxed">{m.description}</p>
+                    {isSuperAdmin ? (
+                      <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[var(--lc-border)] text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(m.id)
+                            setEditDraft({ name: m.name, description: m.description, color: m.color })
+                          }}
+                          className="rounded-lg border border-[var(--lc-border)] px-2 py-1 hover:border-[#8B5CF6]"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            void persistList(
+                              ministries.map((x) => (x.id === m.id ? { ...x, isActive: !x.isActive } : x)),
+                              m.isActive ? `Archived "${m.name}". Historical references preserved.` : `Reactivated "${m.name}".`
+                            )
+                          }
+                          className="rounded-lg border border-amber-500/35 text-amber-200 px-2 py-1 hover:bg-amber-500/15"
+                        >
+                          {m.isActive ? 'Archive' : 'Reactivate'}
+                        </button>
+                        {!m.isDefault ? (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void handleRemoveMinistry(m)}
+                            className="rounded-lg border border-red-500/35 text-red-300 px-2 py-1 hover:bg-red-500/15"
+                          >
+                            Remove
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : user && !isSuspended ? (
+                      <div className="pt-2 border-t border-[var(--lc-border)]">
+                        <button
+                          type="button"
+                          onClick={() => openSuggestEdit(m)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--lc-border)] hover:border-[#8B5CF6] px-2.5 py-1 text-[11px] font-medium text-[#C4A5FF]"
+                        >
+                          <Edit3 className="h-3 w-3" /> Suggest Change
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Ordinary User Submitted Ministry Suggestions Status */}
+      {user && mySuggestions.length > 0 ? (
+        <div className="lc-card p-5 space-y-3 text-xs">
+          <h2 className="font-bold text-sm">My Submitted Ministry Suggestions ({mySuggestions.length})</h2>
+          <div className="space-y-2">
+            {mySuggestions.map((ms) => (
+              <div key={ms.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-sm">
+                    {ms.suggestion_type === 'new' ? 'New:' : `Edit (${ms.target_ministry_name || 'Existing'}):`} {ms.proposed_name}
+                  </p>
+                  <p className="text-[11px] text-[var(--lc-text-muted)]">Reason: {ms.reason}</p>
+                  {ms.review_note ? (
+                    <p className="text-[11px] text-[#C4A5FF]">Reviewer note: {ms.review_note}</p>
+                  ) : null}
+                </div>
+                <div className="flex flex-col sm:items-end gap-1 shrink-0">
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                      ms.status === 'approved'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : ms.status === 'rejected'
+                          ? 'bg-red-500/20 text-red-300'
+                          : 'bg-amber-500/20 text-amber-200'
+                    }`}
+                  >
+                    {ms.status}
+                  </span>
+                  <span className="text-[10px] text-[var(--lc-text-muted)]">
+                    {new Date(ms.created_at).toLocaleDateString()}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Authorized Higher-Ups Review Panel */}
+      {isPlatformAdmin && adminSuggestions.filter((s) => s.status === 'pending').length > 0 ? (
+        <div className="lc-card p-5 space-y-3 text-xs border-[#8B5CF6]/40">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-bold text-sm text-[#C4A5FF]">
+              Pending Ministry Suggestions for Review ({adminSuggestions.filter((s) => s.status === 'pending').length})
+            </h2>
+            <Link to="/admin" className="text-[11px] text-[#C4A5FF] hover:underline">
+              Full Admin Console →
+            </Link>
+          </div>
+          <div className="space-y-2.5">
+            {adminSuggestions
+              .filter((s) => s.status === 'pending')
+              .map((ms) => (
+                <div key={ms.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-sm">
+                        {ms.suggestion_type === 'new' ? 'New Ministry:' : `Update ${ms.target_ministry_name}:`} {ms.proposed_name}
+                      </p>
+                      <p className="text-[11px] text-[var(--lc-text-muted)]">
+                        Submitted by {ms.submitter_name || ms.submitted_by}{' '}
+                        {ms.submitter_username ? `@${ms.submitter_username}` : ''} •{' '}
+                        {new Date(ms.created_at).toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-[var(--lc-text-muted)]">Reason: {ms.reason}</p>
+                  {ms.proposed_description ? (
+                    <p className="text-[var(--lc-text-muted)]">Description: {ms.proposed_description}</p>
+                  ) : null}
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      value={reviewNotes[ms.id] || ''}
+                      onChange={(e) => setReviewNotes((p) => ({ ...p, [ms.id]: e.target.value }))}
+                      placeholder="Review note (optional)..."
+                      className="flex-1 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface)] px-2.5 py-1.5"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void reviewMinistrySuggestion(ms.id, 'approved', reviewNotes[ms.id] || '', true).then((r) => {
+                          if (r.error) showToast(r.error, 'error')
+                          else {
+                            showToast(`Approved & applied "${ms.proposed_name}".`, 'success')
+                            void fetchConfiguredMinistries().then(setMinistries)
+                            void loadSuggestions()
+                          }
+                        })
+                      }
+                      className="rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 font-semibold"
+                    >
+                      Approve &amp; Apply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void reviewMinistrySuggestion(ms.id, 'rejected', reviewNotes[ms.id] || '', false).then((r) => {
+                          if (r.error) showToast(r.error, 'error')
+                          else {
+                            showToast(`Rejected suggestion "${ms.proposed_name}".`, 'info')
+                            void loadSuggestions()
+                          }
+                        })
+                      }
+                      className="rounded-lg border border-red-500/40 text-red-300 px-3 py-1.5 font-semibold"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Ministry Suggestion Modal */}
+      {suggestModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="lc-card max-w-lg w-full p-6 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base">
+                {suggestType === 'new' ? 'Suggest a New Ministry' : `Suggest Update: ${suggestTargetName}`}
+              </h2>
+              <button
+                type="button"
+                aria-label="Close ministry suggestion dialog"
+                onClick={() => setSuggestModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-[var(--lc-text-muted)]">
+              Changes go through authorized administrator review so existing church records and team links stay safe.
+            </p>
+            <form onSubmit={handleSubmitSuggestion} className="space-y-3">
+              <div className="space-y-1">
+                <label className="font-semibold">Proposed Ministry Name *</label>
+                <input
+                  required
+                  value={suggestName}
+                  onChange={(e) => setSuggestName(e.target.value)}
+                  placeholder="e.g. Hospitality & Ushering"
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Proposed Description</label>
+                <AutoResizeTextarea
+                  minRows={2}
+                  value={suggestDesc}
+                  onChange={(e) => setSuggestDesc(e.target.value)}
+                  placeholder="Describe ministry purpose and responsibilities..."
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold">Why is this change needed? *</label>
+                <AutoResizeTextarea
+                  required
+                  minRows={2}
+                  value={suggestReason}
+                  onChange={(e) => setSuggestReason(e.target.value)}
+                  placeholder="Explain why this ministry should be added or updated..."
+                  className="w-full rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setSuggestModalOpen(false)}
+                  className="rounded-xl border border-[var(--lc-border)] px-4 py-2 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingSug}
+                  className="rounded-xl bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-4 py-2 font-semibold disabled:opacity-50"
+                >
+                  {submittingSug ? 'Submitting...' : 'Submit Suggestion'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {workspaceMinistries.length > 0 ? (
+        <div className="lc-card p-5 space-y-3">
+          <h2 className="font-bold text-sm">Your Workspace Ministries ({workspaceMinistries.length})</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {workspaceMinistries.map((wm) => (
+              <div key={wm.id} className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] p-3">
+                <p className="font-semibold">{wm.name}</p>
+                <p className="text-[11px] text-[var(--lc-text-muted)]">{wm.description || wm.ministry_type}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -1665,6 +2395,27 @@ export function CollaborationPage() {
                           >
                             Open Studio
                           </Link>
+                          {collabUserId && rm.host_user_id === collabUserId ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await endLiveRemoteSession({
+                                  presentationId: rm.presentation_id,
+                                  hostUserId: collabUserId,
+                                  code: rm.remote_code,
+                                })
+                                if (!res.ok) {
+                                  showToast(res.error || 'Could not end active remote session.', 'error')
+                                  return
+                                }
+                                setLiveRemotes((prev) => prev.filter((item) => item.id !== rm.id))
+                                showToast(`Ended remote session ${rm.remote_code}.`, 'info')
+                              }}
+                              className="rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/15 px-2.5 py-1 font-semibold"
+                            >
+                              End Session
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                     ))}
