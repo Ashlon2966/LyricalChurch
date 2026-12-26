@@ -1,6 +1,6 @@
 [package]
 name = "lyricalchurch"
-version = "1.0.0"
+version = "2.0.0"
 description = "LyricalChurch — All-in-one Christian worship music, lyrics, Bible reader, and presentation studio"
 authors = ["LyricalChurch"]
 edition = "2021"

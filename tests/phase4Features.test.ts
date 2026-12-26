@@ -89,7 +89,7 @@ test('Owner Profile Redirect, Konkani Hymnbook PDF Ownership (026), & Tauri v2 U
   assert.match(sql026, /protect_owner_library_documents/)
   assert.match(sql026, /owner-documents/)
 
-  assert.equal(DESKTOP_APP_VERSION, '1.0.0')
+  assert.equal(DESKTOP_APP_VERSION, '2.0.0')
   const updateState = await checkDesktopUpdate()
   assert.equal(updateState.status, 'unsupported')
 })

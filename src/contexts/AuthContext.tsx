@@ -17,6 +17,7 @@ import { normalizeUsername } from '../lib/username'
 import { syncOwnerIdentityToContactConfig } from '../lib/platformUiSettings'
 import { getSupabaseErrorMessage, isSupabaseConfigured, supabase } from '../lib/supabase'
 import { clearAllGoogleDriveTokens } from '../lib/googleDrive'
+import { backupAccountToDesktopVault, isDesktopVaultAvailable } from '../lib/desktopVault'
 import { lockSessionLocalPointers } from '../services/localCache'
 import { appSyncCoordinator } from '../services/syncEngine'
 import type { PlatformRole, Profile } from '../types/database'
@@ -442,6 +443,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = async () => {
     const prevUserId = user?.id
+    if (prevUserId && isDesktopVaultAvailable()) {
+      await backupAccountToDesktopVault({
+        userId: prevUserId,
+        profile: profile as unknown as Record<string, unknown> | null,
+      })
+    }
     authCoordRef.current.resetForSignOut()
     authCoordRef.current.shouldSyncActiveUser(null)
     clearAllGoogleDriveTokens()

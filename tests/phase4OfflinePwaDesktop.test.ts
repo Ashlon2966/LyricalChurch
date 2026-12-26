@@ -50,13 +50,13 @@ test('Phase 4 (3): SongDetailPage desktop header uses clean separated grid + act
   assert.match(songPageSrc, /Dedicated Clean Action Toolbar Strip/)
 })
 
-test('Phase 4 (4): Tauri v2 desktop config aligns v1.0.0 NSIS settings & permits open Wikimedia artwork CDN', () => {
+test('Phase 4 (4): Tauri v2 desktop config aligns v2.0.0 NSIS+MSI settings & permits open Wikimedia artwork CDN', () => {
   const tauriConf = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8')) as {
     version: string
     app: { security: { csp: string } }
     bundle: { targets: string[] }
   }
-  assert.equal(tauriConf.version, '1.0.0')
+  assert.equal(tauriConf.version, '2.0.0')
   assert.ok(tauriConf.bundle.targets.includes('nsis'))
   assert.match(tauriConf.app.security.csp, /https:\/\/upload\.wikimedia\.org/)
 })

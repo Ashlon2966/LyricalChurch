@@ -36,6 +36,7 @@ pub struct DesktopVaultLoadResult {
     json_payload: Option<String>,
     byte_size: u64,
     modified_ms: Option<u64>,
+    recovered_from_backup: bool,
 }
 
 fn validate_account_id(raw: &str) -> Result<String, String> {
@@ -136,7 +137,22 @@ fn save_desktop_vault_snapshot(
     })
 }
 
-/// Loads the persisted native JSON vault snapshot for an account, falling back to .bak.json if needed.
+fn read_verified_json_file(path: &PathBuf) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_VAULT_BYTES as u64 {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    if serde_json::from_str::<serde_json::Value>(&content).is_err() {
+        return None;
+    }
+    Some(content)
+}
+
+/// Loads the persisted native JSON vault snapshot for an account, automatically recovering from .bak.json if primary is corrupt.
 #[tauri::command]
 fn load_desktop_vault_snapshot(app: AppHandle, account_id: String) -> Result<DesktopVaultLoadResult, String> {
     let clean_id = validate_account_id(&account_id)?;
@@ -144,47 +160,37 @@ fn load_desktop_vault_snapshot(app: AppHandle, account_id: String) -> Result<Des
     let primary = vault.join(format!("{clean_id}.vault.json"));
     let backup = vault.join(format!("{clean_id}.vault.bak.json"));
 
-    let candidate = if primary.exists() {
-        primary.clone()
-    } else if backup.exists() {
-        backup
-    } else {
+    if let Some(raw) = read_verified_json_file(&primary) {
+        let meta = fs::metadata(&primary).ok();
         return Ok(DesktopVaultLoadResult {
-            exists: false,
+            exists: true,
             file_path: primary.to_string_lossy().into_owned(),
-            json_payload: None,
-            byte_size: 0,
-            modified_ms: None,
-        });
-    };
-
-    let raw = match fs::read_to_string(&candidate) {
-        Ok(content) if !content.trim().is_empty() => content,
-        _ if candidate == primary && vault.join(format!("{clean_id}.vault.bak.json")).exists() => {
-            fs::read_to_string(vault.join(format!("{clean_id}.vault.bak.json")))
-                .map_err(|e| format!("Failed reading backup vault file: {e}"))?
-        }
-        Err(e) => return Err(format!("Failed reading vault file: {e}")),
-        _ => String::new(),
-    };
-
-    if raw.trim().is_empty() {
-        return Ok(DesktopVaultLoadResult {
-            exists: false,
-            file_path: primary.to_string_lossy().into_owned(),
-            json_payload: None,
-            byte_size: 0,
-            modified_ms: None,
+            byte_size: meta.as_ref().map(|m| m.len()).unwrap_or(raw.len() as u64),
+            modified_ms: file_modified_ms(&primary),
+            json_payload: Some(raw),
+            recovered_from_backup: false,
         });
     }
 
-    let meta = fs::metadata(&candidate).ok();
+    if let Some(raw_bak) = read_verified_json_file(&backup) {
+        let meta = fs::metadata(&backup).ok();
+        return Ok(DesktopVaultLoadResult {
+            exists: true,
+            file_path: backup.to_string_lossy().into_owned(),
+            byte_size: meta.as_ref().map(|m| m.len()).unwrap_or(raw_bak.len() as u64),
+            modified_ms: file_modified_ms(&backup),
+            json_payload: Some(raw_bak),
+            recovered_from_backup: true,
+        });
+    }
+
     Ok(DesktopVaultLoadResult {
-        exists: true,
-        file_path: candidate.to_string_lossy().into_owned(),
-        byte_size: meta.as_ref().map(|m| m.len()).unwrap_or(raw.len() as u64),
-        modified_ms: file_modified_ms(&candidate),
-        json_payload: Some(raw),
+        exists: false,
+        file_path: primary.to_string_lossy().into_owned(),
+        json_payload: None,
+        byte_size: 0,
+        modified_ms: None,
+        recovered_from_backup: false,
     })
 }
 

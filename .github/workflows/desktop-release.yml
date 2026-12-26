@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v2.0.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v2.0.0'
+      release_draft:
+        description: 'Publish as draft release for pre-publication verification'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -30,16 +35,38 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify MSVC and Windows SDK toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) { & $vswhere -latest -property installationPath }
+          where.exe cl.exe 2>$null; $true
+
       - name: Install dependencies
         run: npm ci
 
-      - name: TypeScript, lint, and automated regression tests
+      - name: TypeScript, lint, production build, and regression tests
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_APP_URL: ${{ vars.VITE_APP_URL || 'https://www.lyricalchurch.ashy404.cv' }}
         run: |
           npx tsc --noEmit
           npm run lint
+          npm run build
           node --experimental-strip-types --test tests/*.test.ts
 
-      - name: Build and sign Windows NSIS installer (.exe) + latest.json
+      - name: Validate required signing and Supabase secrets before build
+        shell: pwsh
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_SB_URL: ${{ secrets.VITE_SUPABASE_URL != '' }}
+          HAS_SB_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY != '' }}
+        run: |
+          if ($env:HAS_SIGNING_KEY -ne 'true') { throw 'TAURI_SIGNING_PRIVATE_KEY secret is missing.' }
+          if ($env:HAS_SB_URL -ne 'true' -or $env:HAS_SB_KEY -ne 'true') { throw 'Supabase build secrets are missing.' }
+
+      - name: Build and sign Windows installers (.exe + .msi) and latest.json
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -52,7 +79,13 @@ jobs:
           projectPath: .
           includeUpdaterJson: true
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
-          releaseName: 'LyricalChurch Desktop ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}'
-          releaseBody: 'Signed Windows x64 desktop installer (.exe) with persistent AppData vault and Ed25519 auto-updates.'
-          releaseDraft: false
+          releaseName: 'LyricalChurch ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }} — Windows Desktop Release'
+          releaseBody: |
+            Official signed Windows x64 desktop release of **LyricalChurch**.
+
+            - Standalone Windows NSIS installer (`LyricalChurch_2.0.0_x64-setup.exe`) and Windows MSI package (`LyricalChurch_2.0.0_x64_en-US.msi`)
+            - Native `%APPDATA%\app.lyricalchurch.desktop\vault\` atomic user-data persistence with `.bak.json` corruption recovery
+            - Single-instance lock and persistent window geometry
+            - Ed25519 signature-verified automatic updates via `latest.json`
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.release_draft || false }}
           prerelease: false

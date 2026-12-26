@@ -1,6 +1,6 @@
 import { getAppRuntime, isTauriRuntime } from './runtime.ts'
 
-export const DESKTOP_APP_VERSION = '1.0.0'
+export const DESKTOP_APP_VERSION = '2.0.0'
 export const WINDOWS_INSTALLER_DOWNLOAD_URL =
   'https://github.com/Ashlon2966/LyricalChurch/releases/latest'
 

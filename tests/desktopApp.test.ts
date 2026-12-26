@@ -10,9 +10,11 @@ import {
 } from '../src/lib/desktopUpdater.ts'
 import {
   backupAccountToDesktopVault,
+  hasRestorableVaultItems,
   isDesktopVaultAvailable,
   openDesktopVaultFolder,
   restoreAccountFromDesktopVaultIfNeeded,
+  verifyVaultPayloadOwnership,
 } from '../src/lib/desktopVault.ts'
 
 test('resolveBiblePdfCandidates prefers direct bundle path inside Tauri desktop', () => {
@@ -31,13 +33,13 @@ test('resolveBiblePdfCandidates prefers direct bundle path inside Tauri desktop'
 })
 
 test('desktopUpdater and desktopVault fail safely outside Tauri runtime', async () => {
-  assert.equal(DESKTOP_APP_VERSION, '1.0.0')
+  assert.equal(DESKTOP_APP_VERSION, '2.0.0')
   assert.equal(isDesktopUpdaterAvailable(), false)
   assert.equal(isDesktopVaultAvailable(), false)
 
   const checkRes = await checkDesktopUpdate()
   assert.equal(checkRes.status, 'unsupported')
-  assert.equal(checkRes.currentVersion, '1.0.0')
+  assert.equal(checkRes.currentVersion, '2.0.0')
 
   const relaunchRes = await relaunchDesktopApp()
   assert.equal(relaunchRes.ok, false)
@@ -52,13 +54,46 @@ test('desktopUpdater and desktopVault fail safely outside Tauri runtime', async 
   assert.equal(openRes.ok, false)
 })
 
-test('Tauri desktop manifest, plugins, capabilities, Rust vault, and CI release workflow are properly wired', () => {
+test('desktopVault strictly isolates per-account ownership and rejects empty or corrupt payloads', () => {
+  assert.equal(verifyVaultPayloadOwnership('{bad json', 'user-a').ok, false)
+  assert.equal(verifyVaultPayloadOwnership(JSON.stringify({}), 'user-a').ok, false)
+  assert.equal(
+    verifyVaultPayloadOwnership(JSON.stringify({ accountId: 'user-b' }), 'user-a').ok,
+    false
+  )
+  assert.equal(
+    verifyVaultPayloadOwnership(JSON.stringify({ accountId: 'user-a' }), 'user-a').ok,
+    true
+  )
+
+  const emptyPayload = JSON.stringify({
+    accountId: 'user-a',
+    presentationDrafts: [],
+    bibleNotes: [],
+    bibleHighlights: {},
+    bibleBookmarks: [],
+    journalEntries: [],
+    servicePlans: [],
+    localSongs: [],
+    localTemplates: [],
+  })
+  assert.equal(hasRestorableVaultItems(emptyPayload), false)
+
+  const populatedPayload = JSON.stringify({
+    accountId: 'user-a',
+    bibleNotes: [{ id: 'n1', refKey: '43:3:16', text: 'For God so loved' }],
+  })
+  assert.equal(hasRestorableVaultItems(populatedPayload), true)
+})
+
+test('Tauri desktop manifest, plugins, capabilities, Rust vault, and CI release workflow are aligned at v2.0.0', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
-  assert.equal(pkg.version, '1.0.0')
+  assert.equal(pkg.version, '2.0.0')
   assert.ok(pkg.dependencies['@tauri-apps/plugin-updater'])
   assert.ok(pkg.dependencies['@tauri-apps/plugin-process'])
 
   const cargoToml = readFileSync('src-tauri/Cargo.toml', 'utf8')
+  assert.match(cargoToml, /^version\s*=\s*"2\.0\.0"/m)
   for (const crate of [
     'tauri-plugin-opener',
     'tauri-plugin-process',
@@ -70,8 +105,9 @@ test('Tauri desktop manifest, plugins, capabilities, Rust vault, and CI release 
   }
 
   const tauriConf = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
-  assert.equal(tauriConf.version, '1.0.0')
+  assert.equal(tauriConf.version, '2.0.0')
   assert.equal(tauriConf.bundle?.createUpdaterArtifacts, true)
+  assert.deepEqual(tauriConf.bundle?.targets, ['nsis', 'msi'])
   const pubkey = tauriConf.plugins?.updater?.pubkey
   assert.equal(typeof pubkey, 'string')
   assert.ok(pubkey.length > 40 && !pubkey.includes('REPLACE_WITH_PUBLIC'))
@@ -89,6 +125,8 @@ test('Tauri desktop manifest, plugins, capabilities, Rust vault, and CI release 
     'save_desktop_vault_snapshot',
     'load_desktop_vault_snapshot',
     'open_desktop_vault_folder',
+    'read_verified_json_file',
+    'recovered_from_backup',
     'validate_account_id',
     'tauri_plugin_single_instance',
     'tauri_plugin_window_state',
@@ -103,5 +141,6 @@ test('Tauri desktop manifest, plugins, capabilities, Rust vault, and CI release 
   assert.ok(workflow.includes('windows-latest'))
   assert.ok(workflow.includes('tauri-apps/tauri-action@v0'))
   assert.ok(workflow.includes('TAURI_SIGNING_PRIVATE_KEY'))
+  assert.ok(workflow.includes('includeUpdaterJson: true'))
   assert.ok(!workflow.includes('untrusted comment:'))
 })

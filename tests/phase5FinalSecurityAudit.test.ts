@@ -90,7 +90,7 @@ test('Phase 5 Audit (3): All pending local migrations 017-021 are transactional,
   }
 })
 
-test('Phase 5 Audit (4): Release artifacts, PWA manifest, Tauri v2, and Vercel config align on v1.0.0', () => {
+test('Phase 5 Audit (4): Release artifacts, PWA manifest, Tauri v2, and Vercel config align on v2.0.0', () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { version: string }
   const manifest = JSON.parse(readFileSync(path.join(root, 'public/manifest.webmanifest'), 'utf8')) as {
     short_name: string
@@ -99,8 +99,8 @@ test('Phase 5 Audit (4): Release artifacts, PWA manifest, Tauri v2, and Vercel c
   const tauriConf = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8')) as {
     version: string
   }
-  assert.equal(pkg.version, '1.0.0')
-  assert.equal(tauriConf.version, '1.0.0')
+  assert.equal(pkg.version, '2.0.0')
+  assert.equal(tauriConf.version, '2.0.0')
   assert.equal(manifest.short_name, 'LyricalChurch')
   assert.equal(manifest.display, 'standalone')
 })
