@@ -39,6 +39,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "publisher": "LyricalChurch",
     "shortDescription": "Christian worship music, lyrics, Bible reader, and presentation studio",
     "icon": [
@@ -54,6 +55,17 @@
       },
       "nsis": {
         "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVCOUZBNjBFNjc0ODkyODQKUldTRWtraG5EcWFmNjVMOGViYkdlMFYzeGVuWUZGUWlOdUpGVXE0ZGcrOTQrOW5vMk9nRndRdEoK",
+      "endpoints": [
+        "https://github.com/Ashlon2966/LyricalChurch/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

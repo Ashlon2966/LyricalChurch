@@ -1,3 +1,5 @@
+import { isTauriRuntime } from './runtime.ts'
+
 const RANGE_CHUNK_BYTES = 131072 // 128 KB initial & range chunk size
 
 const BUILTIN_PDF_STREAM_MAP: Record<string, string> = {
@@ -31,10 +33,13 @@ export function parseContentRangeHeader(
   return { start, end, total }
 }
 
-export function resolveBiblePdfCandidates(pdfUrl: string): string[] {
+export function resolveBiblePdfCandidates(pdfUrl: string, forceDirectBundle = isTauriRuntime()): string[] {
   const clean = (pdfUrl || '').trim()
   if (!clean) return []
   if (clean.startsWith('blob:') || clean.startsWith('data:')) {
+    return [clean]
+  }
+  if (forceDirectBundle) {
     return [clean]
   }
   const normalizedPath = clean.split('?')[0]

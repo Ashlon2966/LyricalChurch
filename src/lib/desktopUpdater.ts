@@ -33,9 +33,31 @@ export interface DesktopUpdateState {
   lastCheckedAt: string | null
 }
 
+export interface DesktopUpdateProgress {
+  progressPct: number
+  downloadedBytes: number
+  totalBytes: number | null
+}
+
 interface TauriInternals {
   invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>, opts?: unknown) => Promise<T>
 }
+
+interface PluginUpdateHandle {
+  version: string
+  currentVersion?: string
+  body?: string
+  date?: string
+  rid?: number
+  downloadAndInstall: (
+    onEvent?: (ev: {
+      event: 'Started' | 'Progress' | 'Finished'
+      data: { contentLength?: number; chunkLength?: number }
+    }) => void
+  ) => Promise<void>
+}
+
+const pendingUpdateHandles = new Map<string, PluginUpdateHandle>()
 
 function getTauriInvoke(): TauriInternals['invoke'] | null {
   if (typeof window === 'undefined') return null
@@ -77,16 +99,10 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateState> {
   }
 
   try {
-    const result = await invoke<{
-      rid?: number
-      available?: boolean
-      version?: string
-      currentVersion?: string
-      body?: string
-      date?: string
-    } | null>('plugin:updater|check')
+    const updaterMod = await import('@tauri-apps/plugin-updater')
+    const update = (await updaterMod.check()) as unknown as PluginUpdateHandle | null
 
-    if (!result || !result.version || result.available === false) {
+    if (!update || !update.version) {
       return {
         status: 'up_to_date',
         currentVersion,
@@ -99,15 +115,17 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateState> {
       }
     }
 
+    pendingUpdateHandles.set(update.version, update)
+
     return {
       status: 'available',
-      currentVersion: result.currentVersion || currentVersion,
+      currentVersion: update.currentVersion || currentVersion,
       update: {
-        version: result.version,
-        currentVersion: result.currentVersion || currentVersion,
-        notes: result.body || 'Bug fixes, security hardening, and performance improvements.',
-        pubDate: result.date,
-        rid: result.rid,
+        version: update.version,
+        currentVersion: update.currentVersion || currentVersion,
+        notes: update.body || 'Bug fixes, security hardening, and performance improvements.',
+        pubDate: update.date,
+        rid: update.rid,
       },
       progressPct: 0,
       downloadedBytes: 0,
@@ -133,8 +151,46 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateState> {
 }
 
 export async function downloadAndInstallDesktopUpdate(
-  update: DesktopUpdateMetadata
+  update: DesktopUpdateMetadata,
+  onProgress?: (progress: DesktopUpdateProgress) => void
 ): Promise<{ ok: boolean; error?: string }> {
+  const handle = pendingUpdateHandles.get(update.version)
+  if (handle && typeof handle.downloadAndInstall === 'function') {
+    let totalBytes: number | null = null
+    let downloadedBytes = 0
+    try {
+      await handle.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          totalBytes = event.data?.contentLength ?? null
+          downloadedBytes = 0
+          onProgress?.({ progressPct: 0, downloadedBytes, totalBytes })
+        } else if (event.event === 'Progress') {
+          downloadedBytes += event.data?.chunkLength ?? 0
+          const progressPct =
+            totalBytes && totalBytes > 0
+              ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+              : 0
+          onProgress?.({ progressPct, downloadedBytes, totalBytes })
+        } else if (event.event === 'Finished') {
+          onProgress?.({
+            progressPct: 100,
+            downloadedBytes: totalBytes ?? downloadedBytes,
+            totalBytes,
+          })
+        }
+      })
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Signed update package download or signature verification failed.',
+      }
+    }
+  }
+
   const invoke = getTauriInvoke()
   if (!invoke || typeof update.rid !== 'number') {
     return { ok: false, error: 'Updater download handle unavailable outside packaged desktop runtime.' }
@@ -157,7 +213,8 @@ export async function relaunchDesktopApp(): Promise<{ ok: boolean; error?: strin
   const invoke = getTauriInvoke()
   if (!invoke) return { ok: false, error: 'Desktop runtime unavailable.' }
   try {
-    await invoke('plugin:process|restart')
+    const procMod = await import('@tauri-apps/plugin-process')
+    await procMod.relaunch()
     return { ok: true }
   } catch (err) {
     return {

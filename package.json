@@ -16,6 +16,8 @@
     "@supabase/supabase-js": "^2.120.1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "clsx": "^2.1.1",
     "idb": "^8.0.4",
     "jspdf": "^4.2.1",

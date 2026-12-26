@@ -37,7 +37,16 @@ import {
   fetchContactPageConfig,
   DEFAULT_CONTACT_PAGE_CONFIG,
 } from '../../lib/platformUiSettings'
-import { WINDOWS_INSTALLER_DOWNLOAD_URL } from '../../lib/desktopUpdater'
+import {
+  WINDOWS_INSTALLER_DOWNLOAD_URL,
+  checkDesktopUpdate,
+  type DesktopUpdateMetadata,
+} from '../../lib/desktopUpdater'
+import {
+  backupAccountToDesktopVault,
+  isDesktopVaultAvailable,
+  restoreAccountFromDesktopVaultIfNeeded,
+} from '../../lib/desktopVault'
 import { isTauriRuntime } from '../../lib/runtime'
 import { supabase } from '../../lib/supabase'
 import { cn } from '../../lib/utils'
@@ -84,11 +93,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
   const [updateReady, setUpdateReady] = useState(false)
+  const [desktopUpdateAvailable, setDesktopUpdateAvailable] = useState<DesktopUpdateMetadata | null>(null)
   const [syncSnap, setSyncSnap] = useState<SyncSnapshot>(() => appSyncCoordinator.getSnapshot())
   const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null)
   const [rightsStatement, setRightsStatement] = useState<string>(DEFAULT_CONTACT_PAGE_CONFIG.rightsStatement)
   const notifContainerRef = useRef<HTMLDivElement | null>(null)
   const notifiedConflictIdsRef = useRef<Set<string>>(new Set())
+  const checkedDesktopUpdateRef = useRef(false)
+  const hydratedVaultUsersRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     void fetchPlatformUiConfig()
@@ -175,6 +187,59 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
     return () => window.removeEventListener('lc:sw-update-available', onSwUpdate)
   }, [])
+
+  useEffect(() => {
+    if (!isTauriRuntime() || checkedDesktopUpdateRef.current) return
+    checkedDesktopUpdateRef.current = true
+    const timer = window.setTimeout(() => {
+      void checkDesktopUpdate().then((res) => {
+        if (res.status === 'available' && res.update) {
+          setDesktopUpdateAvailable(res.update)
+        }
+      })
+    }, 3000)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    if (!isDesktopVaultAvailable() || !user?.id) return
+    const uid = user.id
+    let active = true
+    let backupTimer: number | null = null
+
+    const runBackup = () => {
+      if (!active) return
+      void backupAccountToDesktopVault({
+        userId: uid,
+        profile: profile as unknown as Record<string, unknown> | null,
+      })
+    }
+
+    if (!hydratedVaultUsersRef.current.has(uid)) {
+      hydratedVaultUsersRef.current.add(uid)
+      void restoreAccountFromDesktopVaultIfNeeded(uid).then((res) => {
+        if (active && res.restored) {
+          showToast('Restored your local workspace from your Windows AppData vault.', 'success')
+        }
+        backupTimer = window.setTimeout(runBackup, 3500)
+      })
+    } else {
+      backupTimer = window.setTimeout(runBackup, 3500)
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        runBackup()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      active = false
+      if (backupTimer !== null) window.clearTimeout(backupTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [user?.id, profile, syncSnap.lastSyncedAt, showToast])
 
   const applyAppUpdate = async () => {
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
@@ -641,6 +706,32 @@ export function AppShell({ children }: { children: ReactNode }) {
         {!isConfigured ? (
           <div className="px-4 sm:px-6 pt-4">
             <SupabaseSetupBanner />
+          </div>
+        ) : null}
+
+        {desktopUpdateAvailable ? (
+          <div className="px-4 sm:px-6 pt-3">
+            <div className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/20 px-4 py-2.5 text-xs text-purple-100 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">
+                LyricalChurch Desktop <strong>v{desktopUpdateAvailable.version}</strong> is available (Ed25519 signature-verified).
+              </span>
+              <div className="flex items-center gap-2">
+                <GuardedLink
+                  to="/settings#desktop-updater"
+                  onClick={() => setDesktopUpdateAvailable(null)}
+                  className="rounded-lg bg-[#7041A5] hover:bg-[#8B5CF6] text-white px-3 py-1 font-semibold"
+                >
+                  Install Update
+                </GuardedLink>
+                <button
+                  type="button"
+                  onClick={() => setDesktopUpdateAvailable(null)}
+                  className="text-[11px] underline text-purple-200/80"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
           </div>
         ) : null}
 

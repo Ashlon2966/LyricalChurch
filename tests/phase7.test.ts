@@ -129,7 +129,10 @@ test('Phase 7.1 Tauri v2 configuration, minimal capabilities, PWA separation, an
   const permsJson = JSON.stringify(cap.permissions)
   assert.equal(permsJson.includes('"core:default"'), true)
   assert.equal(permsJson.includes('"opener:allow-open-url"'), true)
-  assert.equal(/fs:|shell:|process:|updater:/.test(permsJson), false)
+  assert.equal(permsJson.includes('"updater:default"'), true)
+  assert.equal(permsJson.includes('"process:default"'), true)
+  assert.equal(permsJson.includes('"window-state:default"'), true)
+  assert.equal(/fs:|shell:/.test(permsJson), false)
 
   const mainTsx = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8')
   assert.equal(mainTsx.includes('isTauriRuntime()'), true)
