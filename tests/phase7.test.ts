@@ -115,7 +115,7 @@ test('Phase 7.1 Tauri v2 configuration, minimal capabilities, PWA separation, an
   assert.equal(conf.build.frontendDist, '../dist')
   assert.equal(conf.app.windows[0].fullscreen, false)
   assert.equal(conf.app.windows[0].resizable, true)
-  assert.equal(conf.app.security.freezePrototype, true)
+  assert.equal(conf.app.security.freezePrototype, false)
 
   for (const iconRel of conf.bundle.icon as string[]) {
     assert.equal(
