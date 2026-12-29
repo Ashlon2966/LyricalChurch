@@ -16,6 +16,7 @@ import {
 } from '../src/lib/desktopAuth.ts'
 import {
   DESKTOP_APP_VERSION,
+  WINDOWS_INSTALLER_DOWNLOAD_URL,
   checkDesktopUpdate,
   isDesktopUpdaterAvailable,
   relaunchDesktopApp,
@@ -70,6 +71,10 @@ test('resolveBiblePdfCandidates prefers direct bundle path inside Tauri desktop'
 
 test('desktopUpdater and desktopVault fail safely outside Tauri runtime', async () => {
   assert.equal(DESKTOP_APP_VERSION, '2.0.0')
+  assert.equal(
+    WINDOWS_INSTALLER_DOWNLOAD_URL,
+    'https://github.com/Ashlon2966/LyricalChurch/releases/download/v2.0.0/LyricalChurch_2.0.0_x64-setup.exe'
+  )
   assert.equal(isDesktopUpdaterAvailable(), false)
   assert.equal(isDesktopVaultAvailable(), false)
 

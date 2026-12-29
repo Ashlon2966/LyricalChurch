@@ -297,6 +297,7 @@ export function LandingHomePage() {
             {!isTauriRuntime() ? (
               <a
                 href={WINDOWS_INSTALLER_DOWNLOAD_URL}
+                download="LyricalChurch_2.0.0_x64-setup.exe"
                 target="_blank"
                 rel="noopener noreferrer"
                 title="Download standalone Windows Desktop Installer (.exe)"
