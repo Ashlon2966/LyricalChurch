@@ -257,7 +257,7 @@ export function AuthPage() {
                   {desktopAuthState.statusMessage || 'Continue signing in using your browser'}
                 </p>
                 <p className="text-[var(--lc-text-muted)] leading-relaxed">
-                  Complete sign-in in your default browser (Chrome, Brave, Edge, or Firefox). When finished,
+                  Complete Google sign-in in your default browser (Chrome, Brave, Edge, or Firefox). When finished,
                   allow it to reopen LyricalChurch automatically.
                 </p>
               </div>
@@ -467,9 +467,7 @@ export function AuthPage() {
                 {desktopAuthState.pending
                   ? 'Waiting for Google Sign-In in browser...'
                   : providersEnabled.google
-                    ? isTauriRuntime()
-                      ? 'Continue with Google (External Browser)'
-                      : 'Continue with Google'
+                    ? 'Continue with Google'
                     : 'Google Sign-In (Enable in Supabase Dashboard)'}
               </span>
             </button>
