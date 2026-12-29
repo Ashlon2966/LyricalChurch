@@ -5,14 +5,30 @@ import {
   buildOAuthCallbackUrl,
   buildPasswordRecoveryUrl,
   buildSignupCallbackUrl,
+  DESKTOP_OAUTH_CALLBACK_URL,
 } from '../lib/appOrigin'
 import { AuthFetchCoordinator, stabilizeUserReference } from '../lib/authSessionStabilizer'
+import {
+  beginDesktopOAuthAttempt,
+  cancelDesktopOAuthAttempt,
+  clearDesktopOAuthAttempt,
+  clearPendingDesktopAuthCallbackInvoke,
+  focusDesktopMainWindowInvoke,
+  getDesktopDeepLinkCurrentUrls,
+  getPendingDesktopOAuthAttempt,
+  isValidDesktopAuthCallbackUrl,
+  processDesktopAuthCallback,
+  subscribeDesktopAuthCallbacks,
+  takePendingDesktopAuthCallbackInvoke,
+  type DesktopAuthUiState,
+  type DesktopOAuthProvider,
+} from '../lib/desktopAuth'
 import {
   ensureVerifiedCallerProfile,
   updateOwnProfileSafely,
   type ProfileRecoveryClient,
 } from '../lib/profileRecovery'
-import { isTauriRuntime } from '../lib/runtime'
+import { isSafeExternalUrl, isTauriRuntime, openExternalUrl } from '../lib/runtime'
 import { normalizeUsername } from '../lib/username'
 import { syncOwnerIdentityToContactConfig } from '../lib/platformUiSettings'
 import { getSupabaseErrorMessage, isSupabaseConfigured, supabase } from '../lib/supabase'
@@ -52,6 +68,9 @@ interface AuthContextValue {
   isOnline: boolean
   isPasswordRecovery: boolean
   providersEnabled: AuthProviderFlags
+  desktopAuthState: DesktopAuthUiState
+  cancelDesktopOAuth: () => void
+  clearDesktopAuthFeedback: () => void
   signIn: (email: string, password: string) => Promise<AuthResult>
   signUp: (email: string, password: string, fullName: string, churchName?: string, username?: string) => Promise<AuthResult>
   signInWithGoogle: () => Promise<AuthResult>
@@ -84,6 +103,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     azure: false,
     apple: false,
   })
+  const [desktopAuthState, setDesktopAuthState] = useState<DesktopAuthUiState>(() => {
+    if (isTauriRuntime()) {
+      const pending = getPendingDesktopOAuthAttempt()
+      if (pending.status === 'active' && pending.attempt) {
+        return {
+          pending: true,
+          provider: pending.attempt.provider,
+          statusMessage: 'Continue signing in using your browser',
+          error: null,
+        }
+      }
+    }
+    return { pending: false, provider: null, statusMessage: null, error: null }
+  })
+  const sessionRef = useRef<Session | null>(null)
+  const launchingDesktopOAuthRef = useRef(false)
   const authCoordRef = useRef(new AuthFetchCoordinator())
   const activeProfileOwnerRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
@@ -235,6 +270,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (!active) return
       const nextUid = validSession?.user?.id ?? null
+      sessionRef.current = validSession
       setSession(validSession)
       setUser((prev) => stabilizeUserReference(prev, validSession?.user ?? null))
       if (nextUid) {
@@ -267,6 +303,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true)
       }
+      sessionRef.current = nextSession
       setSession(nextSession)
       setUser((prev) => stabilizeUserReference(prev, nextSession?.user ?? null))
       const nextUid = nextSession?.user?.id ?? null
@@ -361,17 +398,191 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const signInWithProvider = async (provider: 'google' | 'azure' | 'apple'): Promise<AuthResult> => {
-    if (!supabase) return { error: notConfiguredError }
-    if (isTauriRuntime()) {
-      return {
-        error:
-          'OAuth sign-in is pending deep-link configuration on the Windows desktop app. Please sign in with your email and password.',
-      }
+  const handleIncomingDesktopCallback = useCallback(async (rawUrl: string) => {
+    if (!supabase || !isTauriRuntime() || !isValidDesktopAuthCallbackUrl(rawUrl)) return
+
+    setDesktopAuthState((prev) => ({
+      pending: false,
+      provider: prev.provider,
+      statusMessage: 'Completing secure PKCE sign-in...',
+      error: null,
+    }))
+
+    const result = await processDesktopAuthCallback({
+      rawUrl,
+      hasActiveSession: Boolean(sessionRef.current),
+      clearRustPending: clearPendingDesktopAuthCallbackInvoke,
+      exchangeCode: async (code) => {
+        if (!supabase) return { error: 'Supabase is not configured.' }
+        const { error: exErr } = await supabase.auth.exchangeCodeForSession(code)
+        return {
+          error: exErr
+            ? getSupabaseErrorMessage(exErr, 'Authentication link expired or already used. Please sign in again.')
+            : null,
+        }
+      },
+    })
+
+    if (!mountedRef.current) return
+    await focusDesktopMainWindowInvoke()
+
+    if (!result.ok) {
+      setDesktopAuthState({
+        pending: false,
+        provider: null,
+        statusMessage: null,
+        error: result.error || 'Desktop sign-in did not complete.',
+      })
+      return
     }
+
+    setDesktopAuthState({
+      pending: false,
+      provider: null,
+      statusMessage: null,
+      error: null,
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !supabase) return
+    let active = true
+    let unlistenFn: (() => void) | null = null
+
+    const bootCallbacks = async () => {
+      const buffered = await takePendingDesktopAuthCallbackInvoke()
+      if (active && buffered) {
+        await handleIncomingDesktopCallback(buffered)
+      } else {
+        const currentUrls = await getDesktopDeepLinkCurrentUrls()
+        const validCurrent = currentUrls.find((u) => isValidDesktopAuthCallbackUrl(u))
+        if (active && validCurrent) {
+          await handleIncomingDesktopCallback(validCurrent)
+        }
+      }
+
+      unlistenFn = await subscribeDesktopAuthCallbacks((url) => {
+        if (active) {
+          void handleIncomingDesktopCallback(url)
+        }
+      })
+    }
+
+    void bootCallbacks()
+    return () => {
+      active = false
+      if (unlistenFn) unlistenFn()
+    }
+  }, [handleIncomingDesktopCallback])
+
+  useEffect(() => {
+    if (!desktopAuthState.pending || !isTauriRuntime()) return
+    const timer = window.setInterval(() => {
+      const status = getPendingDesktopOAuthAttempt()
+      if (status.status === 'expired') {
+        setDesktopAuthState({
+          pending: false,
+          provider: null,
+          statusMessage: null,
+          error: 'Browser sign-in timed out. Please click Continue with Google to try again.',
+        })
+      }
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [desktopAuthState.pending])
+
+  const cancelDesktopOAuth = useCallback(() => {
+    cancelDesktopOAuthAttempt()
+    void clearPendingDesktopAuthCallbackInvoke()
+    launchingDesktopOAuthRef.current = false
+    setDesktopAuthState({
+      pending: false,
+      provider: null,
+      statusMessage: null,
+      error: null,
+    })
+  }, [])
+
+  const clearDesktopAuthFeedback = useCallback(() => {
+    setDesktopAuthState((prev) => ({
+      ...prev,
+      statusMessage: null,
+      error: null,
+    }))
+  }, [])
+
+  const signInWithProvider = async (provider: DesktopOAuthProvider): Promise<AuthResult> => {
+    if (!supabase) return { error: notConfiguredError }
     if (!navigator.onLine) {
       return { error: 'Internet connection required to sign in with OAuth.' }
     }
+
+    if (isTauriRuntime()) {
+      const existingAttempt = getPendingDesktopOAuthAttempt()
+      if (launchingDesktopOAuthRef.current || existingAttempt.status === 'active') {
+        const msg = 'Continue signing in using your browser (a sign-in request is already open).'
+        setDesktopAuthState({
+          pending: true,
+          provider: existingAttempt.attempt?.provider || provider,
+          statusMessage: msg,
+          error: null,
+        })
+        return { error: null }
+      }
+
+      launchingDesktopOAuthRef.current = true
+      try {
+        await clearPendingDesktopAuthCallbackInvoke()
+        beginDesktopOAuthAttempt(provider)
+
+        const { data, error } = await supabase.auth.signInWithOAuth({
+          provider,
+          options: {
+            redirectTo: DESKTOP_OAUTH_CALLBACK_URL,
+            skipBrowserRedirect: true,
+          },
+        })
+
+        if (error || !data?.url || !isSafeExternalUrl(data.url)) {
+          cancelDesktopOAuthAttempt()
+          const msg = error
+            ? getSupabaseErrorMessage(error)
+            : 'Could not prepare Google OAuth sign-in URL.'
+          setDesktopAuthState({
+            pending: false,
+            provider: null,
+            statusMessage: null,
+            error: msg,
+          })
+          return { error: msg }
+        }
+
+        const opened = await openExternalUrl(data.url)
+        if (!opened) {
+          cancelDesktopOAuthAttempt()
+          const msg =
+            'Could not open your system web browser. Check your Windows default browser settings and try again.'
+          setDesktopAuthState({
+            pending: false,
+            provider: null,
+            statusMessage: null,
+            error: msg,
+          })
+          return { error: msg }
+        }
+
+        setDesktopAuthState({
+          pending: true,
+          provider,
+          statusMessage: 'Continue signing in using your browser',
+          error: null,
+        })
+        return { error: null }
+      } finally {
+        launchingDesktopOAuthRef.current = false
+      }
+    }
+
     const { error } = await supabase.auth.signInWithOAuth({
       provider,
       options: {
@@ -452,6 +663,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     authCoordRef.current.resetForSignOut()
     authCoordRef.current.shouldSyncActiveUser(null)
     clearAllGoogleDriveTokens()
+    clearDesktopOAuthAttempt()
+    void clearPendingDesktopAuthCallbackInvoke()
+    launchingDesktopOAuthRef.current = false
+    setDesktopAuthState({ pending: false, provider: null, statusMessage: null, error: null })
     await appSyncCoordinator.setActiveUser(null)
     await lockSessionLocalPointers(prevUserId)
     window.dispatchEvent(new CustomEvent('lc-theme-sync', { detail: { userId: null } }))
@@ -461,6 +676,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsPlatformOwner(false)
     setSuperadminSlot(null)
     setRolesLoaded(false)
+    sessionRef.current = null
     setSession(null)
     setUser(null)
     setIsPasswordRecovery(false)
@@ -534,6 +750,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isOnline,
         isPasswordRecovery,
         providersEnabled,
+        desktopAuthState,
+        cancelDesktopOAuth,
+        clearDesktopAuthFeedback,
         signIn,
         signUp,
         signInWithGoogle,

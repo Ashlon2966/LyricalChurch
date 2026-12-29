@@ -59,6 +59,11 @@
     }
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["lyricalchurch"]
+      }
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVCOUZBNjBFNjc0ODkyODQKUldTRWtraG5EcWFmNjVMOGViYkdlMFYzeGVuWUZGUWlOdUpGVXE0ZGcrOTQrOW5vMk9nRndRdEoK",
       "endpoints": [

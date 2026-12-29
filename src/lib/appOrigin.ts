@@ -2,6 +2,7 @@ import { isTauriRuntime } from './runtime.ts'
 
 export const CANONICAL_APP_URL = 'https://lyrical-church.vercel.app'
 export const CUSTOM_DOMAIN_APP_URL = 'https://www.lyricalchurch.ashy404.cv'
+export const DESKTOP_OAUTH_CALLBACK_URL = 'lyricalchurch://auth/callback'
 
 export interface AuthOriginOverrides {
   isTauri?: boolean
@@ -71,6 +72,10 @@ export function buildSignupCallbackUrl(overrides?: AuthOriginOverrides): string 
 }
 
 export function buildOAuthCallbackUrl(overrides?: AuthOriginOverrides): string {
+  const runningInTauri = overrides?.isTauri ?? isTauriRuntime()
+  if (runningInTauri) {
+    return DESKTOP_OAUTH_CALLBACK_URL
+  }
   return `${getAuthRedirectOrigin(overrides)}/auth/callback?flow=oauth`
 }
 

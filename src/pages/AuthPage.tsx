@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { CheckCircle2, KeyRound, Loader2, LogIn, Mail, Sparkles, UserPlus, WifiOff } from 'lucide-react'
+import { CheckCircle2, ExternalLink, KeyRound, Loader2, LogIn, Mail, Sparkles, UserPlus, WifiOff } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
 import { validateEmailAddress, validateRequiredText } from '../lib/formValidation'
+import { isTauriRuntime } from '../lib/runtime'
 import { getSupabaseErrorMessage, supabase } from '../lib/supabase'
 import { suggestUsernameCandidates, validateUsernameFormat } from '../lib/username'
 
@@ -16,6 +17,9 @@ export function AuthPage() {
     isPasswordRecovery,
     clearPasswordRecovery,
     providersEnabled,
+    desktopAuthState,
+    cancelDesktopOAuth,
+    clearDesktopAuthFeedback,
     signIn,
     signUp,
     signInWithProvider,
@@ -156,13 +160,18 @@ export function AuthPage() {
   }
 
   const handleOAuth = async (provider: 'google' | 'azure' | 'apple') => {
-    if (busy) return
+    if (busy || desktopAuthState.pending) return
     setError(null)
+    clearDesktopAuthFeedback()
     setBusy(true)
     const res = await signInWithProvider(provider)
     if (res.error) {
       setError(res.error)
       showToast(res.error, 'error')
+      setBusy(false)
+      return
+    }
+    if (isTauriRuntime()) {
       setBusy(false)
     }
   }
@@ -229,9 +238,47 @@ export function AuthPage() {
           </div>
         ) : null}
 
-        {error ? (
+        {error || desktopAuthState.error ? (
           <div role="alert" className="rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-300">
-            {error}
+            {error || desktopAuthState.error}
+          </div>
+        ) : null}
+
+        {desktopAuthState.pending ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-[#8B5CF6]/45 bg-[#7041A5]/15 px-4 py-4 text-xs space-y-3"
+          >
+            <div className="flex items-start gap-3">
+              <Loader2 className="h-4 w-4 animate-spin text-[#C4A5FF] shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold text-white">
+                  {desktopAuthState.statusMessage || 'Continue signing in using your browser'}
+                </p>
+                <p className="text-[var(--lc-text-muted)] leading-relaxed">
+                  Complete sign-in in your default browser (Chrome, Brave, Edge, or Firefox). When finished,
+                  allow it to reopen LyricalChurch automatically.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#C4A5FF]">
+                <ExternalLink className="h-3.5 w-3.5" />
+                Waiting for browser callback...
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  cancelDesktopOAuth()
+                  setError(null)
+                  setBusy(false)
+                }}
+                className="rounded-lg border border-[var(--lc-border)] bg-[var(--lc-bg)] px-3 py-1.5 text-[11px] font-semibold hover:border-red-400/60 hover:text-red-300 transition"
+              >
+                Cancel Sign-In
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -406,18 +453,24 @@ export function AuthPage() {
             <button
               type="button"
               onClick={() => handleOAuth('google')}
-              disabled={busy || !isConfigured || !isOnline || !providersEnabled.google}
+              disabled={busy || desktopAuthState.pending || !isConfigured || !isOnline || !providersEnabled.google}
               title={
                 providersEnabled.google
-                  ? 'Sign in with Google'
+                  ? isTauriRuntime()
+                    ? 'Sign in with Google using your external browser'
+                    : 'Sign in with Google'
                   : 'Enable Google OAuth in Supabase Auth Providers to activate'
               }
               className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--lc-border)] bg-[var(--lc-bg)] hover:border-[#8B5CF6] py-2.5 text-xs font-semibold transition disabled:opacity-45"
             >
               <span>
-                {providersEnabled.google
-                  ? 'Continue with Google'
-                  : 'Google Sign-In (Enable in Supabase Dashboard)'}
+                {desktopAuthState.pending
+                  ? 'Waiting for Google Sign-In in browser...'
+                  : providersEnabled.google
+                    ? isTauriRuntime()
+                      ? 'Continue with Google (External Browser)'
+                      : 'Continue with Google'
+                    : 'Google Sign-In (Enable in Supabase Dashboard)'}
               </span>
             </button>
 
