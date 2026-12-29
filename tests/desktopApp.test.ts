@@ -288,6 +288,11 @@ test('Tauri desktop manifest, deep-link plugin, PKCE client, Rust handler, and C
   assert.ok(caps.permissions.includes('updater:default'))
   assert.ok(caps.permissions.includes('process:default'))
   assert.ok(caps.permissions.includes('window-state:default'))
+  const openerPerm = caps.permissions.find(
+    (p: unknown) => typeof p === 'object' && p !== null && (p as { identifier?: string }).identifier === 'opener:allow-open-url'
+  ) as { allow?: Array<{ url?: string }> } | undefined
+  assert.ok(openerPerm?.allow?.some((entry) => entry.url === 'https://*'))
+  assert.equal(openerPerm?.allow?.some((entry) => entry.url?.includes('**')), false)
 
   const libRs = readFileSync('src-tauri/src/lib.rs', 'utf8')
   for (const symbol of [
